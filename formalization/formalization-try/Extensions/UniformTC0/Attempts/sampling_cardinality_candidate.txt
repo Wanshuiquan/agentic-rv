@@ -1,0 +1,48 @@
+-- Only potentially version-sensitive names here are `Int.card_Ico` and `Int.card_Icc`.
+theorem card_cutSamples_le (cuts : Finset Int) (m : Int) (hm : 0 < m) :
+    (cutSamples cuts m).card ≤ m.toNat + cuts.card * (2 * m.toNat + 1) := by
+  unfold cutSamples
+  have hIco : (Finset.Ico (0 : Int) m).card = m.toNat := by
+    rw [Int.card_Ico]
+    simp
+  have htoNat : (2 * m + 1).toNat = 2 * m.toNat + 1 := by
+    have hmcast : (m.toNat : Int) = m :=
+      Int.toNat_of_nonneg (le_of_lt hm)
+    calc
+      (2 * m + 1).toNat = (2 * (m.toNat : Int) + 1).toNat := by
+        rw [hmcast]
+      _ = ((2 * m.toNat + 1 : Nat) : Int).toNat := by
+        have hcast : 2 * (m.toNat : Int) + 1 =
+            ((2 * m.toNat + 1 : Nat) : Int) := by
+          push_cast
+          ring
+        rw [hcast]
+      _ = 2 * m.toNat + 1 := by
+        simp
+  have hIcc (a : Int) :
+      (Finset.Icc (a - m) (a + m)).card = 2 * m.toNat + 1 := by
+    rw [Int.card_Icc]
+    have hsub : a + m - (a - m) + 1 = 2 * m + 1 := by
+      ring
+    rw [hsub, htoNat]
+  have hbiUnion :
+      (cuts.biUnion (fun a => Finset.Icc (a - m) (a + m))).card
+        ≤ cuts.card * (2 * m.toNat + 1) := by
+    calc
+      (cuts.biUnion (fun a => Finset.Icc (a - m) (a + m))).card
+          ≤ ∑ a ∈ cuts, (Finset.Icc (a - m) (a + m)).card :=
+            Finset.card_biUnion_le
+      _ = ∑ a ∈ cuts, (2 * m.toNat + 1) := by
+            exact Finset.sum_congr rfl (fun a _ => hIcc a)
+      _ = cuts.card * (2 * m.toNat + 1) := by
+            rw [Finset.sum_const, nsmul_eq_mul]
+  calc
+    (Finset.Ico (0 : Int) m ∪
+        cuts.biUnion (fun a => Finset.Icc (a - m) (a + m))).card
+        ≤ (Finset.Ico (0 : Int) m).card +
+            (cuts.biUnion (fun a => Finset.Icc (a - m) (a + m))).card :=
+          Finset.card_union_le _ _
+    _ ≤ m.toNat + cuts.card * (2 * m.toNat + 1) := by
+          apply add_le_add
+          · exact le_of_eq hIco
+          · exact hbiUnion

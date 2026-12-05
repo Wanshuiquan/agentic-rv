@@ -1,0 +1,38 @@
+```lean
+  induction hφ generalizing ρ <;>
+    first
+    | (simp [circuitSize, Structured.FiniteExpansion.expand,
+             FiniteDomainFormula.sizeBudget] at *
+       <;> first | nlinarith [hg] | omega)
+    | (simp only [circuitSize, Structured.FiniteExpansion.expand,
+              FiniteDomainFormula.sizeBudget]
+       have hcard : ∀ X : Nat,
+           (Finset.univ.sum (fun _ : Fin capacity => X)) = capacity * X := by
+         intro X
+         simp [Finset.sum_const, Finset.card_fin]
+       rw [← hcard _]
+       conv_rhs =>
+         rw [add_mul, one_mul]
+         try rw [Nat.add_comm g]
+         rw [Finset.sum_mul]
+       apply Nat.add_le_add
+       · apply Finset.sum_le_sum
+         intro i _
+         have key1 : ∀ C B : Nat, C ≤ B * g →
+             g + C + 1 ≤ (1 + B + 1) * g := by
+           intro C B h
+           nlinarith [h, hg]
+         have key2 : ∀ C B : Nat, C ≤ B * g →
+             g + C + 1 ≤ (B + 2) * g := by
+           intro C B h
+           nlinarith [h, hg]
+         have key3 : ∀ C B : Nat, C ≤ B * g →
+             g + C + 1 ≤ (2 + B) * g := by
+           intro C B h
+           nlinarith [h, hg]
+         first
+         | exact key1 _ _ (by solve_by_elim)
+         | exact key2 _ _ (by solve_by_elim)
+         | exact key3 _ _ (by solve_by_elim)
+       · omega)
+```

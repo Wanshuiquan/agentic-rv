@@ -1,0 +1,11 @@
+{
+  "retained_original_lean_files": 597,
+  "all_retained_lean_files_byte_identical": true,
+  "original_project_used_read_only": true,
+  "new_audit_module": "FinalAudit.lean",
+  "build_configuration_change": "Add FinalAudit library and default target; no proof/definition changes.",
+  "root_module": "Extensions.UniformTC0.UniformCompletion",
+  "root_sha256": "77423f16ad3664b2d242e99d35a579a61d7ee80e20f81c74653f41316ee2646d",
+  "local_project_build_cache_initially_absent": true,
+  "external_dependencies": "Independent physical copy, pinned git HEADs verified; no outgoing symlinks."
+}

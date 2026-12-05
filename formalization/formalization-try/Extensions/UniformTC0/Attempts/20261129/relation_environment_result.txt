@@ -1,0 +1,24 @@
+```lean
+universe u
+
+namespace RV.Extensions.UniformTC0.LIA
+
+theorem extendInt_eq_of_active {V : Type u} (ν : V → Int)
+    {A : Finset Int} {x y : Int} (h : SameCutOrder A x y)
+    (z : Option V) (hz : extendInt ν x z ∈ A) :
+    extendInt ν x z = extendInt ν y z := by
+  cases z with
+  | none =>
+      have hx : x ∈ A := by simpa [extendInt] using hz
+      have hxy : x = y := ((h x hx).2.mp rfl).symm
+      simpa [extendInt] using hxy
+  | some v =>
+      rfl
+
+theorem sameCutOrder_symm {A : Finset Int} {x y : Int}
+    (h : SameCutOrder A x y) : SameCutOrder A y x := by
+  intro k hk
+  exact ⟨(h k hk).1.symm, (h k hk).2.symm⟩
+
+end RV.Extensions.UniformTC0.LIA
+```

@@ -1,0 +1,35 @@
+```lean
+import Mathlib
+
+universe u
+
+def extendInt {V : Type u} (ν : V → Int) (x : Int) : Option V → Int
+  | none => x
+  | some v => ν v
+
+def swapBound {V : Type u} : Option (Option V) → Option (Option V)
+  | none => some none
+  | some none => none
+  | some (some v) => some (some v)
+
+theorem swapBound_involutive {V : Type u} (z : Option (Option V)) :
+    swapBound (swapBound z) = z := by
+  cases z with
+  | none => rfl
+  | some z' =>
+      cases z' with
+      | none => rfl
+      | some v => rfl
+
+theorem extendInt_swapBound {V : Type u} (ν : V → Int) (a x : Int) :
+    (fun z : Option (Option V) =>
+      extendInt (extendInt ν a) x (swapBound z)) =
+      extendInt (extendInt ν x) a := by
+  funext z
+  cases z with
+  | none => rfl
+  | some z' =>
+      cases z' with
+      | none => rfl
+      | some v => rfl
+```

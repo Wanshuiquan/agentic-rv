@@ -1,0 +1,56 @@
+```lean
+import Mathlib
+
+theorem sum_bool_all {w : Nat} (v : Fin w → Bool) :
+    (w ≤ ∑ i : Fin w, if v i then (1 : Nat) else 0) ↔
+      ∀ i, v i = true := by
+  have hsum :
+      (∑ i : Fin w, if v i then (1 : Nat) else 0) =
+        ((Finset.univ : Finset (Fin w)).filter
+          (fun i : Fin w => v i = true)).card := by
+    simpa using
+      (Finset.sum_boole (s := (Finset.univ : Finset (Fin w)))
+        (p := fun i : Fin w => v i = true))
+  rw [hsum]
+  constructor
+  · intro h i
+    have hle :
+        ((Finset.univ : Finset (Fin w)).filter
+          (fun j : Fin w => v j = true)).card ≤ w := by
+      simpa using
+        (Finset.card_filter_le (Finset.univ : Finset (Fin w))
+          (fun j : Fin w => v j = true))
+    have hcard :
+        ((Finset.univ : Finset (Fin w)).filter
+          (fun j : Fin w => v j = true)).card =
+        (Finset.univ : Finset (Fin w)).card := by
+      have hcardw :
+          ((Finset.univ : Finset (Fin w)).filter
+            (fun j : Fin w => v j = true)).card = w :=
+        le_antisymm hle h
+      simpa using hcardw
+    have hall :
+        ∀ j ∈ (Finset.univ : Finset (Fin w)), v j = true :=
+      Finset.card_filter_eq_iff.mp hcard
+    exact hall i (Finset.mem_univ i)
+  · intro h
+    have hfilter :
+        ((Finset.univ : Finset (Fin w)).filter
+          (fun i : Fin w => v i = true)) =
+        (Finset.univ : Finset (Fin w)) := by
+      ext i
+      simp [h i]
+    rw [hfilter]
+    simp
+
+theorem sum_equal_all {w : Nat} (input : Fin (w+w) → Bool) :
+    (w ≤ ∑ i : Fin w,
+      if input ⟨i.val, by omega⟩ = input ⟨w+i.val, by omega⟩
+      then (1 : Nat) else 0) ↔
+    ∀ i : Fin w,
+      input ⟨i.val, by omega⟩ = input ⟨w+i.val, by omega⟩ := by
+  simpa [decide_eq_true_eq] using
+    (sum_bool_all (w := w) (v := fun i : Fin w =>
+      decide (input ⟨i.val, by omega⟩ =
+        input ⟨w + i.val, by omega⟩)))
+```

@@ -1,0 +1,47 @@
+Independent semantic review (2026-11-29)
+
+Composition route
+- Basic/Evaluation/Closure/Negation/Depth use consecutive Nat/Fin gate intervals, not arbitrary Fintype equivalences.
+- Binary threshold has exact gate count C.gateCount + D.gateCount + 1, actual canonical-evaluation transport, WF, OR/AND acceptance, and depth max(dC,dD)+1.
+- Negation has exact gate count C.gateCount+1, actual evaluation/WF/acceptance, and depth d+1.
+- These are circuit closure results only. They do not by themselves build a timed local-query generator.
+
+Totalization route (Base, InputMap, Pad, WidthFamily, Endpoint)
+- Base/InputMap/Pad preserve evaluation, WF, and depth by explicit constructions. WidthFamily selects a real circuit at represented widths and a real one-gate false circuit otherwise.
+- Endpoint's nonuniform theorem is substantive. Its uniform theorem explicitly assumes `hlocal : ComputableInLinearQueryTime ...` for the complete selected seven-tag local table. It does not derive this from width recognition and is not circular.
+- The normalized-language equalities only rearrange existential witnesses; they preserve the existing canonical-padding/representation semantics.
+
+Arithmetic addition family
+- `dyadicAdditionBitFamily column n` is genuinely indexed by the actual input length n. Valid widths are `2*(2^k-1)` and all other widths are actual false circuits.
+- WF, constant depth 15, quadratic gate bound, selected-bit correctness, and all-output binary-value addition are proved for the family.
+- `dyadicAdditionLocalAnswer` is currently a mathematical local predicate plus exact selection equations. This file does not provide a timed TM2 for that predicate, so it is not yet a uniform-family endpoint.
+- Each fixed `column` is a family. A later formula construction must account for selecting/combining the growing set of output columns; the current theorem proves shared-DAG port compatibility but not a single full-output circuit interface.
+
+Formula route
+- The compiler is for `LIA.EmbeddedFormula` under `EmbeddedFormula.OnlyAdom`, with correctness conditional on actual equal-width leaf circuits and their semantic theorem. It is not yet a bridge from the source NRA/MFOLTL AST.
+- Leaves are supplied as an arbitrary `IndexedAtom -> GateBlock` function. This is a legitimate parametric circuit compiler, but no complete local-query generator for the compiled block is constructed here. Treating the leaf function as a uniform oracle would be an unjustified uniformity claim.
+- Boolean and active-domain circuit semantics/WF are actual. Binary negation/conjunction now use Route1 constructors; parallel existential composition is explicit. Formula/Completion now applies the depth lemmas and proves depth bounded by leaf depth plus fixed expansion depth, together with polynomial size and source satisfaction.
+
+Timed machines
+- ORUniform and ProjectionMachine are concrete endpoints for their specific families. Routes/Machines Replay/Embedding/Sequential/OutputController are reusable machine components/controllers.
+- These components do not yet implement the complete relabel/dispatch/gate-arithmetic local table for the normalized LIA/NRA family. A controller or pure local predicate alone is not the required `ComputableInLinearQueryTime` proof.
+
+Paper source
+- `/home/heyang-li/research/Rv/overleaf/main.tex` has timestamp 2026-11-17 22:42:23 +0100, predating this work, and was not edited by this route. This workspace has no Git metadata, so repository-diff verification is unavailable; direct inspection found the original NRA real-semantics presentation and no new formalization claim.
+
+Conclusion
+- No reviewed theorem is vacuous or circular at its stated level. The substantive remaining uniform gap is the concrete complete local-query TM2 and its composition/relabel correctness, plus an NRA-specific OnlyAdom/finite-expansion AST connection to a gate compiler (the LIA compiler cannot replace NRA polynomial arithmetic). Full normalized NRA/LIA uniform TC0 is not established by the reviewed files alone.
+
+Final machine-integration review addendum
+- Pipeline.run, PipelineCanonical, PipelineOutputRun and LinearClosure were
+  independently reviewed and built. Replay, both component simulations and
+  output cleanup use exactly Pipeline.machine; pipelineProgram_finTM2 is rfl.
+- Canonical source halt hypotheses empty component scratch stacks. The output
+  controller consumes both one-bit outputs, resets the complete state and
+  reaches canonical halt with only the combined output bit remaining.
+- The total upper bound is (2*word.length+2)+boundA+boundB+4. Repeated Boolean
+  closure has coefficient cA+cB+6. Positivity of component run length follows
+  from distinct canonical initial and halted labels; no extra premise remains.
+- Both witnesses must use the same encoding and canonical one-bit outputs;
+  the Boolean operation is fixed at construction. Mixed-alphabet normalization
+  and complete normalized-family local-query dispatch are not claimed.

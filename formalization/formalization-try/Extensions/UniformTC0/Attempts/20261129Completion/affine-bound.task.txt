@@ -1,0 +1,4 @@
+Lean 4 / Mathlib local lemma task. Return proof body only. Let `B := a.natAbs+b.natAbs+c.natAbs+t.natAbs+1`. Given carry `q` with `-(B:Int) ≤ q ≤ B` and bits x y z : Bool, prove
+  -(B:Int) ≤ (q + a*(x.toNat:Int)+b*(y.toNat:Int)+c*(z.toNat:Int))/2 ∧
+  (q + a*(x.toNat:Int)+b*(y.toNat:Int)+c*(z.toNat:Int))/2 ≤ B.
+Use `Int.le_natAbs a` and `Int.le_natAbs (-a)` (and b,c), cases bits, then `Int.le_ediv_iff_mul_le (by omega : (0:Int)<2)` and `Int.ediv_le_iff_le_mul`. No sorry/native_decide.

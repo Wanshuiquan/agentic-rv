@@ -1,0 +1,59 @@
+```lean
+def consumePayloadMore (previous bit : Bool) (input markerTail payload : List Bool) :
+    EvalsToInTime machine.step
+      (cfg (some .payload) (some previous, false) (bit :: input)
+        (true :: true :: markerTail) payload)
+      (some (cfg (some .payload) (some bit, false) input
+        (true :: markerTail) (bit :: payload))) 1 :=
+  { steps := 1
+    evals_in_steps := step_payload_more_after previous bit input markerTail payload
+    steps_le_m := le_rfl }
+
+def consumePayloadLast (previous bit : Bool) (input payload : List Bool) :
+    EvalsToInTime machine.step
+      (cfg (some .payload) (some previous, false) (bit :: input) [true] payload)
+      (some (cfg none initialState input [] (bit :: payload))) 1 :=
+  { steps := 1
+    evals_in_steps := step_payload_last previous bit input payload
+    steps_le_m := le_rfl }
+
+def consumePayload (bits rest payload : List Bool) (hbits : bits ≠ [])
+    (previous : Bool) :
+    EvalsToInTime machine.step
+      (cfg (some .payload) (some previous, false) (bits ++ rest)
+        (List.replicate bits.length true) payload)
+      (some (cfg none initialState rest [] (bits.reverse ++ payload)))
+      bits.length :=
+  match bits with
+  | [] => False.elim (hbits rfl)
+  | [bit] =>
+      simpa [List.reverse_cons] using
+        consumePayloadLast previous bit rest payload
+  | bit :: next :: tail =>
+      have hstep : EvalsToInTime machine.step
+          (cfg (some .payload) (some previous, false)
+            ((bit :: next :: tail) ++ rest)
+            (List.replicate (bit :: next :: tail).length true) payload)
+          (some (cfg (some .payload) (some bit, false)
+            ((next :: tail) ++ rest)
+            (List.replicate (next :: tail).length true)
+            (bit :: payload))) 1 := by
+        simpa using
+          consumePayloadMore previous bit ((next :: tail) ++ rest)
+            (List.replicate tail.length true) payload
+      simpa [List.reverse_cons, List.append_assoc] using
+        (EvalsToInTime.trans machine.step 1 (next :: tail).length
+          (cfg (some .payload) (some previous, false)
+            ((bit :: next :: tail) ++ rest)
+            (List.replicate (bit :: next :: tail).length true) payload)
+          (cfg (some .payload) (some bit, false)
+            ((next :: tail) ++ rest)
+            (List.replicate (next :: tail).length true)
+            (bit :: payload))
+          (some (cfg none initialState rest []
+            ((next :: tail).reverse ++ (bit :: payload))))
+          hstep
+          (consumePayload (next :: tail) rest (bit :: payload) (by simp) bit))
+termination_by bits => bits.length
+decreasing_by simp
+```

@@ -1,0 +1,49 @@
+```lean
+import Mathlib
+
+theorem sum_bool_all {m : Nat} (v : Fin m → Bool) :
+    (m ≤ ∑ i : Fin m, if v i then 1 else 0) ↔ ∀ i, v i = true := by
+  let s : Finset (Fin m) := Finset.univ.filter (fun i => v i = true)
+  have hsum :
+      (∑ i : Fin m, if v i then (1 : Nat) else 0) = s.card := by
+    calc
+      (∑ i : Fin m, if v i then (1 : Nat) else 0)
+          = ∑ i : Fin m, if v i = true then (1 : Nat) else 0 := by
+              apply Finset.sum_congr rfl
+              intro i _
+              cases h : v i <;> simp [h]
+      _ = ∑ i in (Finset.univ.filter (fun i : Fin m => v i = true)), (1 : Nat) := by
+              rw [Finset.sum_filter]
+      _ = (Finset.univ.filter (fun i : Fin m => v i = true)).card := by
+              rw [Finset.card_eq_sum_ones]
+  rw [hsum]
+  constructor
+  · intro h
+    have hle : s.card ≤ m := by
+      calc
+        s.card = (Finset.univ.filter (fun i : Fin m => v i = true)).card := rfl
+        _ ≤ (Finset.univ : Finset (Fin m)).card :=
+          Finset.card_filter_le (Finset.univ : Finset (Fin m))
+            (fun i : Fin m => v i = true)
+        _ = m := by simp
+    have hcard : s.card = m := le_antisymm hle h
+    have hs : s = Finset.univ := by
+      apply Finset.eq_univ_of_card
+      simpa using hcard
+    intro i
+    have hi : i ∈ s := by
+      rw [hs]
+      simp
+    simpa [s] using hi
+  · intro h
+    have hs : s = Finset.univ := by
+      ext i
+      simp [s, h i]
+    rw [hs]
+    simp
+
+-- Exact lemmas used: Finset.sum_congr, Finset.sum_filter,
+-- Finset.card_eq_sum_ones, Finset.card_filter_le, Finset.eq_univ_of_card,
+-- Finset.ext, Finset.mem_filter, Finset.mem_univ, Finset.card_univ,
+-- Fintype.card_fin, le_antisymm.
+```

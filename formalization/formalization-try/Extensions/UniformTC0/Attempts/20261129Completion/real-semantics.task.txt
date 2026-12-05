@@ -1,0 +1,42 @@
+Lean 4 bounded proof task. Return ONLY a proof body replacing `by ...`; no sorry, custom axioms, native_decide. Imports below are existing compiled repository modules.
+
+```
+module
+public import Extensions.UniformTC0.Routes.Formula.RealCompiler
+@[expose] public section
+namespace RV.Extensions.UniformTC0.Routes.Formula
+open Model Model.IndexedCircuit
+open RV.Extensions
+open RV.Extensions.Structured
+noncomputable section
+namespace RealEmbeddedCompiler
+open GateBlock
+variable {σ : Vocabulary} {Ref : Type} {capacity n g : Nat}
+
+-- Existing definitions/theorems available from imported module:
+-- circuitSize, compile, sum_bool_exists
+-- GateBlock.evaluation_binary_and, GateBlock.evaluation_root
+-- Composition.evaluation_negate_output, Composition.evaluation_and2_output
+-- Structured.FiniteExpansion.expand, andF, holds_andF, extendReference
+
+example
+    (hg : 0 < g) (leaf : Structured.IndexedAtom σ Ref capacity → GateBlock n g)
+    (slot : Fin capacity → Ref)
+    (truth : Structured.IndexedAtom σ Ref capacity → Prop)
+    (input : Fin n → Bool)
+    (hleaf : ∀ a, (leaf a).toCircuit.evaluation input (leaf a).output = true ↔ truth a)
+    {V : Type} {φ : FOFormula σ V} (hφ : OnlyAdom φ)
+    (ρ : V → Ref) :
+    (compile hg leaf slot φ ρ).toCircuit.evaluation input
+        (compile hg leaf slot φ ρ).output = true ↔
+      FiniteDomainFormula.Holds truth
+        (Structured.FiniteExpansion.expand slot φ ρ) := by
+  -- prove by induction hφ; unrestricted .ex is absent by construction.
+  -- In exAdom define branch exactly as compile, rewrite output to GateBlock.root,
+  -- use GateBlock.evaluation_root, decide_eq_true_eq, sum_bool_exists,
+  -- and binary-and semantics.
+  sorry
+end RealEmbeddedCompiler
+end
+end RV.Extensions.UniformTC0.Routes.Formula
+```

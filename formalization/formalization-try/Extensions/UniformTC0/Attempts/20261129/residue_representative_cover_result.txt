@@ -1,0 +1,33 @@
+```lean
+theorem residueRepresentatives_covers
+    (M : IntEventDatabase σ) (ν : V → Int)
+    {m : Nat} {y : Int}
+    (hy : y ∈ Finset.Ico (0 : Int) (m : Int)) :
+    ∃ S ∈ ScaledTemplate.residueRepresentatives (σ := σ) (V := V) m,
+      ∃ values : Fin S.arity → Int,
+        (∀ i, values i ∈ M.activeDomain) ∧
+        EmbeddedFormula.sat M (Sum.elim values ν) S.guard ∧
+        (S.scale : Int) * y = S.numerator.eval (Sum.elim values ν) := by
+  obtain ⟨hy0, hym⟩ := Finset.mem_Ico.mp hy
+  have hr : y.toNat < m := by
+    have hcast : (y.toNat : Int) < (m : Int) := by
+      simpa [Int.toNat_of_nonneg hy0] using hym
+    exact_mod_cast hcast
+  let S : ScaledTemplate σ V :=
+    { arity := 0
+      scale := 1
+      positive := by omega
+      numerator := .const (y.toNat : Int)
+      guard := ScaledTemplate.trueGuard
+      guardOnlyAdom := ScaledTemplate.trueGuard_onlyAdom
+      guardDivisible := by simp }
+  have hS : S ∈ ScaledTemplate.residueRepresentatives (σ := σ) (V := V) m :=
+    List.mem_map.mpr ⟨y.toNat, List.mem_range.mpr hr, rfl⟩
+  refine ⟨S, hS, Fin.elim0, ?_, ?_, ?_⟩
+  · intro i
+    exact Fin.elim0 i
+  · rfl
+  · change (1 : Int) * y = (y.toNat : Int)
+    rw [Int.toNat_of_nonneg hy0]
+    ring
+```

@@ -1,0 +1,4 @@
+```lean
+  cases a <;> cases b <;> cases c <;> cases carry <;> cases valid <;>
+    simp [Bool.toNat] <;> omega
+```

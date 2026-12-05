@@ -1,0 +1,8 @@
+Return a Lean4 proof body for the following local arithmetic lemma. No repository access, no sorry/axioms/native_decide. Imports Mathlib. Bool.toNat maps false to0 true to1. The finite control carries a bit and a validity flag. This is about one actual bitwise addition automaton step, not a whole complexity claim.
+
+theorem addition_step (a b c carry valid : Bool) (x y z : Nat) :
+  ((valid && decide ((a.toNat + b.toNat + carry.toNat) % 2 = c.toNat)) = true ∧
+    x + y + (decide (2 ≤ a.toNat + b.toNat + carry.toNat)).toNat = z) ↔
+  (valid = true ∧
+    (a.toNat + 2*x) + (b.toNat + 2*y) + carry.toNat = c.toNat + 2*z) := by
+  -- likely cases all five booleans; simp then omega. Give exact code.

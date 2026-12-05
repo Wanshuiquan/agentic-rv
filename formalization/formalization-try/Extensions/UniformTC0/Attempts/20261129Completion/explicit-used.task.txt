@@ -1,0 +1,87 @@
+Return Lean 4 proof snippets only; no repository access. No sorry, axioms, native_decide.
+
+Context (all definitions below already exist in namespace
+`RV.Extensions.UniformTC0.Layout`; `σ : Vocabulary`, `n k : Nat`):
+
+```lean
+def capacity (k : Nat) := 2^k
+def relationSlots (σ : Vocabulary) := 2 ^ Fintype.card σ.Rel
+def argumentExponent (σ : Vocabulary) := 1 + ∑ r : σ.Rel, σ.arity r
+def argumentSlots (σ : Vocabulary) := 2 ^ argumentExponent σ
+def variableSlots (n : Nat) := 2^n
+
+structure Address (σ : Vocabulary) (n k : Nat) where
+  tag : Fin 8
+  time : Fin (capacity k)
+  relation : Fin (relationSlots σ)
+  row : Fin (capacity k)
+  argument : Fin (argumentSlots σ)
+  ratPart : Fin 4
+  bit : Fin (capacity k)
+  freeVar : Fin (variableSlots n)
+
+def relationIndex (order : Fin (Fintype.card σ.Rel) ≃ σ.Rel) (r : σ.Rel) :
+    Fin (relationSlots σ) :=
+  ⟨(order.symm r).val, ...⟩
+def argumentIndex {r : σ.Rel} (i : Fin (σ.arity r)) : Fin (argumentSlots σ) :=
+  ⟨i.val, ...⟩
+def variableIndex (v : Fin n) : Fin (variableSlots n) := ⟨v.val, ...⟩
+def baseAddress : Address σ n k := all numeric fields zero
+def ratAddress (base : Address σ n k) : RatWire (capacity k) → Address σ n k
+  | .inl _ => {base with ratPart.val=0, bit.val=0}
+  | .inr (.inl i) => {base with ratPart.val=1, bit=i}
+  | .inr (.inr i) => {base with ratPart.val=2, bit=i}
+def cellAddress order : RatCell σ n (capacity k) → RatWire (capacity k) → Address σ n k
+  | .inl i, b => ratAddress {base with tag.val=1,time=i} b
+  | .inr (.inl ⟨r,i,j,a⟩), b =>
+      ratAddress {base with tag.val=3,time=i,relation=relationIndex order r,
+        row=j,argument=argumentIndex a} b
+  | .inr (.inr v), b => ratAddress {base with tag.val=5,freeVar=variableIndex v} b
+def wireAddress order : Wire σ n (capacity k) → Address σ n k
+  | .inl i => {base with tag.val=0,time=i}
+  | .inr (.inl (c,b)) => cellAddress order c b
+  | .inr (.inr (.inl ⟨r,i,j⟩)) =>
+      {base with tag.val=2,time=i,relation=relationIndex order r,row=j}
+  | .inr (.inr (.inr i)) => {base with tag.val=4,time=i}
+def Used order (a : Address σ n k) : Prop := ∃ w, wireAddress order w = a
+```
+
+We will add:
+```lean
+def RatShape (a : Address σ n k) : Prop :=
+  (a.ratPart.val = 0 ∧ a.bit.val = 0) ∨
+    a.ratPart.val = 1 ∨ a.ratPart.val = 2
+
+def ExplicitUsed (order : Fin (Fintype.card σ.Rel) ≃ σ.Rel)
+    (a : Address σ n k) : Prop :=
+  (a.tag.val = 0 ∧ a.relation.val = 0 ∧ a.row.val = 0 ∧
+    a.argument.val = 0 ∧ a.ratPart.val = 0 ∧ a.bit.val = 0 ∧
+    a.freeVar.val = 0) ∨
+  (a.tag.val = 1 ∧ a.relation.val = 0 ∧ a.row.val = 0 ∧
+    a.argument.val = 0 ∧ a.freeVar.val = 0 ∧ RatShape a) ∨
+  (a.tag.val = 2 ∧ a.relation.val < Fintype.card σ.Rel ∧
+    a.argument.val = 0 ∧ a.ratPart.val = 0 ∧ a.bit.val = 0 ∧
+    a.freeVar.val = 0) ∨
+  (a.tag.val = 3 ∧
+    ∃ hr : a.relation.val < Fintype.card σ.Rel,
+      a.argument.val < σ.arity (order ⟨a.relation.val, hr⟩) ∧
+      a.freeVar.val = 0 ∧ RatShape a) ∨
+  (a.tag.val = 4 ∧ a.relation.val = 0 ∧ a.row.val = 0 ∧
+    a.argument.val = 0 ∧ a.ratPart.val = 0 ∧ a.bit.val = 0 ∧
+    a.freeVar.val = 0) ∨
+  (a.tag.val = 5 ∧ a.time.val = 0 ∧ a.relation.val = 0 ∧
+    a.row.val = 0 ∧ a.argument.val = 0 ∧ a.freeVar.val < n ∧ RatShape a)
+
+theorem explicitUsed_iff_used
+    (order : Fin (Fintype.card σ.Rel) ≃ σ.Rel) (a : Address σ n k) :
+    ExplicitUsed order a ↔ Used order a := by
+  ...
+```
+
+Produce a robust proof skeleton, especially the forward direction constructing the
+six `Wire` variants and three `RatWire` variants. Use `Address.ext` and `Fin.ext`
+to erase proof-field differences. Useful facts: `order.symm_apply_apply`,
+`order.apply_symm_apply`, and all powers of two are positive. It is fine to state
+2-4 small helper lemmas (e.g. reconstruct relationIndex/argumentIndex/variableIndex)
+with proofs. For the reverse direction, case split the Wire/RatCell/RatWire witness
+and simplify/unfold the address constructors.

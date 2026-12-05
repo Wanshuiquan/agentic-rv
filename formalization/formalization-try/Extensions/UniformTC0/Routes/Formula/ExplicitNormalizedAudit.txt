@@ -1,0 +1,77 @@
+Explicit normalized real-FO local-table audit (2026-11-29)
+
+Kernel-checked semantic endpoint
+--------------------------------
+ExplicitNormalizedFO.circuit order phi k is a concrete IndexedCircuit on
+Layout.width sigma n k inputs.  ExplicitNormalizedFO.circuit_accepts_iff proves
+exactly:
+
+  circuit.Accepts bits <-> NRA.NormalizedFOAccepts order phi k bits.
+
+The right side includes CanonicalPadding, existence of a valid represented
+FixedInput, and unrestricted-real FOFormula.sat.  The collapse witness is chosen
+once from fixed phi, before k.  ExplicitNormalizedFO.explicit_normalized_certificate
+packages WellFormed, formula-fixed depth, polynomial gate count, and this exact
+semantics.  There is no per-width circuit choice.
+
+Concrete evaluator leaves
+-------------------------
+The source dispatch is ExplicitStructuredFO.leaf:
+
+* arith a: Structured.finiteCompileAtom a id.
+* rel r z xs: Structured.relationLeaf rationalEquality r z xs.  Its outer
+  loops are explicit Fin N time/row loops and fixed-arity Fin (arity r) loops.
+* time q: Structured.timeLeaf rationalEquality q.  Its outer loop is Fin N.
+* data q: ExplicitRelationalLeaves.dataLeaf order rationalEquality q.  It loops
+  over ExplicitOccurrenceSlots.slotCount and decodes the slot by quotients and
+  remainders; padding arguments are rejected by dataActiveCircuit.
+* active i: ExplicitStructuredFO.activeCircuit order i, using the same explicit
+  slot decoder.
+
+The Boolean/active-domain recursion is RealSourceDescriptor.describe/realize.
+Existential active-domain expansion is an explicit slotCount-way threshold node.
+
+Remaining size-dependent Fintype.equivFin uses
+-----------------------------------------------
+1. Layout.projectedEvaluator and Layout.project/projectedValidator convert a
+   dense Fin(card Wire) input index back to Wire using Fintype.equivFin.  The
+   semantic cancellation is proved, but this is not yet a timed numeric local
+   decoder.  A uniform endpoint must bypass the dense index and route each
+   physical Wire directly to rank (wireAddress order wire).
+
+2. Structured.inputWire and NRA.validator input helpers map Wire to the dense
+   Fin(card Wire) input index with Fintype.equivFin.  This is the matching half
+   of item 1.  Replacing both halves by direct normalized Wire-address leaves
+   removes this enumeration.
+
+3. NRA.validator enumerates RatCell, RowSlot, and Fin N x Fin N through
+   Fintype.equivFin.  ValidatorIndexed currently translates that tree but does
+   not make these enumerations numeric local tables.  Explicit rectangular
+   decoders are still required for the validator branches.
+
+4. Structured.finiteCompileAtom uses Fintype.equivFin V.  For V equal to the
+   finite support of one fixed atom this is formula-fixed, but its downstream
+   arithmetic implementation still contains size-dependent enumerations:
+   BinaryRows uses Fintype.equivFin (BinaryPosition m t b), and SmallRange uses
+   Fintype.equivFin (ReplicatedWire weight).  These are the arithmetic-local
+   uniformity gap.
+
+Eliminated occurrence enumeration
+---------------------------------
+The evaluator no longer calls occurrenceSlot, occurrenceActive,
+Structured.dataLeaf, or their Fintype.equivFin (Occurrence sigma N) decoder.
+ExplicitOccurrenceSlots and ExplicitRelationalLeaves replace that entire path.
+Structured.timeLeaf and relationLeaf do not use the old occurrence enumeration
+in their definitions.
+
+Explicit multiplication interface and precise missing wrapper
+-------------------------------------------------------------
+DyadicExplicitUniformIndexed.uniformPortCircuit and
+DyadicMultiplicationNumeric.Table now give a concrete unsigned dyadic
+multiplication circuit and numeric local source descriptor.  They do not yet
+compile an ArithAtom (ValueRef sigma n N): the missing concrete layer maps each
+signed rational ValueRef to fixed dyadic magnitude/sign operands, invokes the
+unsigned multiplication ports for every product, combines signs, denominators,
+and additions, then implements eq/lt.  Until this signed atom wrapper is proved,
+replacing finiteCompileAtom would require an unproved whole-leaf correctness
+hypothesis and therefore is not part of the final certificate above.

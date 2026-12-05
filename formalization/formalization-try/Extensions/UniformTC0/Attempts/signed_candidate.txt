@@ -1,0 +1,14 @@
+theorem neg_emod_eq_iff (x r m : Int) :
+    (-x) % m = r % m ↔ x % m = (-r) % m := by
+  change -x ≡ r [ZMOD m] ↔ x ≡ -r [ZMOD m]
+  constructor
+  · intro h
+    simpa only [neg_neg] using Int.ModEq.neg h
+  · intro h
+    simpa only [neg_neg] using Int.ModEq.neg h
+
+theorem natCast_emod_eq (x m : Nat) :
+    ((x % m : Nat) : Int) = (x : Int) % (m : Int) := by
+  first
+  | simp
+  | norm_cast

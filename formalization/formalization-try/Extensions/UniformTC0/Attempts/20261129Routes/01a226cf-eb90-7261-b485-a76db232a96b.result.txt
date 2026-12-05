@@ -1,0 +1,92 @@
+Assuming the two supplied lemmas are in scope:
+
+```lean
+theorem sum_two_points_family {m k : Nat} (a b : Fin m) (hne : a ≠ b)
+    (e : Fin k → Fin m) (hinj : Function.Injective e)
+    (ha : ∀ j, e j ≠ a) (hb : ∀ j, e j ≠ b)
+    (p : Fin k → Prop) [DecidablePred p] (v : Fin m → Bool) :
+    (∑ x : Fin m,
+        if ((x = a ∨ x = b) ∨ ∃ j, p j ∧ e j = x) ∧ v x = true
+        then (1 : Nat) else 0) =
+      (if v a then 1 else 0) + (if v b then 1 else 0) +
+        (∑ j : Fin k, if p j ∧ v (e j) = true then (1 : Nat) else 0) := by
+  classical
+  have hpoint : ∀ x : Fin m,
+      (if (((x = a ∨ x = b) ∨ ∃ j : Fin k, p j ∧ e j = x) ∧ v x = true)
+          then (1 : Nat) else 0) =
+        (if (x = a ∨ x = b) ∧ v x = true then (1 : Nat) else 0) +
+          (if (∃ j : Fin k, p j ∧ e j = x) ∧ v x = true then
+            (1 : Nat) else 0) := by
+    intro x
+    by_cases hv : v x = true
+    · by_cases hA : x = a ∨ x = b
+      · by_cases hB : ∃ j : Fin k, p j ∧ e j = x
+        · exfalso
+          rcases hB with ⟨j, _hpj, hej⟩
+          rcases hA with hxa | hxb
+          · exact ha j (hej.trans hxa)
+          · exact hb j (hej.trans hxb)
+        · simp [hv, hA, hB]
+      · by_cases hB : ∃ j : Fin k, p j ∧ e j = x
+        · simp [hv, hA, hB]
+        · simp [hv, hA, hB]
+    · simp [hv]
+  have hsplit :
+      (∑ x : Fin m,
+          if (((x = a ∨ x = b) ∨ ∃ j : Fin k, p j ∧ e j = x) ∧ v x = true)
+          then (1 : Nat) else 0) =
+        (∑ x : Fin m,
+          if (x = a ∨ x = b) ∧ v x = true then (1 : Nat) else 0) +
+        (∑ x : Fin m,
+          if (∃ j : Fin k, p j ∧ e j = x) ∧ v x = true then
+            (1 : Nat) else 0) := by
+    rw [← Finset.sum_add_distrib]
+    apply Finset.sum_congr rfl
+    intro x _
+    exact hpoint x
+  have hleft :
+      (∑ x : Fin m, if (x = a ∨ x = b) ∧ v x = true then
+        (1 : Nat) else 0) =
+        (if v a then 1 else 0) + (if v b then 1 else 0) := by
+    simpa using sum_two_points a b hne v
+  have hright :
+      (∑ x : Fin m, if (∃ j : Fin k, p j ∧ e j = x) ∧ v x = true then
+        (1 : Nat) else 0) =
+        (∑ j : Fin k, if p j ∧ v (e j) = true then (1 : Nat) else 0) := by
+    refine sum_embedding_support e hinj
+      (fun x : Fin m =>
+        if (∃ j : Fin k, p j ∧ e j = x) ∧ v x = true then (1 : Nat) else 0)
+      (fun j : Fin k => if p j ∧ v (e j) = true then (1 : Nat) else 0) ?_ ?_
+    · intro j
+      have hiff : (∃ j' : Fin k, p j' ∧ e j' = e j) ↔ p j := by
+        constructor
+        · rintro ⟨j', hpj', hej'⟩
+          have hjj' : j' = j := hinj hej'
+          simpa [hjj'] using hpj'
+        · intro hpj
+          exact ⟨j, hpj, rfl⟩
+      simp [hiff]
+    · intro i hout_i
+      have hnone : ¬ ∃ j : Fin k, p j ∧ e j = i := by
+        rintro ⟨j, _hpj, hej⟩
+        exact hout_i j hej
+      simp [hnone]
+  calc
+    (∑ x : Fin m,
+        if (((x = a ∨ x = b) ∨ ∃ j : Fin k, p j ∧ e j = x) ∧ v x = true)
+        then (1 : Nat) else 0)
+        = (∑ x : Fin m,
+            if (x = a ∨ x = b) ∧ v x = true then (1 : Nat) else 0) +
+          (∑ x : Fin m,
+            if (∃ j : Fin k, p j ∧ e j = x) ∧ v x = true then
+              (1 : Nat) else 0) := hsplit
+    _ = ((if v a then 1 else 0) + (if v b then 1 else 0)) +
+          (∑ x : Fin m,
+            if (∃ j : Fin k, p j ∧ e j = x) ∧ v x = true then
+              (1 : Nat) else 0) := by rw [hleft]
+    _ = ((if v a then 1 else 0) + (if v b then 1 else 0)) +
+          (∑ j : Fin k, if p j ∧ v (e j) = true then (1 : Nat) else 0) := by
+      rw [hright]
+```
+
+Lean execution was unavailable in this sandbox, so the proof was not machine-checked here.

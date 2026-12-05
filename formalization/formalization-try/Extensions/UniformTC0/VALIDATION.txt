@@ -1,0 +1,63 @@
+Final validation completed — 2026-11-29
+
+Working directory: /home/heyang-li/research/Rv/formalization
+Command: UV_USE_IO_URING=0 LEAN_NUM_THREADS=2 lake build
+Actual process exit code: 0
+Build completed successfully (19745 jobs).
+Log: /tmp/rv-uniform-final-build.log
+
+CLOSED AGGREGATE THEOREMS
+UniformCompletion.lean compiled successfully in the aggregate build:
+  RV.Extensions.UniformTC0.normalizedNRABinaryUniformTC0
+  RV.Extensions.UniformTC0.normalizedFOBinaryUniformTC0
+  RV.Extensions.UniformTC0.normalizedLIABinaryUniformTC0
+  RV.Extensions.UniformTC0.normalizedNRAStandardUniformTC0
+  RV.Extensions.UniformTC0.normalizedFOStandardUniformTC0
+  RV.Extensions.UniformTC0.normalizedLIAStandardUniformTC0
+Each proves its corresponding Statement with only the vocabulary parameter.
+The statements quantify over relation order, free-variable count and formula.
+No arithmetic-operation, validator, leaf-generator, elimination or standard-
+realization hypothesis is exposed by these final theorems.
+
+TRANSITIVE KERNEL AUDIT
+KernelAudit.lean was rebuilt in the final aggregate (not merely replayed):
+  UniformTC0 axiom audit passed for 10638 theorem/definition declarations.
+Allowed transitive axioms: propext, Classical.choice, Quot.sound.
+Any other dependency causes the build to fail. The six aggregate theorem
+#print axioms outputs each list exactly these three allowed axioms.
+The main Extensions.AxiomAudit also passed for 645 RV theorem declarations.
+
+IMPORT COVERAGE AND SOURCE SCAN
+All 520 Extensions/UniformTC0/**/*.lean modules lie in KernelAudit's recursive
+import closure. Routes.lean imports all 405 Routes/**/*.lean modules.
+No module is omitted. Final textual scan found no whole-word sorry, admit,
+native_decide or unsafe, and no custom axiom declaration in these modules.
+The transitive kernel audit is the authoritative proof-dependency check.
+
+CONCRETE OBLIGATIONS CHECKED
+- Actual addition/multiplication and signed polynomial operations.
+- Actual relational leaves and complete legal-input/padding validator.
+- Exact timestamp equality, signed zero and zero-denominator behavior on all
+  bit strings, followed by legal-image checking.
+- Complete local-query table and timed serialized-input generation.
+- CanonicalQuery.validWitness: actual raw-query recognition in at most
+  50*(word.length+1) steps, including malformed-word rejection.
+- TotalQueryUniformity: recognition plus original-word replay and actual local
+  table execution, with all composition and cleanup charged.
+- StandardTC0: total raw-query relation on ordinary finite-control multitape
+  machines; logarithmic data-length clock on polynomial gate-label domains.
+- Six final binary/standard endpoints using concrete RationalOperations and
+  TimestampValidatorFamily implementations.
+
+SEMANTIC LIMITS OF THE CLAIM
+These are fixed-formula data-complexity results on the authorized normalized
+rectangular encoding. The real NRA/FO semantics and unrestricted real witnesses
+are preserved; finite input values are binary rationals interpreted in R.
+LIA is the separate integer EmbeddedFormula/IntEventDatabase extension.
+No TC0 parser from the former compact variable-length event stream and no
+combined-complexity bound in formula size are claimed.
+See SemanticReview.txt for the reviewed statement/encoding correspondence.
+
+Workflow: isolated external candidates are not proof evidence. Only the actual
+locally compiled declarations and their audited dependencies support completion.
+Final changes after this build were documentation only.

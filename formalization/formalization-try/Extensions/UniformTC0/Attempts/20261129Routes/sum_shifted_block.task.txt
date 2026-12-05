@@ -1,0 +1,1 @@
+Lean 4/mathlib local lemma: theorem sum_shifted_block (a b : Nat) (f : Fin b → Nat) : (∑ i : Fin (a+b+1), if h : a ≤ i.val ∧ i.val < a+b then f ⟨i.val-a,by omega⟩ else 0) = ∑ j : Fin b, f j := by ... . Need no sorry/custom axioms/native_decide; preferably Fin.sum_univ_add splitting into a,b,1 intervals. Return actual proof text only.

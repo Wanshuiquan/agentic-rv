@@ -1,0 +1,56 @@
+```lean
+import Mathlib
+
+private lemma emod_le_self_of_nonneg {a m : Int} (hm : 0 < m) (ha : 0 ≤ a) :
+    a % m ≤ a := by
+  have hq : 0 ≤ a / m := Int.ediv_nonneg ha (le_of_lt hm)
+  have hp : 0 ≤ m * (a / m) := mul_nonneg (le_of_lt hm) hq
+  have h := Int.emod_add_mul_ediv a m
+  linarith
+
+private lemma dvd_emod_sub_self (a m : Int) : m ∣ a % m - a := by
+  refine ⟨-(a / m), ?_⟩
+  calc
+    a % m - a = -(m * (a / m)) := by
+      linarith [Int.emod_add_mul_ediv a m]
+    _ = m * (-(a / m)) := by ring
+
+private lemma dvd_sub_emod_self (a m : Int) : m ∣ a - a % m := by
+  refine ⟨a / m, ?_⟩
+  linarith [Int.emod_add_mul_ediv a m]
+
+private lemma emod_eq_emod_of_dvd_sub {a b m : Int} (h : m ∣ a - b) :
+    a % m = b % m := by
+  rw [Int.emod_eq_emod_iff_emod_sub_eq_zero]
+  exact (Int.dvd_iff_emod_eq_zero).mp h
+
+theorem sampleAbove_spec (a x m : Int) (hm : 0 < m) (hax : a < x) :
+    let y := a + 1 + (x - a - 1) % m;
+    a < y ∧ y ≤ x ∧ y ≤ a + m ∧ y % m = x % m := by
+  dsimp only
+  have hd0 : 0 ≤ x - a - 1 := by omega
+  have hr0 : 0 ≤ (x - a - 1) % m := Int.emod_nonneg _ (ne_of_gt hm)
+  have hrm : (x - a - 1) % m < m := Int.emod_lt_of_pos _ hm
+  have hrle : (x - a - 1) % m ≤ x - a - 1 :=
+    emod_le_self_of_nonneg hm hd0
+  refine ⟨by omega, by omega, by omega, ?_⟩
+  apply emod_eq_emod_of_dvd_sub
+  rw [show a + 1 + (x - a - 1) % m - x =
+      (x - a - 1) % m - (x - a - 1) by ring]
+  exact dvd_emod_sub_self (x - a - 1) m
+
+theorem sampleBelow_spec (b x m : Int) (hm : 0 < m) (hxb : x < b) :
+    let y := b - 1 - (b - 1 - x) % m;
+    y < b ∧ x ≤ y ∧ b - m ≤ y ∧ y % m = x % m := by
+  dsimp only
+  have hd0 : 0 ≤ b - 1 - x := by omega
+  have hr0 : 0 ≤ (b - 1 - x) % m := Int.emod_nonneg _ (ne_of_gt hm)
+  have hrm : (b - 1 - x) % m < m := Int.emod_lt_of_pos _ hm
+  have hrle : (b - 1 - x) % m ≤ b - 1 - x :=
+    emod_le_self_of_nonneg hm hd0
+  refine ⟨by omega, by omega, by omega, ?_⟩
+  apply emod_eq_emod_of_dvd_sub
+  rw [show b - 1 - (b - 1 - x) % m - x =
+      (b - 1 - x) - (b - 1 - x) % m by ring]
+  exact dvd_sub_emod_self (b - 1 - x) m
+```

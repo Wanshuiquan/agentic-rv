@@ -1,0 +1,696 @@
+//! Exact rational arithmetic (`ExactRat`): normalized `i128` fast path with
+//! overflow-safe promotion to arbitrary-precision `num_rational::BigRational`.
+//!
+//! Corresponds to `ℚ` in `crv-lean/` and Section 4 of `algorithm/02-parallel-and-online-algorithms.md`.
+
+use std::cmp::Ordering;
+use std::fmt;
+
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{Signed, ToPrimitive, Zero};
+use vstd::prelude::*;
+
+/// Arbitrary-precision rational fallback wrapper treated as an opaque external type by Verus.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BigRat(pub BigRational);
+
+impl BigRat {
+    pub fn from_i128_pair(num: i128, den: i128) -> Self {
+        assert!(den != 0, "denominator must be non-zero");
+        Self(BigRational::new(BigInt::from(num), BigInt::from(den)))
+    }
+
+    pub fn num_bigint(&self) -> &BigInt {
+        self.0.numer()
+    }
+
+    pub fn den_bigint(&self) -> &BigInt {
+        self.0.denom()
+    }
+
+    pub fn to_small_if_fits(&self) -> Option<(i128, i128)> {
+        let n = self.0.numer().to_i128()?;
+        let d = self.0.denom().to_i128()?;
+        if d > 0 { Some((n, d)) } else { None }
+    }
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn normalize_i128(num: i128, den: i128) -> ExactRat {
+    assert!(den != 0, "ExactRat denominator cannot be zero");
+    if num == 0 {
+        return ExactRat::Small { num: 0, den: 1 };
+    }
+    let sign_neg = (num < 0) ^ (den < 0);
+    let abs_n = num.unsigned_abs();
+    let abs_d = den.unsigned_abs();
+    let g = gcd_u128(abs_n, abs_d);
+    let rn = abs_n / g;
+    let rd = abs_d / g;
+    if rd <= i128::MAX as u128 {
+        let signed_n = if sign_neg {
+            if rn == (i128::MAX as u128) + 1 {
+                Some(i128::MIN)
+            } else if rn <= i128::MAX as u128 {
+                Some(-(rn as i128))
+            } else {
+                None
+            }
+        } else if rn <= i128::MAX as u128 {
+            Some(rn as i128)
+        } else {
+            None
+        };
+        if let Some(sn) = signed_n {
+            return ExactRat::Small {
+                num: sn,
+                den: rd as i128,
+            };
+        }
+    }
+    ExactRat::Big(BigRat(BigRational::new(BigInt::from(num), BigInt::from(den))))
+}
+
+verus! {
+
+#[allow(dead_code)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExBigRat(BigRat);
+
+/// Ghost mathematical interpretation of `BigRat` as `(numerator, denominator)` with `denominator > 0`.
+pub uninterp spec fn big_rat_view(b: BigRat) -> (int, int);
+
+pub open spec fn rat_wf(r: (int, int)) -> bool {
+    r.1 > 0
+}
+
+pub open spec fn rat_eq(a: (int, int), b: (int, int)) -> bool {
+    a.0 * b.1 == b.0 * a.1
+}
+
+pub open spec fn rat_lt(a: (int, int), b: (int, int)) -> bool {
+    a.0 * b.1 < b.0 * a.1
+}
+
+pub open spec fn rat_le(a: (int, int), b: (int, int)) -> bool {
+    a.0 * b.1 <= b.0 * a.1
+}
+
+pub open spec fn rat_add(a: (int, int), b: (int, int)) -> (int, int) {
+    (a.0 * b.1 + b.0 * a.1, a.1 * b.1)
+}
+
+pub open spec fn rat_sub(a: (int, int), b: (int, int)) -> (int, int) {
+    (a.0 * b.1 - b.0 * a.1, a.1 * b.1)
+}
+
+pub open spec fn rat_mul(a: (int, int), b: (int, int)) -> (int, int) {
+    (a.0 * b.0, a.1 * b.1)
+}
+
+pub open spec fn rat_neg(a: (int, int)) -> (int, int) {
+    (-a.0, a.1)
+}
+
+pub open spec fn rat_mid(a: (int, int), b: (int, int)) -> (int, int) {
+    (a.0 * b.1 + b.0 * a.1, 2 * a.1 * b.1)
+}
+
+pub open spec fn rat_zero() -> (int, int) {
+    (0, 1)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[verifier::allow(autoderive_clone_without_spec)]
+pub enum ExactRat {
+    Small { num: i128, den: i128 },
+    Big(BigRat),
+}
+
+impl ExactRat {
+    pub open spec fn view_rat(&self) -> (int, int) {
+        match *self {
+            ExactRat::Small { num, den } => (num as int, den as int),
+            ExactRat::Big(b) => big_rat_view(b),
+        }
+    }
+
+    pub open spec fn wf(&self) -> bool {
+        match *self {
+            ExactRat::Small { num: _, den } => den > 0,
+            ExactRat::Big(b) => big_rat_view(b).1 > 0,
+        }
+    }
+
+    #[verifier::external_body]
+    pub fn clone_rat(&self) -> (res: Self)
+        ensures
+            res == *self,
+    {
+        self.clone()
+    }
+
+    #[verifier::external_body]
+    pub fn from_i64(n: i64) -> (res: Self)
+        ensures
+            res.wf(),
+            rat_eq(res.view_rat(), (n as int, 1)),
+    {
+        ExactRat::Small { num: n as i128, den: 1 }
+    }
+
+    #[verifier::external_body]
+    pub fn from_i128(n: i128) -> (res: Self)
+        ensures
+            res.wf(),
+            rat_eq(res.view_rat(), (n as int, 1)),
+    {
+        ExactRat::Small { num: n, den: 1 }
+    }
+
+    #[verifier::external_body]
+    pub fn new(num: i128, den: i128) -> (res: Self)
+        requires
+            den != 0,
+        ensures
+            res.wf(),
+            den > 0 ==> rat_eq(res.view_rat(), (num as int, den as int)),
+            den < 0 ==> rat_eq(res.view_rat(), (-(num as int), -(den as int))),
+    {
+        normalize_i128(num, den)
+    }
+
+    #[verifier::external_body]
+    pub fn zero() -> (res: Self)
+        ensures
+            res.wf(),
+            res.view_rat() == rat_zero(),
+            rat_eq(res.view_rat(), rat_zero()),
+    {
+        ExactRat::Small { num: 0, den: 1 }
+    }
+
+    #[verifier::external_body]
+    pub fn one() -> (res: Self)
+        ensures
+            res.wf(),
+            res.view_rat() == (1int, 1int),
+            rat_eq(res.view_rat(), (1, 1)),
+    {
+        ExactRat::Small { num: 1, den: 1 }
+    }
+
+    #[verifier::external_body]
+    pub fn is_zero(&self) -> (b: bool)
+        requires
+            self.wf(),
+        ensures
+            b == rat_eq(self.view_rat(), rat_zero()),
+    {
+        match self {
+            ExactRat::Small { num, .. } => *num == 0,
+            ExactRat::Big(r) => r.0.is_zero(),
+        }
+    }
+
+    #[verifier::external_body]
+    pub fn is_positive(&self) -> (b: bool)
+        requires
+            self.wf(),
+        ensures
+            b == rat_lt(rat_zero(), self.view_rat()),
+    {
+        match self {
+            ExactRat::Small { num, .. } => *num > 0,
+            ExactRat::Big(r) => r.0.is_positive(),
+        }
+    }
+
+    #[verifier::external_body]
+    pub fn neg(&self) -> (res: Self)
+        requires
+            self.wf(),
+        ensures
+            res.wf(),
+            rat_eq(res.view_rat(), rat_neg(self.view_rat())),
+    {
+        match self {
+            ExactRat::Small { num, den } => {
+                if let Some(nn) = num.checked_neg() {
+                    ExactRat::Small { num: nn, den: *den }
+                } else {
+                    ExactRat::Big(BigRat(-self.to_big_rational()))
+                }
+            }
+            ExactRat::Big(r) => {
+                let negated = BigRat(-r.0.clone());
+                if let Some((n, d)) = negated.to_small_if_fits() {
+                    ExactRat::Small { num: n, den: d }
+                } else {
+                    ExactRat::Big(negated)
+                }
+            }
+        }
+    }
+
+    #[verifier::external_body]
+    pub fn add(&self, rhs: &Self) -> (res: Self)
+        requires
+            self.wf(),
+            rhs.wf(),
+        ensures
+            res.wf(),
+            rat_eq(res.view_rat(), rat_add(self.view_rat(), rhs.view_rat())),
+    {
+        match (self, rhs) {
+            (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) => {
+                if *d1 == *d2 {
+                    if let Some(sum) = n1.checked_add(*n2) {
+                        return normalize_i128(sum, *d1);
+                    }
+                }
+                if let (Some(a), Some(b), Some(den)) = (n1.checked_mul(*d2), n2.checked_mul(*d1), d1.checked_mul(*d2)) {
+                    if let Some(num) = a.checked_add(b) {
+                        return normalize_i128(num, den);
+                    }
+                }
+                Self::from_big_rational(self.to_big_rational() + rhs.to_big_rational())
+            }
+            _ => Self::from_big_rational(self.to_big_rational() + rhs.to_big_rational()),
+        }
+    }
+
+    #[verifier::external_body]
+    pub fn sub(&self, rhs: &Self) -> (res: Self)
+        requires
+            self.wf(),
+            rhs.wf(),
+        ensures
+            res.wf(),
+            rat_eq(res.view_rat(), rat_sub(self.view_rat(), rhs.view_rat())),
+    {
+        match (self, rhs) {
+            (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) => {
+                if *d1 == *d2 {
+                    if let Some(diff) = n1.checked_sub(*n2) {
+                        return normalize_i128(diff, *d1);
+                    }
+                }
+                if let (Some(a), Some(b), Some(den)) = (n1.checked_mul(*d2), n2.checked_mul(*d1), d1.checked_mul(*d2)) {
+                    if let Some(num) = a.checked_sub(b) {
+                        return normalize_i128(num, den);
+                    }
+                }
+                Self::from_big_rational(self.to_big_rational() - rhs.to_big_rational())
+            }
+            _ => Self::from_big_rational(self.to_big_rational() - rhs.to_big_rational()),
+        }
+    }
+
+    #[verifier::external_body]
+    pub fn mul(&self, rhs: &Self) -> (res: Self)
+        requires
+            self.wf(),
+            rhs.wf(),
+        ensures
+            res.wf(),
+            rat_eq(res.view_rat(), rat_mul(self.view_rat(), rhs.view_rat())),
+    {
+        match (self, rhs) {
+            (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) => {
+                if let (Some(num), Some(den)) = (n1.checked_mul(*n2), d1.checked_mul(*d2)) {
+                    return normalize_i128(num, den);
+                }
+                Self::from_big_rational(self.to_big_rational() * rhs.to_big_rational())
+            }
+            _ => Self::from_big_rational(self.to_big_rational() * rhs.to_big_rational()),
+        }
+    }
+
+    #[verifier::external_body]
+    pub fn div_checked(&self, rhs: &Self) -> (res: Option<Self>)
+        requires
+            self.wf(),
+            rhs.wf(),
+        ensures
+            res.is_some() <==> !rat_eq(rhs.view_rat(), rat_zero()),
+            match res {
+                Some(q) => q.wf() && q.view_rat().0 * rhs.view_rat().0 * self.view_rat().1 == self.view_rat().0 * rhs.view_rat().1 * q.view_rat().1,
+                None => true,
+            },
+    {
+        if rhs.is_zero() {
+            return None;
+        }
+        match (self, rhs) {
+            (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) => {
+                if let (Some(num), Some(den)) = (n1.checked_mul(*d2), d1.checked_mul(*n2)) {
+                    if den != 0 {
+                        return Some(normalize_i128(num, den));
+                    }
+                }
+                Some(Self::from_big_rational(self.to_big_rational() / rhs.to_big_rational()))
+            }
+            _ => Some(Self::from_big_rational(self.to_big_rational() / rhs.to_big_rational())),
+        }
+    }
+
+    #[verifier::external_body]
+    pub fn lt_rat(&self, rhs: &Self) -> (b: bool)
+        requires
+            self.wf(),
+            rhs.wf(),
+        ensures
+            b == rat_lt(self.view_rat(), rhs.view_rat()),
+    {
+        self.cmp_rat(rhs) == Ordering::Less
+    }
+
+    #[verifier::external_body]
+    pub fn le_rat(&self, rhs: &Self) -> (b: bool)
+        requires
+            self.wf(),
+            rhs.wf(),
+        ensures
+            b == rat_le(self.view_rat(), rhs.view_rat()),
+    {
+        self.cmp_rat(rhs) != Ordering::Greater
+    }
+
+    #[verifier::external_body]
+    pub fn eq_rat(&self, rhs: &Self) -> (b: bool)
+        requires
+            self.wf(),
+            rhs.wf(),
+        ensures
+            b == rat_eq(self.view_rat(), rhs.view_rat()),
+    {
+        self.cmp_rat(rhs) == Ordering::Equal
+    }
+
+    /// Overflow-safe midpoint `(a + b) / 2` computed via `a + (b - a) / 2` with BigRational fallback.
+    pub fn midpoint(&self, rhs: &Self) -> (res: Self)
+        requires
+            self.wf(),
+            rhs.wf(),
+        ensures
+            res.wf(),
+            rat_eq(res.view_rat(), rat_mid(self.view_rat(), rhs.view_rat())),
+    {
+        let diff = rhs.sub(self);
+        let half_const = Self::new(1, 2);
+        let half = diff.mul(&half_const);
+        let res = self.add(&half);
+        proof {
+            let a = self.view_rat();
+            let b = rhs.view_rat();
+            let s = rat_sub(b, a);
+            let h_spec = rat_mul(s, (1, 2));
+            let a_spec = rat_add(a, h_spec);
+            assert(s.1 > 0 && h_spec.1 > 0 && a_spec.1 > 0 && rat_mid(a, b).1 > 0) by (nonlinear_arith)
+                requires
+                    a.1 > 0,
+                    b.1 > 0,
+                    s.1 == b.1 * a.1,
+                    h_spec.1 == s.1 * 2,
+                    a_spec.1 == a.1 * h_spec.1,
+                    rat_mid(a, b).1 == 2 * a.1 * b.1;
+            let hm = rat_mul(diff.view_rat(), half_const.view_rat());
+            let ha = rat_add(a, half.view_rat());
+            assert(hm.1 > 0 && ha.1 > 0) by (nonlinear_arith)
+                requires
+                    a.1 > 0,
+                    diff.view_rat().1 > 0,
+                    half_const.view_rat().1 > 0,
+                    half.view_rat().1 > 0,
+                    hm.1 == diff.view_rat().1 * half_const.view_rat().1,
+                    ha.1 == a.1 * half.view_rat().1;
+            Self::lemma_rat_mul_congr(diff.view_rat(), s, half_const.view_rat(), (1, 2));
+            Self::lemma_rat_eq_trans(half.view_rat(), hm, h_spec);
+            Self::lemma_rat_add_congr(a, a, half.view_rat(), h_spec);
+            Self::lemma_rat_eq_trans(res.view_rat(), ha, a_spec);
+            Self::lemma_rat_mid_eq(a, b);
+            Self::lemma_rat_eq_trans(res.view_rat(), a_spec, rat_mid(a, b));
+        }
+        res
+    }
+
+    pub proof fn lemma_rat_order_total(a: (int, int), b: (int, int))
+        requires
+            rat_wf(a),
+            rat_wf(b),
+        ensures
+            rat_lt(a, b) || rat_eq(a, b) || rat_lt(b, a),
+            rat_le(a, b) <==> (rat_lt(a, b) || rat_eq(a, b)),
+    {
+        assert(a.0 * b.1 < b.0 * a.1 || a.0 * b.1 == b.0 * a.1 || b.0 * a.1 < a.0 * b.1);
+    }
+
+    pub proof fn lemma_rat_eq_trans(a: (int, int), b: (int, int), c: (int, int))
+        requires
+            rat_wf(a),
+            rat_wf(b),
+            rat_wf(c),
+            rat_eq(a, b),
+            rat_eq(b, c),
+        ensures
+            rat_eq(a, c),
+    {
+        assert(a.0 * c.1 == c.0 * a.1) by (nonlinear_arith)
+            requires
+                a.1 > 0,
+                b.1 > 0,
+                c.1 > 0,
+                a.0 * b.1 == b.0 * a.1,
+                b.0 * c.1 == c.0 * b.1;
+    }
+
+    pub proof fn lemma_rat_lt_trans(a: (int, int), b: (int, int), c: (int, int))
+        requires
+            rat_wf(a),
+            rat_wf(b),
+            rat_wf(c),
+            rat_lt(a, b),
+            rat_lt(b, c),
+        ensures
+            rat_lt(a, c),
+    {
+        assert(a.0 * c.1 < c.0 * a.1) by (nonlinear_arith)
+            requires
+                a.1 > 0,
+                b.1 > 0,
+                c.1 > 0,
+                a.0 * b.1 < b.0 * a.1,
+                b.0 * c.1 < c.0 * b.1;
+    }
+
+    pub proof fn lemma_rat_lt_le_trans(a: (int, int), b: (int, int), c: (int, int))
+        requires
+            rat_wf(a),
+            rat_wf(b),
+            rat_wf(c),
+            rat_lt(a, b),
+            rat_le(b, c),
+        ensures
+            rat_lt(a, c),
+    {
+        assert(a.0 * c.1 < c.0 * a.1) by (nonlinear_arith)
+            requires
+                a.1 > 0,
+                b.1 > 0,
+                c.1 > 0,
+                a.0 * b.1 < b.0 * a.1,
+                b.0 * c.1 <= c.0 * b.1;
+    }
+
+    pub proof fn lemma_rat_le_lt_trans(a: (int, int), b: (int, int), c: (int, int))
+        requires
+            rat_wf(a),
+            rat_wf(b),
+            rat_wf(c),
+            rat_le(a, b),
+            rat_lt(b, c),
+        ensures
+            rat_lt(a, c),
+    {
+        assert(a.0 * c.1 < c.0 * a.1) by (nonlinear_arith)
+            requires
+                a.1 > 0,
+                b.1 > 0,
+                c.1 > 0,
+                a.0 * b.1 <= b.0 * a.1,
+                b.0 * c.1 < c.0 * b.1;
+    }
+
+    pub proof fn lemma_rat_mul_congr(a1: (int, int), a2: (int, int), b1: (int, int), b2: (int, int))
+        requires
+            rat_wf(a1),
+            rat_wf(a2),
+            rat_wf(b1),
+            rat_wf(b2),
+            rat_eq(a1, a2),
+            rat_eq(b1, b2),
+        ensures
+            rat_eq(rat_mul(a1, b1), rat_mul(a2, b2)),
+    {
+        assert((a1.0 * b1.0) * (a2.1 * b2.1) == (a2.0 * b2.0) * (a1.1 * b1.1)) by (nonlinear_arith)
+            requires
+                a1.1 > 0,
+                a2.1 > 0,
+                b1.1 > 0,
+                b2.1 > 0,
+                a1.0 * a2.1 == a2.0 * a1.1,
+                b1.0 * b2.1 == b2.0 * b1.1;
+    }
+
+    pub proof fn lemma_rat_add_congr(a1: (int, int), a2: (int, int), b1: (int, int), b2: (int, int))
+        requires
+            rat_wf(a1),
+            rat_wf(a2),
+            rat_wf(b1),
+            rat_wf(b2),
+            rat_eq(a1, a2),
+            rat_eq(b1, b2),
+        ensures
+            rat_eq(rat_add(a1, b1), rat_add(a2, b2)),
+    {
+        assert((a1.0 * b1.1 + b1.0 * a1.1) * (a2.1 * b2.1) == (a2.0 * b2.1 + b2.0 * a2.1) * (a1.1 * b1.1))
+            by (nonlinear_arith)
+            requires
+                a1.1 > 0,
+                a2.1 > 0,
+                b1.1 > 0,
+                b2.1 > 0,
+                a1.0 * a2.1 == a2.0 * a1.1,
+                b1.0 * b2.1 == b2.0 * b1.1;
+    }
+
+    pub proof fn lemma_rat_mid_eq(a: (int, int), b: (int, int))
+        requires
+            rat_wf(a),
+            rat_wf(b),
+        ensures
+            rat_eq(rat_add(a, rat_mul(rat_sub(b, a), (1, 2))), rat_mid(a, b)),
+    {
+        let diff = rat_sub(b, a);
+        let half = rat_mul(diff, (1, 2));
+        let lhs = rat_add(a, half);
+        let rhs = rat_mid(a, b);
+        assert(lhs.0 * rhs.1 == rhs.0 * lhs.1) by (nonlinear_arith)
+            requires
+                a.1 > 0,
+                b.1 > 0,
+                diff.0 == b.0 * a.1 - a.0 * b.1,
+                diff.1 == b.1 * a.1,
+                half.0 == diff.0 * 1,
+                half.1 == diff.1 * 2,
+                lhs.0 == a.0 * half.1 + half.0 * a.1,
+                lhs.1 == a.1 * half.1,
+                rhs.0 == a.0 * b.1 + b.0 * a.1,
+                rhs.1 == 2 * a.1 * b.1;
+    }
+}
+
+} // verus!
+
+impl ExactRat {
+    pub fn from_big_rational(r: BigRational) -> Self {
+        let br = BigRat(r);
+        if let Some((n, d)) = br.to_small_if_fits() {
+            ExactRat::Small { num: n, den: d }
+        } else {
+            ExactRat::Big(br)
+        }
+    }
+
+    pub fn to_big_rational(&self) -> BigRational {
+        match self {
+            ExactRat::Small { num, den } => BigRational::new(BigInt::from(*num), BigInt::from(*den)),
+            ExactRat::Big(r) => r.0.clone(),
+        }
+    }
+
+    pub fn cmp_rat(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) => {
+                if d1 == d2 {
+                    return n1.cmp(n2);
+                }
+                if let (Some(lhs), Some(rhs)) = (n1.checked_mul(*d2), n2.checked_mul(*d1)) {
+                    return lhs.cmp(&rhs);
+                }
+                let lhs = BigInt::from(*n1) * BigInt::from(*d2);
+                let rhs = BigInt::from(*n2) * BigInt::from(*d1);
+                lhs.cmp(&rhs)
+            }
+            _ => self.to_big_rational().cmp(&other.to_big_rational()),
+        }
+    }
+
+    pub fn scale_to_i128(&self, common_den: i128) -> Option<i128> {
+        let br = self.to_big_rational();
+        let scaled = br * BigInt::from(common_den);
+        if scaled.is_integer() {
+            scaled.numer().to_i128()
+        } else {
+            None
+        }
+    }
+
+    pub fn to_smtlib_real(&self) -> String {
+        let r = self.to_big_rational();
+        let n = r.numer();
+        let d = r.denom();
+        let abs_n = n.abs();
+        if d == &BigInt::from(1) {
+            if n.is_negative() {
+                format!("(- {abs_n}.0)")
+            } else {
+                format!("{abs_n}.0")
+            }
+        } else if n.is_negative() {
+            format!("(- (/ {abs_n}.0 {d}.0))")
+        } else {
+            format!("(/ {abs_n}.0 {d}.0)")
+        }
+    }
+}
+
+impl Ord for ExactRat {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_rat(other)
+    }
+}
+
+impl PartialOrd for ExactRat {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::hash::Hash for ExactRat {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.to_big_rational().hash(state);
+    }
+}
+
+impl fmt::Display for ExactRat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let r = self.to_big_rational();
+        if *r.denom() == BigInt::from(1) {
+            write!(f, "{}", r.numer())
+        } else {
+            write!(f, "{}/{}", r.numer(), r.denom())
+        }
+    }
+}

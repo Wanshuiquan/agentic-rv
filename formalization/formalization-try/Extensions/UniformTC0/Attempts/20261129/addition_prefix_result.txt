@@ -1,0 +1,55 @@
+```lean
+open scoped BigOperators
+
+lemma full_adder (x y c : Bool) :
+    bval ((x != y) != c) + 2 * bval ((x && y) || ((x || y) && c))
+      = bval x + bval y + bval c := by
+  cases x <;> cases y <;> cases c <;> rfl
+
+lemma carry_step (l r : Nat → Bool) (t : Nat) :
+    bval (sumBit l r t) * 2 ^ t + bval (carry l r (t + 1)) * 2 ^ (t + 1)
+      = bval (l t) * 2 ^ t + bval (r t) * 2 ^ t
+        + bval (carry l r t) * 2 ^ t := by
+  have h := full_adder (l t) (r t) (carry l r t)
+  simp only [sumBit, carry] at h ⊢
+  calc
+    bval ((l t != r t) != carry l r t) * 2 ^ t
+        + bval ((l t && r t) || ((l t || r t) && carry l r t)) * 2 ^ (t + 1)
+      = (bval ((l t != r t) != carry l r t)
+          + 2 * bval ((l t && r t) || ((l t || r t) && carry l r t))) * 2 ^ t := by
+            rw [pow_succ]
+            ring
+    _ = (bval (l t) + bval (r t) + bval (carry l r t)) * 2 ^ t := by
+            rw [h]
+    _ = bval (l t) * 2 ^ t + bval (r t) * 2 ^ t
+          + bval (carry l r t) * 2 ^ t := by
+            ring
+
+theorem prefix_identity (l r : Nat → Bool) (t : Nat) :
+    (∑ j in Finset.range t, bval (sumBit l r j) * 2 ^ j)
+      + bval (carry l r t) * 2 ^ t
+      = (∑ j in Finset.range t, bval (l j) * 2 ^ j)
+      + (∑ j in Finset.range t, bval (r j) * 2 ^ j) := by
+  induction t with
+  | zero => simp [bval, carry]
+  | succ t ih =>
+      simp only [Finset.sum_range_succ]
+      calc
+        ((∑ j in Finset.range t, bval (sumBit l r j) * 2 ^ j)
+            + bval (sumBit l r t) * 2 ^ t)
+          + bval (carry l r (t + 1)) * 2 ^ (t + 1)
+          = ((∑ j in Finset.range t, bval (sumBit l r j) * 2 ^ j)
+              + bval (carry l r t) * 2 ^ t)
+            + (bval (l t) * 2 ^ t + bval (r t) * 2 ^ t) := by
+              rw [add_assoc, carry_step l r t]
+              ring
+        _ = ((∑ j in Finset.range t, bval (l j) * 2 ^ j)
+              + (∑ j in Finset.range t, bval (r j) * 2 ^ j))
+            + (bval (l t) * 2 ^ t + bval (r t) * 2 ^ t) := by
+              rw [ih]
+        _ = ((∑ j in Finset.range t, bval (l j) * 2 ^ j)
+              + bval (l t) * 2 ^ t)
+            + ((∑ j in Finset.range t, bval (r j) * 2 ^ j)
+              + bval (r t) * 2 ^ t) := by
+              ring
+```

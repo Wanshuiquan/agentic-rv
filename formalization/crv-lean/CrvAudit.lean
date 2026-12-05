@@ -1,0 +1,99 @@
+import CrvBase
+import CrvBlock1
+import CrvBlock2
+import CrvBlock3
+import CrvBlock4
+import Lean.Util.CollectAxioms
+
+/-!
+# CRV Audit Module
+
+Verifies that all Phase 2 formalization modules (`EventSequence`, `Logic`, `CrvBase`,
+`CrvBlock1`, `CrvBlock2`, `CrvBlock3`, `CrvBlock4`) build cleanly, expose the headline
+specification, compiler, and complexity theorems, and depend only on the standard Lean axioms
+`[propext, Classical.choice, Quot.sound]` with zero `sorry`, custom `axiom`, or `native_decide`.
+-/
+
+section HeadlineChecks
+
+-- Block 1: Strict bridge, horizon locality, and Dogwood correspondence
+#check @CRV.indexedTrace_iff_eventSequence_of_strict
+#check @CRV.CoreFormula.sat_rename
+#check @CRV.CoreFormula.exR_disj
+#check @CRV.CoreFormula.exR_conj_indep
+#check @CRV.CoreFormula.exR_once
+#check @CRV.CoreFormula.exR_eventually
+#check @CRV.CoreFormula.exR_prev
+#check @CRV.CoreFormula.exR_next
+#check @CRV.witness_localization
+#check @CRV.horizon_locality
+#check @CRV.past_only_prefix_invariance
+#check @CRV.watermark_stability
+#check @CRV.Dogwood.dogwood_safe_fragment_sound
+#check @CRV.Dogwood.open_tp_modes_diverge
+#check @CRV.Dogwood.exists_tp_modes_agree
+
+-- Block 2: Sign-split & Helly RQC (1-variable existential over R and Q) + cost
+#check @CRV.signSplit_sound
+#check @CRV.signSplitBoundQ_sound
+#check @CRV.hellyDecideK_iff_exists
+#check @CRV.hellyDecideQ_iff_exists_real
+#check @CRV.hellyEvalWithCost_fst_eq
+#check @CRV.hellyEvalWithCost_work_le
+#check @CRV.hellyEvalWithCost_span_le
+#check @CRV.hellyEvalWithCost_skips_E_when_open
+
+-- Block 3: Sorted-cell RQC, nested symbolic elimination, relational compiler & complexity
+#check @CRV.samplePointsQ_nonempty
+#check @CRV.samplePointsQ_length_le
+#check @CRV.samplePointsQ_strictMono
+#check @CRV.mem_samplePointsQ_of_mem
+#check @CRV.sorted_cell_sign_invariant
+#check @CRV.sorted_cell_rqc_complete_Q_to_R
+#check @CRV.QFLinearFormula.symbolicElim1_sound
+#check @CRV.QFLinearFormula.symbolicElimMany_sound
+#check @CRV.nested_example_m1
+#check @CRV.instantiateRel_sound
+#check @CRV.rel_example_m1
+#check @CRV.compileLRA_sound
+#check @CRV.compileLRA_sound_indexedTrace
+#check @CRV.sortedCell_cost_bound
+
+-- Block 4: Parallel Dual Monotone Scan, Online SinceQueue/SingleAnchor & HellyDeque
+#check @CrvBlock4.parallelUntil_length
+#check @CrvBlock4.parallelSince_length
+#check @CrvBlock4.parallelUntil_correct
+#check @CrvBlock4.parallelSince_correct
+#check @CrvBlock4.parallelScan_merge_work_span
+#check @CrvBlock4.parallelScan_bsearch_work_span
+#check @CrvBlock4.sinceQueue_inv_preserved
+#check @CrvBlock4.sinceQueue_run_correct
+#check @CrvBlock4.sinceQueue_amortized_bound
+#check @CrvBlock4.singleAnchor_correct
+#check @CrvBlock4.singleAnchor_worstCase_O1
+#check @CrvBlock4.hellyDeque_inv_preserved
+#check @CrvBlock4.hellyDeque_step_correct
+#check @CrvBlock4.hellyDeque_step_correct_real
+#check @CrvBlock4.hellyDeque_amortized_bound
+#check @CrvBlock4.HellyDeque.exclCounts_work_le
+
+end HeadlineChecks
+
+open Lean Elab Command in
+run_cmd do
+  let env ← getEnv
+  let allowed : Array Name := #[`propext, `Classical.choice, `Quot.sound]
+  let roots : Array Name := #[`EventSequence, `Logic, `CrvBase, `CrvBlock1, `CrvBlock2, `CrvBlock3, `CrvBlock4]
+  let mut count : Nat := 0
+  for (name, info) in env.constants.toList do
+    if let some mod := env.getModuleIdxFor? name |>.bind (env.header.modules[·]?) then
+      if roots.any (fun root => root.isPrefixOf mod.module) then
+        match info with
+        | .thmInfo _ | .defnInfo _ | .axiomInfo _ =>
+            count := count + 1
+            let axioms ← Lean.collectAxioms name
+            let extra := axioms.filter (fun a => !allowed.contains a)
+            unless extra.isEmpty do
+              throwError "Unexpected axioms in {mod.module}: {name}: {extra}"
+        | _ => pure ()
+  logInfo m!"CrvAudit axiom audit passed for {count} local theorem/definition/axiom declarations."

@@ -1,0 +1,28 @@
+Completed the induction. Here is the filled definition:
+
+```lean
+def restoreWord_candidate (M : FinTM2) (input : InputTape (M.Γ M.k₀))
+    (reverse : List (M.Γ M.k₀)) (sim : M.Cfg) :
+    EvalsToInTime (adapterStep M)
+      ⟨.restore, input, reverse, sim⟩
+      (some ⟨.simulate, input, [],
+        ({ sim with stk := (Function.update sim.stk M.k₀
+          (reverse.reverse ++ sim.stk M.k₀)) } : M.Cfg)⟩)
+      (reverse.length + 1) := by
+  induction reverse generalizing sim with
+  | nil =>
+      simpa [Function.update_eq_self] using
+        adapterStep_restore_nil M input sim
+  | cons a rest ih =>
+      have h₁ := adapterStep_restore_cons M input a rest sim
+      have h₂ := ih (sim := { sim with
+        stk := Function.update sim.stk M.k₀ (a :: sim.stk M.k₀) })
+      have hsteps : 1 + (rest.length + 1) = (a :: rest).length + 1 := by
+        rw [List.length_cons]
+        exact Nat.add_comm 1 (rest.length + 1)
+      rw [← hsteps]
+      simpa [List.reverse_cons, List.append_assoc, Function.update_eq_self]
+        using EvalsToInTime.trans h₁ h₂
+```
+
+The base case collapses `[] ++ sim.stk M.k₀` with `Function.update_eq_self`; the cons case composes the single restore step with the IH via `EvalsToInTime.trans`, using `List.reverse_cons`/`List.append_assoc` to align the restored stack and `Nat.add_comm` for the step count.

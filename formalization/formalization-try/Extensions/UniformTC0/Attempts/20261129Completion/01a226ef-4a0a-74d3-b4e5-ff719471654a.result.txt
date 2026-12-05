@@ -1,0 +1,13 @@
+```lean
+import Mathlib.Tactic.Omega
+
+theorem bounded_residue_witness {S B m r : Nat} (hS : S ≤ B) :
+    ((∃ v : Fin (B + 1), v.val % m = r % m ∧ S = v.val) ↔
+      S % m = r % m) := by
+  constructor
+  · rintro ⟨v, hv, hSv⟩
+    rw [hSv]
+    exact hv
+  · intro h
+    exact ⟨⟨S, by omega⟩, h, rfl⟩
+```

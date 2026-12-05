@@ -1,0 +1,24 @@
+```lean
+  induction q generalizing v left with
+  | push k f q ih =>
+      simp only [liftLeftThenStmt, TM2.stepAux]
+      rw [update_left]
+      exact ih v (Function.update left k (f v :: left k))
+  | peek k f q ih =>
+      simp only [liftLeftThenStmt, TM2.stepAux]
+      exact ih (f v ((left k).headI)) left
+  | pop k f q ih =>
+      simp only [liftLeftThenStmt, TM2.stepAux]
+      rw [update_left]
+      exact ih (f v ((left k).headI)) (Function.update left k (left k).tail)
+  | load f q ih =>
+      simp only [liftLeftThenStmt, TM2.stepAux]
+      exact ih (f v) left
+  | branch f q r ihq ihr =>
+      simp only [liftLeftThenStmt, TM2.stepAux]
+      cases h : f v with
+      | false => simpa [h] using ihr v left
+      | true => simpa [h] using ihq v left
+  | goto f => rfl
+  | halt => rfl
+```

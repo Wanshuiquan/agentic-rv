@@ -1,0 +1,38 @@
+Workspace access failed with `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`, so I could not apply the edit. Replace the `sorry` with:
+
+```lean
+  induction word generalizing left reverse with
+  | nil =>
+      have hstep :
+          EvalsToInTime (adapterStep M)
+            ⟨.copy, ⟨left, []⟩, reverse, sim⟩
+            (some ⟨.restore, ⟨[].reverse ++ left, []⟩,
+              [].reverse ++ reverse, sim⟩) 1 := by
+        first
+        | exact adapterStep_copy_nil
+        | constructor
+          · exact adapterStep_copy_nil
+          · constructor
+      simpa using hstep
+  | cons a word ih =>
+      have hstep :
+          EvalsToInTime (adapterStep M)
+            ⟨.copy, ⟨left, a :: word⟩, reverse, sim⟩
+            (some ⟨.copy, ⟨a :: left, word⟩, a :: reverse, sim⟩) 1 := by
+        first
+        | exact adapterStep_copy_cons
+        | constructor
+          · exact adapterStep_copy_cons
+          · constructor
+      have hrest :
+          EvalsToInTime (adapterStep M)
+            ⟨.copy, ⟨a :: left, word⟩, a :: reverse, sim⟩
+            (some ⟨.restore, ⟨word.reverse ++ (a :: left), []⟩,
+              word.reverse ++ (a :: reverse), sim⟩)
+            (word.length + 1) :=
+        ih (a :: left) (a :: reverse)
+      have htrans := EvalsToInTime.trans hstep hrest
+      have htime : 1 + (word.length + 1) = (a :: word).length + 1 := by
+        simp [List.length_cons, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm]
+      simpa [htime, List.reverse_cons, List.append_assoc] using htrans
+```

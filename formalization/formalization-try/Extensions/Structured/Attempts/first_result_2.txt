@@ -1,0 +1,22 @@
+```lean
+import Mathlib
+
+example {n : Nat} (weight : Fin n → Nat) (x : Fin n → Bool) :
+    (∑ j : Fin (Fintype.card (Σ i : Fin n, Fin (weight i))),
+      if x ((Fintype.equivFin (Σ i : Fin n, Fin (weight i))).symm j).1 then (1 : Nat) else 0) =
+    (∑ i : Fin n, if x i then weight i else 0) := by
+  have hsigma :
+      (∑ j : Fin (Fintype.card (Σ i : Fin n, Fin (weight i))),
+        if x ((Fintype.equivFin (Σ i : Fin n, Fin (weight i))).symm j).1 then
+          (1 : Nat) else 0) =
+      ∑ s : Σ i : Fin n, Fin (weight i), if x s.1 then (1 : Nat) else 0 := by
+    simpa [Equiv.symm_apply_apply] using
+      (Equiv.sum_comp (Fintype.equivFin (Σ i : Fin n, Fin (weight i)))
+        (fun j : Fin (Fintype.card (Σ i : Fin n, Fin (weight i))) =>
+          if x ((Fintype.equivFin (Σ i : Fin n, Fin (weight i))).symm j).1 then
+            (1 : Nat) else 0)).symm
+  rw [hsigma, Fintype.sum_sigma]
+  apply Finset.sum_congr rfl
+  intro i _
+  cases hx : x i <;> simp [hx]
+```

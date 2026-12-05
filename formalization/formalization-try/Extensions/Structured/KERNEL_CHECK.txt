@@ -1,0 +1,27 @@
+Final checked theorem statements and recursive axiom dependencies
+
+theorem RV.Extensions.Structured.structuredDataTC0 : ∀ {σ : RV.Vocabulary} (order : Fin (Fintype.card σ.Rel) ≃ σ.Rel),
+  RV.Extensions.Structured.StructuredDataTC0Statement σ order :=
+fun {σ} order =>
+  RV.Extensions.Structured.TemporalCompilation.structuredDataTC0_of_adomFO order
+    (RV.Extensions.Structured.structuredAdomFODataTC0 order)
+theorem RV.Extensions.Structured.packedOriginalDataTC0 : ∀ {σ : RV.Vocabulary}
+  (order : Fin (Fintype.card σ.Rel) ≃ σ.Rel), RV.Extensions.Structured.PackedOriginalDataTC0Statement σ order :=
+fun {σ} order =>
+  RV.Extensions.Structured.packedOriginalDataTC0_of_structured order (RV.Extensions.Structured.structuredDataTC0 order)
+'RV.Extensions.Structured.structuredAdomFODataTC0' depends on axioms: [propext, Classical.choice, Quot.sound]
+'RV.Extensions.Structured.structuredDataTC0' depends on axioms: [propext, Classical.choice, Quot.sound]
+'RV.Extensions.Structured.packedOriginalDataTC0' depends on axioms: [propext, Classical.choice, Quot.sound]
+'RV.Extensions.Structured.packOriginal_sat_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+
+Length-indexed family audit
+
+'RV.Extensions.Structured.wire_card_strictMono' depends on axioms: [propext, Classical.choice, Quot.sound]
+'RV.Extensions.Structured.lengthIndexed_of_structured' depends on axioms: [propext, Classical.choice, Quot.sound]
+'RV.Extensions.Structured.lengthIndexedDataTC0' depends on axioms: [propext, Classical.choice, Quot.sound]
+RV.Extensions.Structured.lengthIndexedDataTC0 (σ : RV.Vocabulary) (order : Fin (Fintype.card σ.Rel) ≃ σ.Rel) :
+  LengthIndexedDataTC0Statement σ order
+
+Full project build
+
+Build completed successfully (18705 jobs).

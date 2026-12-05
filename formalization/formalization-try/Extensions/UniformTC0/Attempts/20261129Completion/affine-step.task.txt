@@ -1,0 +1,27 @@
+Lean 4 / Mathlib local lemma task. Return proof bodies only, no sorry/native_decide. Imports include Mathlib.
+
+Prove these two lemmas for Euclidean integer division `/` and remainder `%`:
+
+lemma affine_eq_step (a b c carry : Int) (xb yb zb : Bool)
+    (x y z : Nat) (valid : Bool) :
+    let digit := a * (xb.toNat : Int) + b * (yb.toNat : Int) +
+      c * (zb.toNat : Int) + carry
+    ((valid && decide (digit % 2 = 0)) = true ∧
+      a * (x : Int) + b * (y : Int) + c * (z : Int) + digit / 2 = 0) ↔
+    (valid = true ∧
+      a * ((xb.toNat + 2*x : Nat) : Int) +
+      b * ((yb.toNat + 2*y : Nat) : Int) +
+      c * ((zb.toNat + 2*z : Nat) : Int) + carry = 0) := by
+  ...
+
+lemma affine_lt_step (a b c carry : Int) (xb yb zb : Bool)
+    (x y z : Nat) :
+    let digit := a * (xb.toNat : Int) + b * (yb.toNat : Int) +
+      c * (zb.toNat : Int) + carry
+    (a * (x : Int) + b * (y : Int) + c * (z : Int) + digit / 2 < 0) ↔
+    (a * ((xb.toNat + 2*x : Nat) : Int) +
+      b * ((yb.toNat + 2*y : Nat) : Int) +
+      c * ((zb.toNat + 2*z : Nat) : Int) + carry < 0) := by
+  ...
+
+Useful: `Int.emod_add_mul_ediv digit 2`; `Int.emod_nonneg digit (by omega)`; `Int.emod_lt_of_pos digit (by omega)`. `simp only [Bool.and_eq_true, decide_eq_true_eq]`; normalize Nat casts with `push_cast`; then `omega`/`ring_nf`.

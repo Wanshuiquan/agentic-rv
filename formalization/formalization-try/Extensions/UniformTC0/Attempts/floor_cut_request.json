@@ -1,0 +1,1 @@
+{"op": "spawn", "task": "You are external DS proof worker, no repository access. Return only bounded proof snippet. Prove Lean4 Mathlib theorem le_zero_iff_le_floorCut {a b x : Int} (ha : 0 < a) : a*x+b\u22640 \u2194 x\u2264(-b)/a := by ... . Known actual lemma Int.le_ediv_iff_mul_le ha. Give robust exact proof using rw and omega/nlinarith. No sorry/axioms/native_decide."}

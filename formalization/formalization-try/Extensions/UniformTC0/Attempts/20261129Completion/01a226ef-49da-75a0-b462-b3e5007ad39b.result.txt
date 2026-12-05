@@ -1,0 +1,52 @@
+```lean
+import Mathlib
+
+open scoped BigOperators
+
+theorem rectangular_replica_sum (n m : Nat) (weight : Fin n → Nat)
+    (hw : ∀ i, weight i ≤ m) (x : Fin n → Bool) :
+    ∑ p : Fin n × Fin m,
+        (if p.2.val < weight p.1 ∧ x p.1 = true then 1 else 0) =
+      ∑ i : Fin n, (if x i then weight i else 0) := by
+  rw [Fintype.sum_prod_type]
+  apply Finset.sum_congr rfl
+  intro i _
+  have hcard : (Finset.univ.filter (fun k : Fin m => k.val < weight i)).card = weight i := by
+    have h : (Finset.univ : Finset (Fin (weight i))).card =
+        (Finset.univ.filter (fun k : Fin m => k.val < weight i)).card := by
+      refine Finset.card_congr
+        (fun k : Fin (weight i) => (⟨k.val, lt_of_lt_of_le k.isLt (hw i)⟩ : Fin m))
+        ?_ ?_ ?_
+      · intro a _
+        simp [a.isLt]
+      · intro b hb
+        have hbval : b.val < weight i := by simpa [Finset.mem_filter] using hb
+        exact ⟨⟨b.val, hbval⟩, by simp, Fin.ext rfl⟩
+      · intro a1 _ a2 _ heq
+        apply Fin.ext
+        simpa using congrArg Fin.val heq
+    rw [← h]
+    simp
+  have hsum : (∑ k : Fin m, (if k.val < weight i then 1 else 0)) = weight i := by
+    have h₁ : (∑ k : Fin m, (if k.val < weight i then 1 else 0))
+        = (Finset.univ.filter (fun k : Fin m => k.val < weight i)).card := by
+      rw [Finset.card_eq_sum_ones, Finset.sum_filter]
+    rw [h₁]
+    exact hcard
+  by_cases hx : x i = true
+  · have hcond : (∑ k : Fin m, (if k.val < weight i ∧ x i = true then 1 else 0))
+        = ∑ k : Fin m, (if k.val < weight i then 1 else 0) := by
+      apply Finset.sum_congr rfl
+      intro k _
+      simp [hx]
+    rw [hcond, hsum]
+    simp [hx]
+  · have hx' : x i = false := by
+      cases h : x i <;> simp_all
+    have hzero : (∑ k : Fin m, (if k.val < weight i ∧ x i = true then 1 else 0)) = 0 := by
+      apply Finset.sum_eq_zero
+      intro k _
+      simp [hx']
+    rw [hzero]
+    simp [hx']
+```

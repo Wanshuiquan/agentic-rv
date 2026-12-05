@@ -1,0 +1,34 @@
+# External toolchains & binaries (Verus releases, etc.)
+/dependency/
+
+# Lean 4 / Lake build artifacts & shared package cache
+**/.lake/
+*.olean
+*.ilean
+*.trace
+
+# Rust / Cargo build artifacts
+**/target/
+
+# Independent nested Git repositories (avoid orphan gitlinks)
+/dogwood/
+/overleaf/
+
+# LaTeX build byproducts
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.lot
+*.out
+*.toc
+*.synctex.gz
+
+# OS & editor temporaries (NOTE: do NOT ignore *.log globally;
+# formalization/formalization-final/validation/*.log are tracked audit artifacts)
+.DS_Store
+*.swp
+*.swo
+*~

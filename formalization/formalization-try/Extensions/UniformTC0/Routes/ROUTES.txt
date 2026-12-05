@@ -1,0 +1,46 @@
+Completed construction routes — 2026-11-29
+
+Aggregate entry point: ../UniformCompletion.lean
+Exact semantics and encoding boundary: ../SemanticReview.txt
+Build and axiom evidence: ../VALIDATION.txt
+
+1. Arithmetic
+   AdditionWordFamily and MultiplicationWordFamily instantiate concrete bounded
+   word operations in RationalOperations. PolynomialPackedCompiler, Values,
+   Comparison and PolynomialAtomFamily connect syntax to actual signed-rational
+   circuits and exact real semantics. LIA/AffineCongruenceFamily supplies the
+   actual fixed-modulus leaves. No arithmetic leaf interface is left assumed
+   by the aggregate endpoint.
+
+2. Database and legality checks
+   Explicit relational leaves and normalized wire arithmetic provide actual
+   database connections. Timestamp product/equality/sign/zero circuits prove
+   exact rational equality on all bit strings. TimestampRationalEqualityCorrect
+   provides the timed timestamp pair leaf with depth/size/semantic certificates;
+   TimestampValidatorFamily assembles the full exact-image validator, including
+   padding, activity, structural constraints and timestamp distinctness.
+
+3. Formula allocation and query generation
+   Fixed dyadic descriptors, explicit occurrence slots and finite-depth routing
+   produce indexed families with exact semantics, fixed depth and polynomial
+   size. Complete descriptor contracts compute all query tags in linear encoded
+   query length. The machine library supplies actual serialized field parsing,
+   word arithmetic, composition, replay and cleanup with charged costs.
+
+4. Standard model and total query decoding
+   ../Model/RandomAccess/CanonicalQueryComplete recognizes exactly canonical
+   LocalQuery encodings on arbitrary raw inputs. TotalQueryUniformity rejects
+   malformed query words and composes recognition with the actual local table.
+   The finite-control multitape compiler charges ordinary machine transitions.
+   StandardTC0 packages total query correctness and the logarithmic data-length
+   clock on polynomial gate-label domains.
+
+5. Final assembly
+   Formula/ArithmeticEndpoints and LIA/ActualEndpoint are reusable conditional
+   interfaces. ../UniformCompletion supplies every interface using concrete
+   RationalOperations.operations and TimestampValidatorFamily.validator.
+   Its six theorems are the closed binary/standard NRA, FO and LIA endpoints.
+
+Scope: fixed formulas, authorized normalized encoding. Real NRA/FO preserve
+unrestricted real quantification. Integer LIA is the separate EmbeddedFormula
+extension. No former raw event-stream TC0 parser is asserted.

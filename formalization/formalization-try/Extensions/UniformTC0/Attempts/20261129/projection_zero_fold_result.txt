@@ -1,0 +1,18 @@
+```lean
+theorem accumulateZero_eq_and_decide (z : Bool) (bits : List Bool) :
+    accumulateZero z bits = (z && decide (∀ bit ∈ bits, bit = false)) := by
+  induction bits generalizing z with
+  | nil =>
+      simp [accumulateZero]
+  | cons b bs ih =>
+      cases b with
+      | false =>
+          simpa [accumulateZero, List.forall_mem_cons] using ih z
+      | true =>
+          simpa [accumulateZero, List.forall_mem_cons] using ih false
+
+theorem accumulateZero_true_eq_true_iff (bits : List Bool) :
+    accumulateZero true bits = true ↔ ∀ bit ∈ bits, bit = false := by
+  rw [accumulateZero_eq_and_decide]
+  simp
+```

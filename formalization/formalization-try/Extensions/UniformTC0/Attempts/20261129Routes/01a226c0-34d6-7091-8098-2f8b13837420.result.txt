@@ -1,0 +1,40 @@
+by
+  rw [Fin.sum_univ_castSucc]
+  have hlast :
+      (if h : a ≤ (Fin.last (a + b)).val ∧ (Fin.last (a + b)).val < a + b then
+        f ⟨(Fin.last (a + b)).val - a, by omega⟩ else 0) = 0 := by
+    have hi : ¬ (Fin.last (a + b)).val < a + b := by
+      rw [Fin.val_last]
+      omega
+    simp [hi]
+  rw [hlast, add_zero]
+  rw [Fin.sum_univ_add]
+  have hleft :
+      (∑ i : Fin a,
+        if h : a ≤ (Fin.castSucc (Fin.castAdd b i)).val ∧
+            (Fin.castSucc (Fin.castAdd b i)).val < a + b then
+          f ⟨(Fin.castSucc (Fin.castAdd b i)).val - a, by omega⟩
+        else 0) = 0 := by
+    apply Finset.sum_eq_zero
+    intro i _
+    have hi : ¬ a ≤ (Fin.castSucc (Fin.castAdd b i)).val := by
+      rw [Fin.val_castSucc, Fin.val_castAdd]
+      have hlt : i.val < a := i.isLt
+      omega
+    simp [hi]
+  rw [hleft, zero_add]
+  apply Finset.sum_congr rfl
+  intro j _
+  have hj : a ≤ (Fin.castSucc (Fin.natAdd a j)).val ∧
+      (Fin.castSucc (Fin.natAdd a j)).val < a + b := by
+    constructor
+    · rw [Fin.val_castSucc, Fin.val_natAdd]
+      omega
+    · rw [Fin.val_castSucc, Fin.val_natAdd]
+      have hlt : j.val < b := j.isLt
+      omega
+  rw [dif_pos hj]
+  apply congrArg f
+  apply Fin.ext
+  rw [Fin.val_castSucc, Fin.val_natAdd]
+  omega

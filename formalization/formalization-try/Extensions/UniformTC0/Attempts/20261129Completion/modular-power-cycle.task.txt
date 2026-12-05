@@ -1,0 +1,7 @@
+Lean4/mathlib proof task, no repository access. Prove below using finite pigeonhole and modular powers; output actual Lean no sorry/axiom/native_decide. This is for fixed-modulus local query generation. Available import Mathlib.Data.Fintype.Pigeonhole, basic pow/mod arithmetic and omega. Known theorem:
+Finite.exists_ne_map_eq_of_infinite {α β} [Infinite α] [Finite β] (f : α → β) : ∃ x y, x ≠ y ∧ f x = f y.
+Target1 theorem exists_power_cycle (m : Nat) (hm : 0 < m) : ∃ a p : Nat, 0 < p ∧ ∀ i : Nat, (2 ^ (a+i+p)) % m = (2 ^ (a+i)) % m.
+Suggested sequence f i : Fin m := ⟨2^i %m, Nat.mod_lt _ hm⟩; find a<b repeated, p=b-a. For i use pow_add and Nat.mul_mod to transport repeated residue.
+Target2 theorem power_cycle_remainder (m a p : Nat) (hp:0<p) (hc:∀i:Nat,(2^(a+i+p))%m=(2^(a+i))%m) (j:Nat) : (2^(a+j))%m=(2^(a+j%p))%m.
+Suggested strong induction on j, j<p trivial, else j-p<j then cycle plus induction and remainder invariance.
+Return concise robust proofs with exact declarations. You may use #check in isolated env only if Lean is available, otherwise reason symbolically. Do not request repo access.

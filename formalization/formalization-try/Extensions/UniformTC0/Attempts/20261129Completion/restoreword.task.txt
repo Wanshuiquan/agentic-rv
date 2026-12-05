@@ -1,0 +1,16 @@
+import Extensions.UniformTC0.Model.RandomAccess.SequentialAdapter
+open Computability StateTransition Turing
+open RV.Extensions.UniformTC0.Model.RandomAccess
+
+-- Prove by induction on reverse, using adapterStep_restore_cons/nil,
+-- EvalsToInTime.trans, and Function.update_eq_self.
+def restoreWord_candidate (M : FinTM2) (input : InputTape (M.Γ M.k₀))
+    (reverse : List (M.Γ M.k₀)) (sim : M.Cfg) :
+    EvalsToInTime (adapterStep M)
+      ⟨.restore, input, reverse, sim⟩
+      (some ⟨.simulate, input, [],
+        ({ sim with stk := (Function.update sim.stk M.k₀
+          (reverse.reverse ++ sim.stk M.k₀)) } : M.Cfg)⟩)
+      (reverse.length + 1) := by
+  -- fill
+  sorry

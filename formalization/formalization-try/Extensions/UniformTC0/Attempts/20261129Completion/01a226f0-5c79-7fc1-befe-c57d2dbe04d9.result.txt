@@ -1,0 +1,13 @@
+```lean
+  induction hφ generalizing ρ
+  all_goals
+    simp_all [compile, Structured.FiniteExpansion.expand,
+      FiniteDomainFormula.Holds, andF, holds_andF, extendReference,
+      GateBlock.evaluation_binary_and, GateBlock.evaluation_root,
+      Composition.evaluation_negate_output, Composition.evaluation_and2_output,
+      sum_bool_exists, decide_eq_true_eq]
+  all_goals
+    try assumption
+  all_goals
+    try rfl
+```

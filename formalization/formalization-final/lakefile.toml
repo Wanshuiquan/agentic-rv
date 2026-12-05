@@ -1,0 +1,30 @@
+name = "rvFormalization"
+version = "0.1.0"
+defaultTargets = ["EventSequence", "Logic", "Proof", "Extensions", "FinalAudit"]
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4.git"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+
+[[lean_lib]]
+name = "EventSequence"
+
+[[lean_lib]]
+name = "Logic"
+
+[[lean_lib]]
+name = "Proof"
+
+[[lean_lib]]
+name = "Extensions"
+globs = ["Extensions.+"]
+
+# Minimal checked real-algebraic dependency closure; see third_party/TauCeti.
+[[lean_lib]]
+name = "TauCeti"
+globs = ["TauCeti.*"]
+
+# Audit every retained local module as part of the default build.
+[[lean_lib]]
+name = "FinalAudit"

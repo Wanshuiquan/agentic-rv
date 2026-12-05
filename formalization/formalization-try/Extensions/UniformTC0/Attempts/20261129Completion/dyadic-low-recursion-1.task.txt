@@ -1,0 +1,117 @@
+You are a Lean 4/mathlib proof worker. No repo access. Return only replacement proof bodies, no sorry/axiom/native_decide. Available definitions snippets below. Need fix bad_result and after_result_correct (both currently fail). Avoid simp recursive self blowing up; prefer by_cases all empty then rw [result]; change transition; induction on total length. Use exact Lean syntax.
+def result (A : Automaton) (q : A.Q) (left middle right : List Bool) : A.Q :=
+  if h : left = [] ∧ middle = [] ∧ right = [] then q
+  else result A (A.transition q left.head? middle.head? right.head?)
+    left.tail middle.tail right.tail
+termination_by left.length + middle.length + right.length
+decreasing_by
+  cases left <;> cases middle <;> cases right <;> simp_all <;> omega
+
+theorem result_empty (A : Automaton) (q : A.Q) : result A q [] [] [] = q := by
+  rw [result]
+  simp
+
+
+module
+
+public import Extensions.UniformTC0.Routes.Machines.NumericQueries
+public import Extensions.UniformTC0.Model.Timed.DyadicWidth
+
+@[expose] public section
+
+open Computability StateTransition Turing
+
+namespace RV.Extensions.UniformTC0.Routes.Machines.DyadicSlice
+
+open TripleScanner
+
+/-- Whether the unique `1` delimiting the power of two has been seen. -/
+inductive Mode where
+  | before
+  | after
+  | bad
+deriving DecidableEq
+
+instance : Fintype Mode :=
+  Fintype.ofList [.before, .after, .bad] (by intro q; cases q <;> simp)
+
+def bit (b : Option Bool) : Bool := b.getD false
+
+/-- Synchronous low-bit scanner.  Before the unique `1` of the first word it
+compares the other two words.  From that bit onward it requires the proposed
+remainder to be zero.  Extra bits in the first word are rejected. -/
+def lowAutomaton : Automaton where
+  Q := Mode
+  initial := .before
+  transition q n x y :=
+    match q with
+    | .bad => .bad
+    | .before =>
+        match n with
+        | none => .bad
+        | some false => if bit x = bit y then .before else .bad
+        | some true => if bit y then .bad else .after
+    | .after =>
+        match n with
+        | none => if bit y then .bad else .after
+        | some _ => .bad
+  accept q := decide (q = .after)
+
+@[simp] theorem low_accept (q : Mode) :
+    lowAutomaton.accept q = decide (q = .after) := rfl
+
+@[simp] theorem low_transition_bad (n x y) :
+    lowAutomaton.transition .bad n x y = .bad := rfl
+
+@[simp] theorem low_transition_before_false (x y) :
+    lowAutomaton.transition .before (some false) x y =
+      if bit x = bit y then .before else .bad := rfl
+
+@[simp] theorem low_transition_before_true (x y) :
+    lowAutomaton.transition .before (some true) x y =
+      if bit y then .bad else .after := rfl
+
+@[simp] theorem low_transition_after_none (x y) :
+    lowAutomaton.transition .after none x y =
+      if bit y then .bad else .after := rfl
+
+/-- The word-level low-slice relation, including the requirement that all
+bits of the proposed remainder at positions `k` and above are zero. -/
+def LowWords : Nat → List Bool → List Bool → Prop
+  | 0, _, y => AdditionScanner.value y = 0
+  | k + 1, x, y =>
+      x.head?.getD false = y.head?.getD false ∧ LowWords k x.tail y.tail
+
+private theorem value_eq_zero_iff (bits : List Bool) :
+    AdditionScanner.value bits = 0 ↔ ∀ b ∈ bits, b = false := by
+  induction bits with
+  | nil => simp [AdditionScanner.value]
+  | cons b bits ih => cases b <;> simp [AdditionScanner.value, ih]
+
+private theorem bad_result (n x y : List Bool) :
+    lowAutomaton.accept (result lowAutomaton Mode.bad n x y) = false := by
+  cases n <;> cases x <;> cases y <;>
+    simp [TripleScanner.result, bad_result]
+termination_by n.length + x.length + y.length
+decreasing_by all_goals simp_wf
+
+private theorem after_result_correct (x y : List Bool) :
+    lowAutomaton.accept
+        (result lowAutomaton Mode.after [] x y) = true ↔
+      AdditionScanner.value y = 0 := by
+  cases x <;> cases y
+  · simp [result_empty, lowAutomaton, AdditionScanner.value]
+  · rename_i b ys
+    cases b <;> simp [TripleScanner.result, low_transition_after_none,
+      bad_result, after_result_correct, AdditionScanner.value, bit]
+  · rename_i a xs
+    simp [TripleScanner.result, low_transition_after_none,
+      after_result_correct, AdditionScanner.value]
+  · rename_i a xs b ys
+    cases b <;> simp [TripleScanner.result, low_transition_after_none,
+      bad_result, after_result_correct, AdditionScanner.value, bit]
+termination_by x.length + y.length
+decreasing_by all_goals simp_wf
+
+
+Independent attempt 1. Focus on robust terminating proof.

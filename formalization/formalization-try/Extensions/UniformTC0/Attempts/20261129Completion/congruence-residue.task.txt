@@ -1,0 +1,11 @@
+In Lean 4 with Mathlib, prove this bounded residue witness lemma. Return only
+a compilable snippet with minimal imports. Do not use sorry/axiom/native_decide.
+
+theorem bounded_residue_witness {S B m r : Nat} (hS : S ≤ B) :
+    ((∃ v : Fin (B + 1), v.val % m = r % m ∧ S = v.val) ↔
+      S % m = r % m) := by
+  ...
+
+The reverse direction should choose `⟨S, by omega⟩`; the forward direction
+should rewrite by the equality carried by the witness. Keep the equality
+orientation in the target unchanged.

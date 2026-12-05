@@ -1,0 +1,29 @@
+```lean
+theorem sum_embedding_support {a m : Nat} (e : Fin a → Fin m) (hinj : Function.Injective e)
+    (f : Fin m → Nat) (g : Fin a → Nat)
+    (hfg : ∀ j, f (e j) = g j)
+    (hout : ∀ i, (∀ j, e j ≠ i) → f i = 0) :
+    (∑ i, f i) = ∑ j, g j := by
+  let s : Finset (Fin m) := Finset.univ.image e
+  have hsub : s ⊆ Finset.univ := Finset.subset_univ s
+  have hzero : ∀ i ∈ (Finset.univ : Finset (Fin m)), i ∉ s → f i = 0 := by
+    intro i _ his
+    exact hout i (by
+      intro j hj
+      exact his (Finset.mem_image.mpr ⟨j, Finset.mem_univ j, hj⟩))
+  have h1 : (∑ i in s, f i) = ∑ i, f i :=
+    Finset.sum_subset hsub hzero
+  have h2 : (∑ i in s, f i) = ∑ j, g j := by
+    dsimp [s]
+    have hinj' : ∀ x ∈ (Finset.univ : Finset (Fin a)),
+        ∀ y ∈ (Finset.univ : Finset (Fin a)), e x = e y → x = y := by
+      intro x _ y _ hxy
+      exact hinj hxy
+    rw [Finset.sum_image hinj']
+    simp [hfg]
+  exact h1.symm.trans h2
+```
+
+Exact lemma names:
+
+`Finset.subset_univ`, `Finset.sum_subset`, `Finset.sum_image`, `Finset.mem_image`, `Finset.mem_univ`

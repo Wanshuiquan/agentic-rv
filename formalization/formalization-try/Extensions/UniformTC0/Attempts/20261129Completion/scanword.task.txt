@@ -1,0 +1,13 @@
+import Extensions.UniformTC0.Model.RandomAccess.SequentialAdapter
+open Computability StateTransition Turing
+open RV.Extensions.UniformTC0.Model.RandomAccess
+
+-- Prove by induction on word, using adapterStep_copy_cons/nil and EvalsToInTime.trans.
+def scanWord_candidate (M : FinTM2) (left word reverse : List (M.Γ M.k₀)) (sim : M.Cfg) :
+    EvalsToInTime (adapterStep M)
+      ⟨.copy, ⟨left, word⟩, reverse, sim⟩
+      (some ⟨.restore, ⟨word.reverse ++ left, []⟩,
+        word.reverse ++ reverse, sim⟩)
+      (word.length + 1) := by
+  -- fill
+  sorry

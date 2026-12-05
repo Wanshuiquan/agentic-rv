@@ -1,0 +1,244 @@
+Structured arithmetic proof-boundary audit
+Date: 2026-11-27
+Scope: arithmetic construction, natural circuit families, comparison families,
+       numeric wire feeds, ArithmeticAtoms, and the binary padding boundary.
+
+RESULT
+
+No arithmetic correctness defect, unaccounted exponential data-width cost,
+or nonstandard axiom was found in the audited checked declarations. This is
+an independent review of the arithmetic component. The subsequent checked
+all-length theorem and its recursive axiom audit are recorded below; the
+FO/temporal proof scripts were not independently reviewed in this component
+audit.
+
+CHECKED ARTIFACTS AND AXIOMS
+
+Actual Lake module builds succeeded for BlockCarry, BinaryRows, SmallRange,
+IteratedAddition, Addition, Multiplication, PolynomialFamily,
+ComparisonFamily, NumericWires, NumericFeeds, PolynomialLowering, and
+ArithmeticAtoms. Some dependencies retain harmless lint/deprecation warnings.
+
+Lean's recursive '#print axioms' was run on the carry identities, matrix
+reconstruction, binary bounds, replicated-input size theorem, finite truth-table semantics, addition/multiplication correctness and resource bounds,
+NatCircuitFamily.compile and compile_correct, equality/order family
+constructors, rational comparison lowering, and inputNat_numericFeed.
+
+The audit was then repeated for atomFamily, atomFamily_correct, compileAtom,
+compileAtom_correct, depth_compileAtom_le, size_compileAtom_le,
+compileAtom_size_poly, packOriginal_sat_iff, and
+packOriginal_wireEncode_length_le.
+
+Every reported axiom set was a subset of:
+  propext
+  Classical.choice
+  Quot.sound
+
+No sorryAx, external arithmetic/circuit axiom, real-arithmetic oracle,
+parser-complexity assumption, or external collapse assumption appeared in
+those dependency sets. A source search of Arithmetic/, ArithmeticAtoms.lean,
+NumericFeeds.lean, and NumericWires.lean found no sorry/admit/axiom declaration,
+native_decide, or unsafe declaration. These checks concern the declarations
+listed above; importing a file alone is not an axiom audit of every theorem
+elsewhere in the repository.
+
+Reproducibility: temporary audit scripts /tmp/RvArithmeticAudit.lean and
+/tmp/RvAtomAudit.lean were checked with 'UV_USE_IO_URING=0 lake env lean'.
+Their full output is in /tmp/rv-arithmetic-axioms.log and
+/tmp/rv-atom-axioms.log. These temporary files are supplementary evidence;
+the checked source declarations are the durable proof artifacts.
+
+CIRCUIT MODEL AND SIZE ACCOUNTING
+
+Extensions/Targets.lean defines ThresholdCircuit as a formula tree with
+input, constant, negation, and ordinary unweighted threshold gates. Its size
+counts every input/constant occurrence and every gate:
+  size(threshold arity cutoff child) = 1 + sum_i size(child_i).
+There is no implicit DAG sharing discount. Repeated children count repeatedly.
+
+SmallRange.weightedThreshold is not a weighted gate. It replicates input i
+exactly weight(i) times. The checked size identity is
+  1 + sum_i weight(i).
+Weighted equality uses two such thresholds, with checked size
+  4 + 2 * sum_i weight(i).
+Finite truth tables are actual ORs of those equality circuits. Their size
+bounds include every table entry and every replicated input.
+
+Route3/Circuits.size_subst_le charges full formula substitution:
+  substituted size <= outer size * common replacement size.
+Its depth bound is outer depth plus replacement depth. Addition,
+multiplication, family composition, and numeric feeds all use these lemmas.
+Hence duplication of arithmetic subformulas is included in the resource
+bounds rather than assumed to be free.
+
+No claim of uniform circuit generation is proved. Fintype.equivFin and other
+noncomputable finite choices select static wire enumerations for each fixed
+shape/capacity. They do not inspect input values. This is suitable for the
+explicit nonuniform target, not a proof of DLOGTIME-uniform TC0 or an
+executable compiler. Gate cutoff labels follow the standard gate-count size
+convention; the constructed cutoffs come from polynomial finite ranges or
+fan-ins and do not encode an uncharged answer table.
+
+WHY THERE IS NO EXPONENTIAL INPUT-WIDTH PADDING
+
+For m input rows, BinaryRows chooses
+  b = log2(m+1) + 1,  B = 2^b,
+and proves m < B <= 2*(m+1). Thus B depends on the number of rows, not the
+numeric magnitude represented by an input word.
+
+Each base-B input digit is an ordinary b-bit block. Its column wire budget
+is at most m*(B-1). Column sums are strictly below B^2. The local arithmetic
+truth tables range over 0..B^2-1, with at most B^4 pairs, so these enumerations
+are polynomial in m. They do not enumerate the 2^N possible N-bit operands.
+Generate/propagate carries use a quadratic OR-of-AND interval expansion.
+BlockCarry proves the carry identities and exact reconstruction, including
+the final padding block. The chosen strict bound m<B handles m=0 as well.
+
+Addition has depth <=11, output width exactly 2*(a+b+1), and an explicit
+quadratic per-output-bit size budget. Multiplication sums a*b partial rows;
+each row has a single AND bit at position i+j. It has depth <=12, output
+width <= (a+b+1)*2*(a*b+1), and an explicit polynomial per-bit budget
+multiplicationBudget(a,b). That budget has degree at most 14 in a and b.
+The vector contains polynomially many bits, so counting the entire vector
+also remains polynomial. No multiplication theorem is merely postulated.
+
+PolynomialFamily proves polynomial width and per-bit size, uniform depth,
+and exact decoded semantics by structural composition of fixed natural
+expressions. All intermediate widths satisfy those bounds. Constants use
+width c+1, which may be large relative to the binary spelling of a formula
+constant, but c is fixed before the data parameter N. This is legitimate
+fixed-formula data complexity, as stated in main.tex; it is not a polynomial
+combined-complexity or formula-compilation-size claim. Rational lowering may
+also duplicate expression trees, but the formula is fixed.
+
+RATIONAL SEMANTICS AND INPUT WIRES
+
+NumericWires reads ordinary sign, numerator-magnitude, and denominator bits.
+A selected query timestamp is obtained by a parallel one-hot selector,
+with its linear-in-N cost included. NumericFeeds supplies positive numerator,
+negative numerator, and denominator components; no arithmetic answer bits
+are supplied. The final feed costs depth <=4 and size <=4+6*N per virtual bit.
+
+NatRat uses (positive-negative)/denominator with a proved positive
+denominator. Addition/multiplication/negation preserve this value. Rational
+polynomials lower to fixed natural expressions, and comparisons use positive
+common denominators. There is no division, gcd, normalization, or rounding
+oracle in the circuit. Unreduced rational representations are allowed.
+ArithmeticAtoms proves all six arithmetic comparisons against their original
+real-valued semantics. compileAtom_correct explicitly requires FixedInput.Valid.
+
+BINARY ENCODING AND PRECISE REMAINING BOUNDARIES
+
+The structured input has fixed-position sign and N-bit magnitude fields,
+activity masks, row masks, and a one-hot query selector. Input values can
+still have magnitude exponential in N. This is binary encoding, not unary
+magnitude encoding or enumeration of a universal rational grid.
+
+Packing proves that every original rational input has a semantics-preserving
+structured representation at capacity equal to its original encoded bit
+length L, with at most a fixed schema-dependent coefficient times (L+1)^3
+bits. Repeated nullary facts are compacted to one presence fact, preserving
+finite-set semantics and avoiding an unbounded row-count padding trap.
+Query time, free valuation, and the full event semantics are preserved.
+The tagged circuit wire vector has the same bit count as the rectangular
+serialization, although its static enumeration may differ.
+
+This polynomial-overhead representation theorem is NOT a TC0 parser or
+reduction from the earlier self-delimiting serialized language. That parser
+obligation cannot be inferred from semantic preservation or polynomial
+output length. The structured target requires correctness on valid typed
+inputs; it does not require rejecting every malformed raw Boolean vector.
+Denominator positivity, fit bounds, timestamp distinctness, activity
+consistency, and valid query selection belong to that input contract.
+
+The arithmetic module proves fixed polynomial rational atoms on these raw
+binary fields. It does not by itself prove the active-domain FO expansion,
+real-quantifier collapse, or full temporal theorem. Those must be checked
+at their own final theorem and axiom boundaries. In particular, this audit
+must not be reported as establishing the old DataTC0Statement or FinalGoal
+for malformed-rejecting self-delimiting strings.
+
+Manuscript cross-check: overleaf/main.tex describes fixed-formula data
+complexity for binary rational timestamps, database values and supplied free
+values, with unrestricted quantifiers over R; it expressly excludes a bound
+on formula compilation. The audited arithmetic construction respects those
+numeric and fixed-formula requirements. The formal structured target's
+nonuniform and valid-input qualifications should remain explicit in any
+statement of the final result.
+
+FINAL STRUCTURED COMPOSITION UPDATE
+
+The previously open FO/temporal integration has now been discharged.
+`lake build Extensions.Structured.FOCircuit` and
+`lake build Extensions.Structured.Completion` both succeed.  The unconditional
+checked endpoints are:
+
+  structuredAdomFODataTC0 : StructuredAdomFODataTC0Statement sigma order
+  structuredDataTC0       : StructuredDataTC0Statement sigma order
+
+Lean's `#print axioms` reports exactly `propext`, `Classical.choice`, and
+`Quot.sound` for both endpoints.  A source scan of FOCircuit.lean and
+Completion.lean found no sorry, admit, axiom declaration, or native_decide.
+
+The final quantifier order is the intended nonuniform fixed-formula order:
+`n` and the formula precede the global depth, exponent, and positive
+coefficient; capacity `N`, the circuit, and then the valid input follow.  The
+concrete leaf family is selected from the fixed source formula before `N`.
+Arithmetic depth is the maximum over the finite list of source atom skeletons.
+Arithmetic size is the sum of their checked polynomial budgets; relation,
+time, data, activity, and rational-equality leaves use the checked database
+budget.  This sum is polynomial in `N`, and `N <= card (Wire sigma n N)` lifts
+it to the actual serialized input width.
+
+Finite expansion contributes formula-dependent constant depth and a size
+factor bounded by `(occurrenceCapacity sigma N + 4)^e`.  The checked injection
+of occurrence slots into wires gives `occurrenceCapacity <= card Wire`; the
+composition charges the resulting factor `4^e` in the coefficient and `e` in
+the exponent.  Thus every duplicated formula-tree child and every expanded
+active-domain branch remains included in the size bound.  The semantic proof
+uses exact leaf correctness, active-domain coverage, and the already-checked
+RQC final core; no arithmetic callback, relation callback, or collapse premise
+remains in `structuredDataTC0`.
+
+This closes the stated structured target only.  Its correctness quantifies
+valid fixed-layout typed inputs, and its circuit family is nonuniform.  It
+still does not recognize arbitrary malformed bitstrings, prove a TC0 parser
+from the old self-delimiting encoding, or establish DLOGTIME uniformity.  Those
+boundaries stated above remain unchanged.
+
+CHECKED ALL-LENGTH THEOREM (FOLLOW-UP)
+
+Structured/Width.lean proves strict monotonicity of
+  N |-> Fintype.card (Wire sigma n N),
+so a represented raw bit length has exactly one capacity. It also proves
+N <= card(Wire sigma n N), with no positive-capacity premise.
+
+Structured/LengthIndexed.lean now builds successfully, including:
+  lengthIndexed_of_structured
+  lengthIndexedDataTC0
+
+The second theorem is unconditional and instantiates the first with the
+checked Completion.structuredDataTC0 theorem. Its conclusion is
+LengthIndexedDataTC0Statement sigma order: for each fixed temporal formula,
+there are uniform constants d,k,c>0 and a threshold circuit at EVERY raw bit
+length L, of depth <=d and size <=c*(L+1)^k. For every valid FixedInput whose
+wire count is L, that circuit agrees with the original decoded temporal
+semantics. The proof transports the input bit vector along the length
+equality. Strict monotonicity prevents conflicting capacities at one length.
+Lengths not represented by any capacity receive a false constant circuit,
+whose size is covered by the same positive coefficient.
+
+A recursive '#print axioms' check of wire_card_strictMono,
+lengthIndexed_of_structured, and lengthIndexedDataTC0 succeeded. All three
+reported only propext, Classical.choice, and Quot.sound. In particular the
+unconditional final theorem's entire dependency chain contains no sorryAx,
+external-collapse axiom, arithmetic circuit oracle, or unproved leaf-family
+premise. Evidence: /tmp/RvLengthAudit.lean and /tmp/rv-length-axioms.log.
+
+This closes the capacity-versus-bit-length indexing issue. It does not alter
+the semantic domain: correctness remains promised for valid structured
+binary inputs. False circuits at nonexistent widths do not prove rejection
+of malformed vectors at represented widths. The old total self-delimiting
+DataTC0Statement/FinalGoal and any uniformity claim remain outside this
+result. The final statement is a checked nonuniform, all-length,
+valid-structured-input data-complexity theorem for the original logic.

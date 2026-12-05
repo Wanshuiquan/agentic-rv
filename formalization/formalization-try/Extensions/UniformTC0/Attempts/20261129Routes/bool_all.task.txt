@@ -1,0 +1,1 @@
+Provide a Lean 4/mathlib proof of this local lemma, no sorry/custom axioms/native_decide: theorem sum_bool_all {m : Nat} (v : Fin m → Bool) : (m ≤ ∑ i : Fin m, if v i then 1 else 0) ↔ ∀ i, v i = true := by ... . Include m=0. Suggest reliable Finset sum/card proof, list exact lemmas used. You have no project access; return proof text only.

@@ -1,0 +1,50 @@
+Let \(N=r+q+(\text{if }e\text{ then }1\text{ else }0)\). Since \(r,q<B\), we have \(N<2B\). Thus \(N/B\) is either \(0\) or \(1\). It is \(1\) exactly when \(N\ge B\), which corresponds to \(B\le r+q\), or to \(r+q=B-1\) with \(e=\text{true}\).
+
+```lean
+import Mathlib
+
+example (B r q : Nat) (hr : r < B) (hq : q < B) (e : Bool) :
+    (r + q + (if e then 1 else 0)) / B =
+      (if (decide (B ≤ r + q) ||
+            (decide (r + q = B - 1) && e)) then 1 else 0) := by
+  have hB : 0 < B := by omega
+  have hdiv_lt_two :
+      (r + q + (if e then 1 else 0)) / B < 2 := by
+    rw [Nat.div_lt_iff_lt_mul hB]
+    cases e <;> simp <;> omega
+  cases e
+  · by_cases hle : B ≤ r + q
+    · have hge : 1 ≤ (r + q + (if false then 1 else 0)) / B := by
+        rw [Nat.le_div_iff_mul_le hB]
+        omega
+      have hdiv : (r + q + (if false then 1 else 0)) / B = 1 := by
+        omega
+      simp [hle, hdiv]
+    · have hlt : r + q < B := by omega
+      have hnum : r + q + (if false then 1 else 0) < B := by
+        simpa using hlt
+      have hdiv : (r + q + (if false then 1 else 0)) / B = 0 :=
+        Nat.div_eq_of_lt hnum
+      simp [hle, hdiv]
+  · by_cases hle : B ≤ r + q
+    · have hge : 1 ≤ (r + q + (if true then 1 else 0)) / B := by
+        rw [Nat.le_div_iff_mul_le hB]
+        omega
+      have hdiv : (r + q + (if true then 1 else 0)) / B = 1 := by
+        omega
+      simp [hle, hdiv]
+    · have hlt : r + q < B := by omega
+      by_cases heq : r + q = B - 1
+      · have hge : 1 ≤ (r + q + (if true then 1 else 0)) / B := by
+          rw [Nat.le_div_iff_mul_le hB]
+          omega
+        have hdiv : (r + q + (if true then 1 else 0)) / B = 1 := by
+          omega
+        simp [hle, heq, hdiv]
+      · have hnum : r + q + (if true then 1 else 0) < B := by
+          simp
+          omega
+        have hdiv : (r + q + (if true then 1 else 0)) / B = 0 :=
+          Nat.div_eq_of_lt hnum
+        simp [hle, heq, hdiv]
+```

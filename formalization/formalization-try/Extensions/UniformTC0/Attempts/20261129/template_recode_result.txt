@@ -1,0 +1,40 @@
+```lean
+theorem focusCuts_liftTemplateFocus {W : Type u} {V : Type v} {k : Nat}
+    (φ : EmbeddedFormula σ (Option W)) (M : IntEventDatabase σ)
+    (ρ : W → Option (Fin k ⊕ V)) (as : Fin k → Int) (a : Int)
+    (ν : V → Int) :
+    focusCuts M (extendInt (Sum.elim as ν) a) (liftFocus ρ) φ =
+      focusCuts M (Sum.elim (Fin.cons a as) ν) (liftTemplateFocus ρ) φ := by
+  let e : Option (Fin k ⊕ V) → Fin (k + 1) ⊕ V := fun x =>
+    match x with
+    | none => Sum.inl 0
+    | some (Sum.inl i) => Sum.inl i.succ
+    | some (Sum.inr v) => Sum.inr v
+  have hfocus : (fun x => Option.map e (liftFocus ρ x)) = liftTemplateFocus ρ := by
+    funext x
+    cases x with
+    | none => simp [liftFocus, liftTemplateFocus, e]
+    | some w =>
+        cases h : ρ w with
+        | none => simp [liftFocus, liftTemplateFocus, h, e]
+        | some y =>
+            cases y with
+            | inl i =>
+                simp [liftFocus, liftTemplateFocus, h, e, weakenTemplateParam]
+            | inr v =>
+                simp [liftFocus, liftTemplateFocus, h, e, weakenTemplateParam]
+  have hν : ∀ x, Sum.elim (Fin.cons a as) ν (e x) =
+      extendInt (Sum.elim as ν) a x := by
+    intro x
+    cases x with
+    | none => simp [e, extendInt, Fin.cons]
+    | some y =>
+        cases y with
+        | inl i => simp [e, extendInt, Fin.cons]
+        | inr v => simp [e, extendInt, Fin.cons]
+  have h := focusCuts_recode φ M (liftFocus ρ) e
+    (extendInt (Sum.elim as ν) a)
+    (Sum.elim (Fin.cons a as) ν) hν
+  rw [hfocus] at h
+  exact h.symm
+```

@@ -1,0 +1,286 @@
+Independent review of the completed LIA theorem and the NRA route
+Date: 2026-11-29
+
+VERIFIED FINAL LIA THEOREM
+
+Exact theorem:
+  RV.Extensions.UniformTC0.LIA.integerTotalTC0
+    {sigma : Vocabulary} {n : Nat}
+    (phi : EmbeddedFormula sigma (Fin n)) :
+    InNonuniformTC0 (IntegerEncodedLanguage phi)
+
+It is implemented in Symbolic/TotalTC0.lean by:
+  1. symbolicPresburgerRQC phi, producing R : RQResult phi;
+  2. concreteIntegerFOLeafFamily R.output R.onlyAdom;
+  3. integerTotal_of_rqc_leafFamily phi R.
+
+The final modules Symbolic.TotalTC0 and Symbolic.Audit build successfully.
+The final #print-axioms audit reports only:
+  [propext, Classical.choice, Quot.sound]
+There are no sorry/admit/custom-axiom occurrences in the reviewed completion modules.
+
+SEMANTIC SOUNDNESS
+
+EmbeddedFormula.sat gives genuine full Presburger semantics:
+  - .ex ranges over every a : Int;
+  - .exAdom ranges over the finite IntEventDatabase.activeDomain;
+  - arithmetic comparisons and congruences use Int semantics;
+  - database/time/data leaves use the IntEventDatabase relations.
+
+RQResult.correct is quantified over every IntEventDatabase and every integer
+valuation. Therefore symbolicPresburgerRQC is not restricted to bounded
+machine integers, nonempty active domains, or represented inputs. The circuit
+stage is applied only after this full semantic collapse.
+
+IntegerEncodedLanguage is a total language on List Bool. It accepts exactly
+strings that equal wireEncode for some denominator-one IntegerValid
+FixedInput and whose decoded integer database satisfies phi. The validator
+theorem integerValidator_iff_valid_image recognizes exactly that image.
+totalize plus wire_card_injective rejects every malformed string and every
+length not equal to a represented wire width. Width injectivity prevents one
+bit length from being interpreted at two capacities.
+
+FIXED-FORMULA COMPLEXITY
+
+The bounds used by concreteIntegerFOLeafFamily are fixed by phi:
+  - arithmeticSkeletons phi is a finite formula-syntax list;
+  - comparison budgets erase variable/reference names through atomSkeleton;
+  - congruence budgets use Congruence.circuitCoefficient, depending on the
+    fixed modulus and the fixed number of affine variable occurrences;
+  - finiteCellAtomDepthBound_rename and
+    finiteCellAtomSizeBound_rename prove invariance under expansion renaming;
+  - databaseLeafSizeBudget depends only on the fixed vocabulary and bit width;
+  - integerLeafSizeBudget_poly supplies fixed c and k before N is introduced.
+
+The Classical.choose calls selecting c and k are choices from a proof of a
+polynomial bound for the fixed formula. They do not depend on an input string
+or capacity. This is legitimate for the stated nonuniform TC0 theorem.
+Likewise Fintype.equivFin choices only select finite wire/reference
+enumerations; correctness is proved for those enumerations. No uniform
+algorithm for producing the circuits is claimed by integerTotalTC0.
+
+Congruence enumeration does not grow as modulus^(number of physical cells).
+occurrenceCongruenceCircuit reindexes only the syntactic occurrences of the
+fixed affine term. Thus the modulus and this exponent are formula constants.
+
+ENCODING AND PADDING
+
+The final LIA and NRA total-language theorems currently use the dense
+FixedInput.wireEncode layout. For that layout, nonrepresented lengths are
+explicitly rejected and capacity is uniquely determined by length.
+
+Layout.encodeFixed supplies a canonical rectangular padded representation,
+with encodeFixed_canonical, encodeFixed_represents, and decode_encodeFixed.
+These establish semantic representation and decoding for valid inputs at
+capacities of the form capacity k. They are not used by integerTotalTC0 or
+nraTotalTC0. Therefore any claim that the final theorem already concerns the
+external rectangular/padded Layout.encodeFixed language requires a separate
+language-equivalence/TC0 transport theorem. This is a real integration gap,
+not a gap in the dense wireEncode theorem.
+
+No separate theorem establishes that the valid integer image is nonempty for
+every capacity. Such nonvacuity is not required for the language-membership
+or TC0 proof: the validator is exact even if a particular width has no valid
+object, and an arbitrary formula may define the empty language. A claim of
+an always-present canonical padded instance would need an explicit witness.
+
+NRA / REAL-SEMANTICS BOUNDARY
+
+Exact existing NRA theorem:
+  RV.Extensions.UniformTC0.nraTotalTC0
+    (phi : MFOLTL sigma (Fin n)) :
+    InNonuniformTC0 (NRATotalLanguage phi)
+
+This theorem evaluates valid FixedInput objects through toEvent,
+queryTime, and realValuation and totalizes the dense rational encoding.
+It is a nonuniform fixed-formula theorem.
+
+The LIA theorem does not imply the real NRA theorem and must not be cited as
+proving it. IntegerInput forces denominator 1, EmbeddedFormula.sat uses Int,
+and unrestricted quantifiers range over Int.
+
+Conversely, overleaf/main.tex states an FO/NRA proposition and corollary in
+which database values and supplied valuations are binary rationals while
+unrestricted quantifiers range over all Real. The formal theorem
+nraTotalTC0 is for MFOLTL evaluation on encoded traces; the paper's use of an
+unrestricted-real FO restricted-quantifier-collapse proposition is not
+discharged by symbolicPresburgerRQC, which is an integer Presburger result.
+A formal bridge proving that exact real FO/NRA collapse remains a genuine
+open semantic obligation unless another module supplies it.
+
+NORMALIZATION
+
+LIA NormalForm/EliminationBoundary normalization is semantic over Int and
+does not weaken quantification to a finite bit range. The completed
+integerTotalTC0 route uses the stronger direct EmbeddedFormula symbolic
+collapse and concrete leaves; it does not rely on treating integer atoms as
+real atoms except locally for comparison-circuit correctness after the
+denominator-one validator has established exact integer cells.
+
+BOTTOM LINE OF THE REVIEW
+
+No correctness or fixed-polynomial-budget gap was found in the stated
+dense-encoding, nonuniform integer theorem integerTotalTC0.
+
+Real remaining scope gaps:
+  1. transport of the final dense-language theorem to the canonical
+     rectangular Layout.encodeFixed language, if that external encoding is
+     the intended theorem statement;
+  2. the real-RQC status requires the more precise distinction in the
+     supplement below; the semantic collapse itself is complete;
+  3. uniform TC0 is not proved; both integerTotalTC0 and nraTotalTC0 are
+     explicitly nonuniform.
+
+
+SUPPLEMENT: EXACT STATUS OF THE REAL RQC AND THE MANUSCRIPT CORE
+
+This supplements and corrects the earlier wording about the real route. The
+real restricted-quantifier collapse is already fully formalized; it must not
+be listed as an open semantic obligation.
+
+The manuscript contains two related claims.
+
+1. General FO claim (main.tex, Proposition prop:FO and Corollary corr:FO):
+   every FOFormula over the ordered real field, including unrestricted real
+   quantifiers, has an equivalent OnlyAdom FOFormula, followed by a
+   fixed-formula TC0 data-complexity claim for binary-rational inputs.
+
+2. Main temporal claim (the MFOLTL proposition in the FO-LTL subsection):
+   for each MFOLTL formula phi, the structural translation T_z(phi) is an FO
+   formula with unrestricted real quantifiers where they occur in phi; after
+   FO collapse it becomes an OnlyAdom formula chi(z), equivalent at every
+   trace timestamp. Its fixed-formula data complexity is then in TC0.
+
+The exact completed semantic theorems are:
+  - RQC.realExistsElimination (sigma) :
+      RealExistsEliminationStatement sigma.
+    This eliminates one unrestricted real existential from an OnlyAdom
+    matrix, for every EventSequence and every real valuation.
+  - RQC.foCollapse (sigma) :
+      FOCollapseStatement sigma.
+    This covers arbitrary open FOFormula syntax, not merely MFOLTL
+    translations.
+  - RQC.finalCore (sigma) :
+      FinalCoreStatement sigma.
+    This composes the checked temporal translation with foCollapse and returns
+    an OnlyAdom FOFormula over Option V, uniformly semantically for every
+    EventSequence, real valuation, and timestamp in the trace.
+
+Thus RealExistsEliminationStatement and the semantic RQC bridge required by
+main.tex are complete. Extensions/RQC/Collapse.lean proves them using the
+checked pure real QE and syntax compiler, without an external QE hypothesis.
+
+The checked bridge from this semantic result to circuits is also complete for
+the manuscript MFOLTL theorem:
+  RQC.finalCore
+    -> Structured.TemporalCompilation.compile / compileFixed
+    -> Structured.TemporalCompilation.structuredDataTC0_of_adomFO
+    -> Structured.structuredAdomFODataTC0
+    -> Structured.structuredDataTC0
+    -> nraTotal_of_validator
+    -> nraTotalTC0.
+
+Exact final theorem:
+  RV.Extensions.UniformTC0.nraTotalTC0
+    (phi : MFOLTL sigma (Fin n)) :
+    InNonuniformTC0 (NRATotalLanguage phi).
+
+NRATotalLanguage evaluates exactly TemporalFormula.sat on x.toEvent,
+x.queryTime, and x.realValuation for a valid FixedInput. Consequently the
+proposal core, understood as the stated MFOLTL fixed-formula evaluation
+theorem on the dense fixed-slot encoding, has both the real semantics and the
+nonuniform TC0 theorem.
+
+The remaining distinctions are narrower:
+
+A. The manuscript separately states corr:FO for every arbitrary source
+   FOFormula. Semantic foCollapse proves its collapse. The circuit library
+   proves structuredAdomFODataTC0 for every OnlyAdom target. However, no
+   directly exported total-language theorem analogous to nraTotalTC0 was
+   found whose input parameter is an arbitrary source FOFormula and whose
+   semantics is FOFormula.sat after composing foCollapse. This is a packaging
+   / final-composition gap for the standalone general-FO corollary, not a
+   missing real RQC theorem and not a gap in the MFOLTL result.
+
+B. RealExistsEliminationStatement, FOCollapseStatement, and FinalCoreStatement
+   are semantic existence statements. RQC.finalCore chooses a formula before
+   the trace and valuation, which is sufficient for nonuniform fixed-formula
+   data complexity. The manuscript phrase "There is an algorithm" asserts
+   executable formula construction. The current target comments explicitly
+   say the semantic contract does not assert an executable elimination
+   algorithm. Therefore computability/termination of an extracted compiler is
+   a remaining strengthening, while semantic equivalence is complete.
+
+C. nraTotalTC0 uses the dense FixedInput.wireEncode language. The original
+   RationalInput encoding and canonical rectangular encodeFixed packing need
+   the separate packing/representation transport theorems. This encoding
+   issue is independent of real RQC. Existing Structured.packedOriginalDataTC0
+   already proves original event semantics from the chosen fixed-slot
+   representation with a polynomial bound; newer original_representation_exists
+   and packDyadicOriginal_sat_iff results further address the representation
+   bridge.
+
+CORRECTED REAL-GAP STATEMENT
+
+Delete the earlier suggestion that a formal unrestricted-real FO/NRA RQC is
+missing. It is present as RQC.realExistsElimination, RQC.foCollapse, and
+RQC.finalCore and is used in the nraTotalTC0 route.
+
+The genuine remaining real-side items found in this review are:
+  1. an explicitly exported total encoded-language TC0 theorem for an
+     arbitrary source FOFormula, if corr:FO is required independently of the
+     MFOLTL theorem;
+  2. an executable checked formula compiler matching the manuscript word
+     "algorithm";
+  3. transport to whichever external/original padded encoding is selected for
+     the final statement;
+  4. uniform TC0 remains stronger than all these nonuniform results.
+
+
+POST-REVIEW CLOSURE OF THE STANDALONE FO PACKAGING GAP
+
+Item 1 above is now closed by Extensions/UniformTC0/NRA/FOCompletion.lean.
+The exact exported theorem is:
+
+  RV.Extensions.UniformTC0.NRA.foRealTotalTC0
+    (phi : FOFormula sigma (Fin n)) :
+    InNonuniformTC0 (NRA.FORealTotalLanguage phi).
+
+FORealTotalLanguage rejects malformed strings and lengths outside the dense
+FixedInput wire-width image.  On a valid encoding it is exactly
+FOFormula.sat (x.toEvent h) 0 x.realValuation phi.  The proof applies
+RQC.foCollapse to phi.rename some, evaluates the resulting OnlyAdom formula
+with structuredAdomFODataTC0, and totalizes it with nraValidatorTC0.  Thus the
+standalone arbitrary-source-FO corollary now has both its unrestricted-real
+semantic collapse and a total nonuniform TC0 encoded-language theorem.
+
+The normalized Packing API currently exports NormalizedNRALanguage and its
+TC0 theorem for MFOLTL formulas.  packDyadicOriginal_toEvent and
+packDyadicOriginal_realValuation are enough for a semantic transport lemma
+for arbitrary FOFormula, but a normalized arbitrary-FO language/circuit
+wrapper is not already present as a direct theorem application.  This does
+not weaken foRealTotalTC0; it leaves item 3 as a distinct encoding wrapper if
+the standalone FO corollary must use that particular canonical padded layout.
+
+Items 2, 3 (for that external normalized layout), and 4 remain distinct from
+the now-closed standalone FO total-language result.
+
+POST-REVIEW CLOSURE OF THE ARBITRARY-FO NORMALIZED WRAPPER
+
+Extensions/UniformTC0/NRA/FONormalized.lean now also closes the normalized
+canonical-layout part of item 3 for the standalone FO corollary.  Its exact
+complexity theorem is:
+
+  RV.Extensions.UniformTC0.NRA.normalizedFOReal_inNonuniformTC0
+    (order : Fin (Fintype.card sigma.Rel) ≃ sigma.Rel)
+    (phi : FOFormula sigma (Fin n)) :
+    InNonuniformTC0 (NRA.NormalizedFORealLanguage order phi).
+
+The construction projects the arbitrary-FO fixed-layout promise circuit to
+tuple coordinates and conjoins Layout.validatorWidthFamily, so membership
+requires canonical zero padding, a valid represented FixedInput, and exact
+FOFormula.sat semantics.  It does not encode FO through MFOLTL.
+Theorems normalizedFO_encodeFixed_iff and normalizedFO_encodeOriginal_iff
+prove exact semantic transport for canonical fixed inputs and original
+RationalInput objects respectively.  normalizedFO_rejects_nonwidth proves
+explicit rejection outside the normalized width image.

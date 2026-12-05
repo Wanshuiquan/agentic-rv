@@ -1,0 +1,17 @@
+```lean
+theorem affine_dvd_iff_of_period {q M a b r x y : Int} (hq : q ∣ M)
+    (hxy : M ∣ x - y) : q ∣ a * x + b - r ↔ q ∣ a * y + b - r := by
+  have hqxy : q ∣ x - y := dvd_trans hq hxy
+  have hdiff : q ∣ a * (x - y) := dvd_mul_of_dvd_right hqxy a
+  constructor
+  · intro h
+    have h' : q ∣ (a * x + b - r) - a * (x - y) := dvd_sub h hdiff
+    have hEq : (a * x + b - r) - a * (x - y) = a * y + b - r := by ring
+    rw [hEq] at h'
+    exact h'
+  · intro h
+    have h' : q ∣ (a * y + b - r) + a * (x - y) := dvd_add h hdiff
+    have hEq : (a * y + b - r) + a * (x - y) = a * x + b - r := by ring
+    rw [hEq] at h'
+    exact h'
+```

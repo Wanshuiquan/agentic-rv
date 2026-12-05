@@ -1,0 +1,41 @@
+```lean
+import Mathlib
+open scoped BigOperators
+
+theorem sum_two_points {m : Nat} (a b : Fin m) (hne : a ≠ b) (v : Fin m → Bool) :
+    (∑ i : Fin m, if (i = a ∨ i = b) ∧ v i = true then (1 : Nat) else 0)
+      = (if v a then 1 else 0) + (if v b then 1 else 0) := by
+  have hsum (x : Fin m) (c : Nat) :
+      (∑ i : Fin m, if i = x then c else 0) = c := by
+    simpa using
+      (Finset.sum_eq_single (s := Finset.univ)
+        (f := fun i : Fin m => if i = x then c else 0)
+        (a := x)
+        (by intro y _ hyx; simp [hyx])
+        (by intro hx; exact False.elim (hx (Finset.mem_univ x))))
+
+  have hterm : ∀ i : Fin m,
+      (if (i = a ∨ i = b) ∧ v i = true then (1 : Nat) else 0)
+        = (if i = a then (if v a then 1 else 0) else 0)
+          + (if i = b then (if v b then 1 else 0) else 0) := by
+    intro i
+    by_cases hia : i = a
+    · subst hia
+      simp [hne]
+    · by_cases hib : i = b
+      · subst hib
+        simp [hne, hne.symm]
+      · simp [hia, hib]
+
+  calc
+    (∑ i : Fin m, if (i = a ∨ i = b) ∧ v i = true then (1 : Nat) else 0)
+        = (∑ i : Fin m,
+            ((if i = a then (if v a then 1 else 0) else 0) +
+             (if i = b then (if v b then 1 else 0) else 0))) := by
+          exact Finset.sum_congr rfl (by intro i _; exact hterm i)
+    _ = (∑ i : Fin m, if i = a then (if v a then 1 else 0) else 0)
+          + (∑ i : Fin m, if i = b then (if v b then 1 else 0) else 0) := by
+          rw [Finset.sum_add_distrib]
+    _ = (if v a then 1 else 0) + (if v b then 1 else 0) := by
+          rw [hsum a (if v a then 1 else 0), hsum b (if v b then 1 else 0)]
+```

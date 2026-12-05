@@ -1,0 +1,129 @@
+```lean
+import Mathlib
+
+namespace ThresholdGate
+
+lemma filter_card_eq_card_iff {α : Type*} [DecidableEq α]
+    (s : Finset α) (p : α → Prop) [DecidablePred p] :
+    (s.filter p).card = s.card ↔ ∀ x ∈ s, p x := by
+  constructor
+  · intro h x hx
+    by_contra hxnot
+    have hxnot' : x ∉ s.filter p := by
+      intro hmem
+      exact hxnot (Finset.mem_filter.mp hmem).2
+    have hne : s.filter p ≠ s := by
+      intro heq
+      exact hxnot' (by simpa [heq] using hx)
+    have hproper : s.filter p ⊂ s :=
+      Finset.ssubset_iff_subset_ne.mpr ⟨Finset.filter_subset _ _, hne⟩
+    have hlt : (s.filter p).card < s.card := Finset.card_lt_card hproper
+    rw [h] at hlt
+    exact (lt_irrefl _) hlt
+  · intro h
+    have hf : s.filter p = s := by
+      ext x
+      constructor
+      · intro hx
+        exact (Finset.mem_filter.mp hx).1
+      · intro hx
+        exact Finset.mem_filter.mpr ⟨hx, h x hx⟩
+    simpa [hf]
+
+lemma card_insert_gen_image_Ioo {Q : Type*} [DecidableEq Q]
+    {C : ℕ} (gen : Q) (prop : Fin C → Q)
+    (hprop : Function.Injective prop)
+    (hgen : ∀ h : Fin C, gen ≠ prop h)
+    (i j : Fin C) (hi : i < j) :
+    (insert gen ((Finset.Ioo i j).image prop)).card = j.val - i.val := by
+  have hgen_not_mem : gen ∉ (Finset.Ioo i j).image prop := by
+    intro hmem
+    rcases Finset.mem_image.mp hmem with ⟨h, _hh, hph⟩
+    exact (hgen h) hph.symm
+  have hcard_image :
+      ((Finset.Ioo i j).image prop).card = (Finset.Ioo i j).card := by
+    exact Finset.card_image_of_injective
+      (s := Finset.Ioo i j) (f := prop) hprop
+  have hcard_Ioo : (Finset.Ioo i j).card = j.val - i.val - 1 := by
+    simp
+  have hij : i.val < j.val := by
+    simpa using hi
+  rw [Finset.card_insert_of_not_mem hgen_not_mem, hcard_image, hcard_Ioo]
+  omega
+
+theorem filter_edge_card_ge_iff
+    {Q : Type*} [Fintype Q] [DecidableEq Q]
+    {C : ℕ} (val : Q → Bool) (gen : Q) (prop : Fin C → Q)
+    (hprop : Function.Injective prop)
+    (hgen : ∀ h : Fin C, gen ≠ prop h)
+    (i j : Fin C) (hi : i < j) :
+    (Finset.univ.filter (fun q : Q =>
+      (q = gen ∨ ∃ h : Fin C, i < h ∧ h < j ∧ q = prop h) ∧
+        val q = true)).card ≥ j.val - i.val
+      ↔ val gen = true ∧
+        ∀ h : Fin C, i < h → h < j → val (prop h) = true := by
+  let s : Finset Q := insert gen ((Finset.Ioo i j).image prop)
+  have hcard_s : s.card = j.val - i.val := by
+    change (insert gen ((Finset.Ioo i j).image prop)).card = j.val - i.val
+    exact card_insert_gen_image_Ioo gen prop hprop hgen i j hi
+  have hfilter_eq :
+      (Finset.univ.filter (fun q : Q =>
+        (q = gen ∨ ∃ h : Fin C, i < h ∧ h < j ∧ q = prop h) ∧
+          val q = true)) =
+      s.filter (fun q : Q => val q = true) := by
+    dsimp [s]
+    ext q
+    simp only [Finset.mem_filter]
+    constructor
+    · rintro ⟨_hq, hedge, hval⟩
+      refine ⟨?_, hval⟩
+      rcases hedge with hqgen | ⟨h, hih, hhj, hqprop⟩
+      · rw [hqgen]
+        exact Finset.mem_insert_self _ _
+      · rw [hqprop]
+        exact Finset.mem_insert_of_mem
+          (Finset.mem_image.mpr
+            ⟨h, Finset.mem_Ioo.mpr ⟨hih, hhj⟩, rfl⟩)
+    · rintro ⟨hqs, hval⟩
+      refine ⟨Finset.mem_univ _, ?_, hval⟩
+      rcases Finset.mem_insert.mp hqs with hqgen | hqimg
+      · exact Or.inl hqgen
+      · rcases Finset.mem_image.mp hqimg with ⟨h, hh, hph⟩
+        exact Or.inr
+          ⟨h, (Finset.mem_Ioo.mp hh).1, (Finset.mem_Ioo.mp hh).2, hph.symm⟩
+  have hfilter_card_eq_iff :
+      ((s.filter (fun q : Q => val q = true)).card = s.card) ↔
+        ∀ q ∈ s, val q = true :=
+    filter_card_eq_card_iff s (fun q : Q => val q = true)
+  constructor
+  · intro hge
+    have hle : (s.filter (fun q : Q => val q = true)).card ≤ s.card :=
+      Finset.card_filter_le _ _
+    have hge' : (s.filter (fun q : Q => val q = true)).card ≥ s.card := by
+      simpa [hfilter_eq, hcard_s] using hge
+    have hcardall : (s.filter (fun q : Q => val q = true)).card = s.card :=
+      le_antisymm hle hge'
+    have hall : ∀ q ∈ s, val q = true := hfilter_card_eq_iff.mp hcardall
+    refine ⟨?_, ?_⟩
+    · exact hall gen (Finset.mem_insert_self _ _)
+    · intro h hih hhj
+      exact hall (prop h)
+        (Finset.mem_insert_of_mem
+          (Finset.mem_image.mpr
+            ⟨h, Finset.mem_Ioo.mpr ⟨hih, hhj⟩, rfl⟩))
+  · rintro ⟨hgen_true, hprop_true⟩
+    have hall : ∀ q ∈ s, val q = true := by
+      intro q hq
+      dsimp [s] at hq
+      rcases Finset.mem_insert.mp hq with hqgen | hqimg
+      · rw [hqgen]
+        exact hgen_true
+      · rcases Finset.mem_image.mp hqimg with ⟨h, hh, hph⟩
+        rw [← hph]
+        exact hprop_true h (Finset.mem_Ioo.mp hh).1 (Finset.mem_Ioo.mp hh).2
+    have hcardall : (s.filter (fun q : Q => val q = true)).card = s.card :=
+      hfilter_card_eq_iff.mpr hall
+    simpa [hfilter_eq, hcardall, hcard_s]
+
+end ThresholdGate
+```

@@ -1,0 +1,6 @@
+```lean
+theorem le_zero_iff_le_floorCut {a b x : Int} (ha : 0 < a) :
+    a * x + b ≤ 0 ↔ x ≤ (-b) / a := by
+  rw [Int.le_ediv_iff_mul_le ha]
+  constructor <;> intro h <;> nlinarith [mul_comm a x]
+```

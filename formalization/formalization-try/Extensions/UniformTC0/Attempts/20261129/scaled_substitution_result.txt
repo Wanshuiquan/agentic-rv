@@ -1,0 +1,60 @@
+```lean
+import Mathlib
+
+private lemma int_scaled_le_iff {d x : Int} (hd : 0 < d) :
+    x ≤ 0 ↔ d * x ≤ 0 := by
+  constructor
+  · intro hx
+    exact mul_nonpos_of_nonneg_of_nonpos hd.le hx
+  · intro hdx
+    by_contra hx
+    rw [not_le] at hx
+    have hpos : 0 < d * x := mul_pos hd hx
+    exact (not_lt_of_ge hdx) hpos
+
+private lemma int_scaled_eq_iff {d x : Int} (hd : 0 < d) :
+    x = 0 ↔ d * x = 0 := by
+  constructor
+  · intro hx
+    rw [hx, mul_zero]
+  · intro hdx
+    exact (mul_eq_zero.mp hdx).resolve_left (ne_of_gt hd)
+
+private lemma int_scaled_dvd_iff {d q x : Int} (hd : 0 < d) :
+    q ∣ x ↔ d * q ∣ d * x := by
+  constructor
+  · rintro ⟨r, hr⟩
+    refine ⟨r, ?_⟩
+    rw [hr]
+    ring
+  · rintro ⟨r, hr⟩
+    refine ⟨r, ?_⟩
+    exact mul_left_cancel₀ (ne_of_gt hd) (by
+      calc
+        d * x = (d * q) * r := hr
+        _ = d * (q * r) := by ring)
+
+theorem scaled_le_iff {d t a b : Int} (hd : 0 < d) (ht : d ∣ t) :
+    a * (t / d) + b ≤ 0 ↔ a * t + d * b ≤ 0 := by
+  rcases ht with ⟨k, rfl⟩
+  have hdiv : d * k / d = k := Int.mul_ediv_cancel_left (ne_of_gt hd)
+  have hR : a * (d * k) + d * b = d * (a * k + b) := by ring
+  rw [hdiv, hR]
+  exact int_scaled_le_iff hd
+
+theorem scaled_eq_iff {d t a b : Int} (hd : 0 < d) (ht : d ∣ t) :
+    a * (t / d) + b = 0 ↔ a * t + d * b = 0 := by
+  rcases ht with ⟨k, rfl⟩
+  have hdiv : d * k / d = k := Int.mul_ediv_cancel_left (ne_of_gt hd)
+  have hR : a * (d * k) + d * b = d * (a * k + b) := by ring
+  rw [hdiv, hR]
+  exact int_scaled_eq_iff hd
+
+theorem scaled_dvd_iff {d t a b q : Int} (hd : 0 < d) (ht : d ∣ t) :
+    q ∣ a * (t / d) + b ↔ d * q ∣ a * t + d * b := by
+  rcases ht with ⟨k, rfl⟩
+  have hdiv : d * k / d = k := Int.mul_ediv_cancel_left (ne_of_gt hd)
+  have hR : a * (d * k) + d * b = d * (a * k + b) := by ring
+  rw [hdiv, hR]
+  exact int_scaled_dvd_iff hd
+```

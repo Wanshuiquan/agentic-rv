@@ -1,0 +1,35 @@
+Lean 4 bounded proof task. Return ONLY a proof body replacing `by ...`; no sorry, custom axioms, native_decide. Imports below are existing compiled repository modules.
+
+```
+module
+public import Extensions.UniformTC0.Routes.Formula.RealCompiler
+@[expose] public section
+namespace RV.Extensions.UniformTC0.Routes.Formula
+open Model Model.IndexedCircuit
+open RV.Extensions
+open RV.Extensions.Structured
+noncomputable section
+namespace RealEmbeddedCompiler
+open GateBlock
+variable {σ : Vocabulary} {Ref : Type} {capacity n g : Nat}
+
+-- circuitSize is the structural recursion in RealCompiler:
+-- atoms/rel/time/data -> g; neg -> size+1; conj -> left+right+1;
+-- ex -> 1; exAdom body -> capacity*(g+circuitSize body+1)+1.
+-- Structured.FiniteExpansion.expand uses atom leaves, neg, andF, and
+-- exAdom = any capacity (fun i => andF (atom(active i)) (expand body ...)).
+
+example
+    (hg : 0 < g) (slot : Fin capacity → Ref)
+    {V : Type} {φ : FOFormula σ V} (hφ : OnlyAdom φ)
+    (ρ : V → Ref) :
+    circuitSize g capacity φ ≤
+      FiniteDomainFormula.sizeBudget
+        (Structured.FiniteExpansion.expand slot φ ρ) * g := by
+  -- structural induction on hφ. The exAdom case needs Finset.sum_le_sum
+  -- over all slots and rewriting sum_mul/sum_const/card_fin; hg supplies g≥1.
+  sorry
+end RealEmbeddedCompiler
+end
+end RV.Extensions.UniformTC0.Routes.Formula
+```

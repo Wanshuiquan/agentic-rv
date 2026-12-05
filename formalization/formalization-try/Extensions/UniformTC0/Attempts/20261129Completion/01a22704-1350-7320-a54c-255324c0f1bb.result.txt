@@ -1,0 +1,52 @@
+```lean
+by
+  dsimp only
+  set digit : Int :=
+    a * (xb.toNat : Int) + b * (yb.toNat : Int) +
+      c * (zb.toNat : Int) + carry with hdigit
+  set S : Int := a * (x : Int) + b * (y : Int) + c * (z : Int) with hS
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  have hdecomp : digit = 2 * (digit / 2) + digit % 2 := by
+    linarith [Int.emod_add_mul_ediv digit 2]
+  have hmod_nonneg : 0 ≤ digit % 2 := Int.emod_nonneg digit (by omega)
+  have hmod_lt : digit % 2 < 2 := Int.emod_lt_of_pos digit (by omega)
+  constructor
+  · rintro ⟨hvalid, hmod, heq⟩
+    have hgoal : digit + 2 * S = 0 := by
+      omega
+    refine ⟨hvalid, ?_⟩
+    push_cast
+    nlinarith [hdigit, hS, hgoal]
+  · rintro ⟨hvalid, heq⟩
+    push_cast at heq
+    have hgoal : digit + 2 * S = 0 := by
+      nlinarith [hdigit, hS, heq]
+    have hmod : digit % 2 = 0 := by
+      omega
+    refine ⟨hvalid, hmod, ?_⟩
+    omega
+```
+
+```lean
+by
+  dsimp only
+  set digit : Int :=
+    a * (xb.toNat : Int) + b * (yb.toNat : Int) +
+      c * (zb.toNat : Int) + carry with hdigit
+  set S : Int := a * (x : Int) + b * (y : Int) + c * (z : Int) with hS
+  have hdecomp : digit = 2 * (digit / 2) + digit % 2 := by
+    linarith [Int.emod_add_mul_ediv digit 2]
+  have hmod_nonneg : 0 ≤ digit % 2 := Int.emod_nonneg digit (by omega)
+  have hmod_lt : digit % 2 < 2 := Int.emod_lt_of_pos digit (by omega)
+  constructor
+  · intro h
+    have hgoal : digit + 2 * S < 0 := by
+      omega
+    push_cast
+    nlinarith [hdigit, hS, hgoal]
+  · intro h
+    push_cast at h
+    have hgoal : digit + 2 * S < 0 := by
+      nlinarith [hdigit, hS, h]
+    omega
+```

@@ -1,0 +1,58 @@
+Normalized NRA/FO/LIA uniform TC0 — 2026-11-29
+
+COMPLETED: full aggregate build and transitive kernel audit passed.
+19745 build jobs; 10638 audited theorem/definition declarations.
+
+FINAL ENTRY POINT
+Extensions/UniformTC0/UniformCompletion.lean
+The aggregate assembles concrete arithmetic operations and the complete legality
+validator into the six original normalized endpoint statements. Final build and
+transitive kernel-audit evidence are recorded in VALIDATION.txt.
+
+  normalizedNRABinaryUniformTC0
+  normalizedFOBinaryUniformTC0
+  normalizedLIABinaryUniformTC0
+  normalizedNRAStandardUniformTC0
+  normalizedFOStandardUniformTC0
+  normalizedLIAStandardUniformTC0
+
+WHAT THESE STATEMENTS SAY
+For each fixed vocabulary, relation order, free-variable count and formula,
+there is a constant-depth, polynomial-size threshold circuit family deciding
+the corresponding total normalized language. The complete local connection
+table has an actual finite program. The standard endpoints additionally supply
+ordinary finite-control multitape machines, a linear raw-query-length clock,
+malformed-query rejection, and the DLOGTIME clock on polynomial gate labels.
+The theorem callers supply no elimination, arithmetic, database, validator,
+local-machine or standard-simulation hypothesis.
+
+CLOSED CONSTRUCTION INTERFACES
+- Arithmetic/RationalOperations: actual addition and multiplication word
+  families; no assumed bounded-word operation implementation.
+- Formula/PolynomialPackedCompiler, PolynomialAtomFamily: complete polynomial
+  term and comparison leaves with signed-rational semantics.
+- Explicit database leaves: actual normalized addresses and local tables.
+- LIA/ActualEndpoint: affine/fixed-congruence leaves and integer validity checks.
+- Leaves/TimestampRationalEqualityCorrect and TimestampValidatorFamily: exact
+  timestamp equality/distinctness and full legality checking, including all
+  malformed bit patterns before validity is imposed.
+- Formula/ArithmeticEndpoints: real FO and original real temporal endpoint.
+- Model/RandomAccess/CanonicalQueryComplete, TotalQueryUniformity, StandardTC0:
+  raw query recognition, total local-table execution and standard timed model.
+
+SEMANTIC BOUNDARY
+The real NRA temporal result preserves the MFOLTL/event semantics in main.tex;
+the arbitrary real FO result retains unrestricted real witnesses. Finitely
+encoded rational data are interpreted in R. The LIA statement separately uses
+EmbeddedFormula and IntEventDatabase with unrestricted integer witnesses; it
+is not an integer-event adapter to the manuscript's real event model.
+
+The authorized normalized rectangular encoding preserves every original
+rational input's events, query time, valuation and satisfaction with polynomial
+size overhead (Layout/Packing and Layout/SemanticTransport). The old compact
+variable-length event-stream parser is not asserted to be in TC0. Formula size
+is fixed: these are data-complexity theorems, not a combined-complexity claim
+or an executable quantifier-elimination compiler bound.
+
+See SemanticReview.txt for the reviewed scope, Routes/ROUTES.txt for the proof
+organization, and VALIDATION.txt for the actual final compilation and audit.

@@ -1,0 +1,26 @@
+Return Lean 4 proof snippets only; no repository access. No sorry, axioms,
+native_decide.
+
+Prove this pure finite Boolean counting lemma with Mathlib:
+
+```lean
+theorem sum_bool_all {w : Nat} (v : Fin w → Bool) :
+    (w ≤ ∑ i : Fin w, if v i then (1 : Nat) else 0) ↔
+      ∀ i, v i = true := by
+  ...
+```
+
+Then prove the direct specialization used by a field-equality root:
+
+```lean
+theorem sum_equal_all {w : Nat} (input : Fin (w+w) → Bool) :
+    (w ≤ ∑ i : Fin w,
+      if input ⟨i.val, by omega⟩ = input ⟨w+i.val, by omega⟩
+      then (1 : Nat) else 0) ↔
+    ∀ i : Fin w,
+      input ⟨i.val, by omega⟩ = input ⟨w+i.val, by omega⟩ := by
+  ...
+```
+
+Prefer a short proof via `Finset.sum_boole`, `Finset.card_filter_le`, and
+`Finset.card_filter_eq_iff`; ensure it handles `w=0` without a positivity premise.

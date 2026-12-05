@@ -1,0 +1,17 @@
+Lean 4 local numeric proof only. No repository access. Prove these lemmas using omega and case splits; no sorry or axioms. Return Lean code.
+def connected (w parent child : Nat) : Prop :=
+  (2*w ≤ parent ∧ parent < 3*w ∧ child = parent - 2*w) ∨
+  (3*w ≤ parent ∧ parent < 4*w ∧ child = parent - 2*w) ∨
+  (4*w ≤ parent ∧ parent < 5*w ∧
+    (child = parent - 2*w ∨ child = parent - w)) ∨
+  (5*w ≤ parent ∧ parent < 6*w ∧
+    (child = parent - 5*w ∨ child = parent - 4*w)) ∨
+  (6*w ≤ parent ∧ parent < 7*w ∧
+    (child = parent - 2*w ∨ child = parent - w)) ∨
+  (7*w ≤ parent ∧ parent < 8*w ∧
+    (child = parent - 5*w ∨ child = parent - 6*w ∨
+      (6*w ≤ child ∧ child < 7*w ∧ parent - 7*w < child - 6*w))) ∨
+  (parent = 8*w ∧ 7*w ≤ child ∧ child < 8*w)
+
+theorem connected_neg_iff (w parent child : Nat) (hl : 2*w ≤ parent) (hu : parent < 4*w) : connected w parent child ↔ child=parent-2*w := by ...
+theorem connected_input_false (w parent child : Nat) (hp : parent < 2*w) : ¬connected w parent child := by ...

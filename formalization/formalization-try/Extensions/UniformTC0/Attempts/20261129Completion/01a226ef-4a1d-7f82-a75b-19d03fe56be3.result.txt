@@ -1,0 +1,173 @@
+```lean
+namespace RV.Extensions.UniformTC0.Layout
+
+variable {σ : Vocabulary} {n k : Nat}
+
+@[simp] private lemma relationIndex_val
+    (order : Fin (Fintype.card σ.Rel) ≃ σ.Rel) (r : σ.Rel) :
+    (relationIndex order r).val = (order.symm r).val := rfl
+
+@[simp] private lemma argumentIndex_val {r : σ.Rel} (i : Fin (σ.arity r)) :
+    (argumentIndex (r := r) i).val = i.val := rfl
+
+@[simp] private lemma variableIndex_val (v : Fin n) :
+    (variableIndex v).val = v.val := rfl
+
+theorem explicitUsed_iff_used
+    (order : Fin (Fintype.card σ.Rel) ≃ σ.Rel) (a : Address σ n k) :
+    ExplicitUsed order a ↔ Used order a := by
+  constructor
+  · intro h
+    unfold Used
+    unfold ExplicitUsed at h
+    rcases h with h0 | h1 | h2 | h3 | h4 | h5
+    · rcases h0 with ⟨htag, hrel, hrow, harg, hrat, hbit, hfree⟩
+      refine ⟨Sum.inl a.time, ?_⟩
+      apply Address.ext <;> apply Fin.ext <;>
+        simp_all [wireAddress, baseAddress]
+    · rcases h1 with ⟨htag, hrel, hrow, harg, hfree, hRat⟩
+      unfold RatShape at hRat
+      rcases hRat with hR0 | hR12
+      · rcases hR0 with ⟨hrat, hbit⟩
+        refine ⟨Sum.inr (Sum.inl (Sum.inl a.time,
+          (Sum.inl default : RatWire (capacity k)))), ?_⟩
+        apply Address.ext <;> apply Fin.ext <;>
+          simp_all [wireAddress, cellAddress, ratAddress, baseAddress]
+      · rcases hR12 with hR1 | hR2
+        · refine ⟨Sum.inr (Sum.inl (Sum.inl a.time,
+            Sum.inr (Sum.inl a.bit))), ?_⟩
+          apply Address.ext <;> apply Fin.ext <;>
+            simp_all [wireAddress, cellAddress, ratAddress, baseAddress]
+        · refine ⟨Sum.inr (Sum.inl (Sum.inl a.time,
+            Sum.inr (Sum.inr a.bit))), ?_⟩
+          apply Address.ext <;> apply Fin.ext <;>
+            simp_all [wireAddress, cellAddress, ratAddress, baseAddress]
+    · rcases h2 with ⟨htag, hrelLt, harg, hrat, hbit, hfree⟩
+      refine ⟨Sum.inr (Sum.inr (Sum.inl
+        ⟨order ⟨a.relation.val, hrelLt⟩, a.time, a.row⟩)), ?_⟩
+      apply Address.ext <;> apply Fin.ext <;>
+        simp_all [wireAddress, baseAddress, relationIndex,
+          order.symm_apply_apply]
+    · rcases h3 with ⟨htag, hrelLt, hargLt, hfree, hRat⟩
+      unfold RatShape at hRat
+      rcases hRat with hR0 | hR12
+      · rcases hR0 with ⟨hrat, hbit⟩
+        refine ⟨Sum.inr (Sum.inl (Sum.inr (Sum.inl
+          ⟨order ⟨a.relation.val, hrelLt⟩, a.time, a.row,
+            ⟨a.argument.val, hargLt⟩⟩),
+          (Sum.inl default : RatWire (capacity k)))), ?_⟩
+        apply Address.ext <;> apply Fin.ext <;>
+          simp_all [wireAddress, cellAddress, ratAddress, baseAddress,
+            relationIndex, argumentIndex, order.symm_apply_apply]
+      · rcases hR12 with hR1 | hR2
+        · refine ⟨Sum.inr (Sum.inl (Sum.inr (Sum.inl
+            ⟨order ⟨a.relation.val, hrelLt⟩, a.time, a.row,
+              ⟨a.argument.val, hargLt⟩⟩),
+            Sum.inr (Sum.inl a.bit))), ?_⟩
+          apply Address.ext <;> apply Fin.ext <;>
+            simp_all [wireAddress, cellAddress, ratAddress, baseAddress,
+              relationIndex, argumentIndex, order.symm_apply_apply]
+        · refine ⟨Sum.inr (Sum.inl (Sum.inr (Sum.inl
+            ⟨order ⟨a.relation.val, hrelLt⟩, a.time, a.row,
+              ⟨a.argument.val, hargLt⟩⟩),
+            Sum.inr (Sum.inr a.bit))), ?_⟩
+          apply Address.ext <;> apply Fin.ext <;>
+            simp_all [wireAddress, cellAddress, ratAddress, baseAddress,
+              relationIndex, argumentIndex, order.symm_apply_apply]
+    · rcases h4 with ⟨htag, hrel, hrow, harg, hrat, hbit, hfree⟩
+      refine ⟨Sum.inr (Sum.inr (Sum.inr a.time)), ?_⟩
+      apply Address.ext <;> apply Fin.ext <;>
+        simp_all [wireAddress, baseAddress]
+    · rcases h5 with ⟨htag, htime, hrel, hrow, harg, hfreeLt, hRat⟩
+      unfold RatShape at hRat
+      rcases hRat with hR0 | hR12
+      · rcases hR0 with ⟨hrat, hbit⟩
+        refine ⟨Sum.inr (Sum.inl (Sum.inr (Sum.inr
+          ⟨a.freeVar.val, hfreeLt⟩),
+          (Sum.inl default : RatWire (capacity k)))), ?_⟩
+        apply Address.ext <;> apply Fin.ext <;>
+          simp_all [wireAddress, cellAddress, ratAddress, baseAddress,
+            variableIndex]
+      · rcases hR12 with hR1 | hR2
+        · refine ⟨Sum.inr (Sum.inl (Sum.inr (Sum.inr
+            ⟨a.freeVar.val, hfreeLt⟩),
+            Sum.inr (Sum.inl a.bit))), ?_⟩
+          apply Address.ext <;> apply Fin.ext <;>
+            simp_all [wireAddress, cellAddress, ratAddress, baseAddress,
+              variableIndex]
+        · refine ⟨Sum.inr (Sum.inl (Sum.inr (Sum.inr
+            ⟨a.freeVar.val, hfreeLt⟩),
+            Sum.inr (Sum.inr a.bit))), ?_⟩
+          apply Address.ext <;> apply Fin.ext <;>
+            simp_all [wireAddress, cellAddress, ratAddress, baseAddress,
+              variableIndex]
+  · intro h
+    unfold Used at h
+    rcases h with ⟨w, rfl⟩
+    rcases w with i | w
+    · simp [ExplicitUsed, wireAddress, baseAddress]
+    · rcases w with ⟨c, b⟩ | w
+      · rcases c with i | c
+        · rcases b with u | b
+          · simp [ExplicitUsed, RatShape, wireAddress, cellAddress,
+                  ratAddress, baseAddress]
+          · rcases b with i' | i' <;>
+              simp [ExplicitUsed, RatShape, wireAddress, cellAddress,
+                    ratAddress, baseAddress]
+        · rcases c with ⟨r, i, j, arg⟩ | v
+          · have htag3 :
+                ExplicitUsed order
+                  (cellAddress order (Sum.inr (Sum.inl ⟨r, i, j, arg⟩)) b) := by
+              have hfin :
+                  (⟨(order.symm r).val, (order.symm r).isLt⟩ :
+                    Fin (Fintype.card σ.Rel)) = order.symm r :=
+                Fin.ext rfl
+              rcases b with u | b
+              · dsimp [ExplicitUsed]
+                right; right; right; left
+                constructor
+                · simp [cellAddress, ratAddress, baseAddress]
+                · refine ⟨(order.symm r).isLt, ?_⟩
+                  constructor
+                  · simpa [cellAddress, ratAddress, baseAddress,
+                      relationIndex, argumentIndex, hfin,
+                      order.apply_symm_apply] using arg.isLt
+                  · constructor
+                    · simp [cellAddress, ratAddress, baseAddress]
+                    · simp [RatShape, cellAddress, ratAddress, baseAddress]
+              · rcases b with i' | i'
+                all_goals
+                  dsimp [ExplicitUsed]
+                  right; right; right; left
+                  constructor
+                  · simp [cellAddress, ratAddress, baseAddress]
+                  · refine ⟨(order.symm r).isLt, ?_⟩
+                    constructor
+                    · simpa [cellAddress, ratAddress, baseAddress,
+                        relationIndex, argumentIndex, hfin,
+                        order.apply_symm_apply] using arg.isLt
+                    · constructor
+                      · simp [cellAddress, ratAddress, baseAddress]
+                      · simp [RatShape, cellAddress, ratAddress, baseAddress]
+            simpa [wireAddress] using htag3
+          · rcases b with u | b
+            · simp [ExplicitUsed, RatShape, wireAddress, cellAddress,
+                    ratAddress, baseAddress, variableIndex, v.isLt]
+            · rcases b with i' | i' <;>
+                simp [ExplicitUsed, RatShape, wireAddress, cellAddress,
+                      ratAddress, baseAddress, variableIndex, v.isLt]
+      · rcases w with ⟨r, i, j⟩ | i
+        · dsimp [ExplicitUsed]
+          right; right; left
+          refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+          · simp [wireAddress, baseAddress]
+          · simpa [wireAddress, baseAddress, relationIndex] using
+              (order.symm r).isLt
+          · simp [wireAddress, baseAddress]
+          · simp [wireAddress, baseAddress]
+          · simp [wireAddress, baseAddress]
+          · simp [wireAddress, baseAddress]
+        · simp [ExplicitUsed, wireAddress, baseAddress]
+
+end RV.Extensions.UniformTC0.Layout
+```

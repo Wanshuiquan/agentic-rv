@@ -1,0 +1,27 @@
+The key bound is `r + q < 2 * B`. Thus the quotient is only ever `0` or `1`; we split on `e` and on whether `B ≤ r + q`.
+
+```lean
+import Mathlib
+
+example (B r q : Nat) (hr : r < B) (hq : q < B) (e : Bool) :
+ (r + q + (if e then 1 else 0)) / B =
+   (if (decide (B ≤ r + q) || (decide (r + q = B - 1) && e)) then 1 else 0) := by
+  have div0 {n : Nat} (h : n < B) : n / B = 0 :=
+    Nat.div_eq_of_lt h
+  have div1 {n : Nat} (h₁ : B ≤ n) (h₂ : n < 2 * B) : n / B = 1 := by
+    exact Nat.div_eq_of_lt_le (by omega) (by omega)
+  cases e
+  · by_cases h : B ≤ r + q
+    · have hquot : (r + q) / B = 1 := div1 h (by omega)
+      simp [h, hquot]
+    · have hquot : (r + q) / B = 0 := div0 (by omega)
+      simp [h, hquot]
+  · by_cases h : B ≤ r + q
+    · have hquot : (r + q + 1) / B = 1 := div1 (by omega) (by omega)
+      simp [h, hquot]
+    · by_cases heq : r + q = B - 1
+      · have hquot : (r + q + 1) / B = 1 := div1 (by omega) (by omega)
+        simp [h, heq, hquot]
+      · have hquot : (r + q + 1) / B = 0 := div0 (by omega)
+        simp [h, heq, hquot]
+```

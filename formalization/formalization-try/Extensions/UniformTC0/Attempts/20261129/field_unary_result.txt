@@ -1,0 +1,48 @@
+Add inside `namespace FieldReader`, after `consumeZeroWidth`:
+
+```lean
+def consumeUnary (k : Nat) (rest markers payload : List Bool) :
+    EvalsToInTime machine.step
+      (cfg (some .unary) initialState (List.replicate k true ++ rest) markers payload)
+      (some (cfg (some .unary) initialState rest
+        (List.replicate k true ++ markers) payload))
+      k := by
+  have replicate_true_cons_append :
+      ∀ (k : Nat) (markers : List Bool),
+        List.replicate k true ++ true :: markers =
+          List.replicate (k + 1) true ++ markers := by
+    intro k markers
+    induction k with
+    | zero => rfl
+    | succ k ih =>
+        calc
+          List.replicate (Nat.succ k) true ++ true :: markers
+              = true :: (List.replicate k true ++ true :: markers) := rfl
+          _ = true :: (List.replicate (k + 1) true ++ markers) := by rw [ih]
+          _ = List.replicate (Nat.succ k + 1) true ++ markers := rfl
+  revert markers
+  induction k with
+  | zero =>
+      intro markers
+      simpa using EvalsToInTime.refl machine.step
+        (cfg (some .unary) initialState rest markers payload)
+  | succ k ih =>
+      intro markers
+      change EvalsToInTime machine.step
+        (cfg (some .unary) initialState
+          (true :: (List.replicate k true ++ rest)) markers payload)
+        (some (cfg (some .unary) initialState rest
+          (List.replicate (k + 1) true ++ markers) payload))
+        (k + 1)
+      have h₁ := consumeUnaryMarker (List.replicate k true ++ rest) markers payload
+      have h₂ := ih (true :: markers)
+      have h := EvalsToInTime.trans machine.step 1 k
+        (cfg (some .unary) initialState
+          (true :: (List.replicate k true ++ rest)) markers payload)
+        (cfg (some .unary) initialState
+          (List.replicate k true ++ rest) (true :: markers) payload)
+        (some (cfg (some .unary) initialState rest
+          (List.replicate k true ++ true :: markers) payload))
+        h₁ h₂
+      simpa [replicate_true_cons_append] using h
+```

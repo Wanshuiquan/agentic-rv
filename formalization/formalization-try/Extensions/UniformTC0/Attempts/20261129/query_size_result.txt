@@ -1,0 +1,21 @@
+```lean
+import Mathlib
+
+theorem size_le_of_polynomial_bound (m n c k : Nat)
+    (h : m ≤ c * (n + 1) ^ k) :
+    Nat.size m ≤ Nat.size (c + 1) + k * Nat.size (n + 1) := by
+  rw [Nat.size_le]
+  have hp : 0 < (n + 1) ^ k := pow_pos (Nat.succ_pos n) k
+  have hc : c < 2 ^ Nat.size (c + 1) :=
+    lt_trans (Nat.lt_succ_self c) (Nat.lt_size_self (c + 1))
+  have hn : n + 1 ≤ 2 ^ Nat.size (n + 1) :=
+    Nat.le_of_lt (Nat.lt_size_self (n + 1))
+  calc
+    m ≤ c * (n + 1) ^ k := h
+    _ < (2 ^ Nat.size (c + 1)) * (n + 1) ^ k :=
+      Nat.mul_lt_mul_of_pos_right hc hp
+    _ ≤ (2 ^ Nat.size (c + 1)) * (2 ^ Nat.size (n + 1)) ^ k := by
+      gcongr
+    _ = 2 ^ (Nat.size (c + 1) + k * Nat.size (n + 1)) := by
+      rw [pow_mul, ← pow_add, Nat.mul_comm (Nat.size (n + 1)) k]
+```

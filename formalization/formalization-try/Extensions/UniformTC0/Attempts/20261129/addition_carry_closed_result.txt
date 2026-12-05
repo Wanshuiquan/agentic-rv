@@ -1,0 +1,26 @@
+```lean
+theorem shifted_ripple_true_iff (g p : Nat → Bool) (j : Nat) :
+    ripple (fun t => if t = 0 then false else g (t - 1))
+      (fun t => if t = 0 then false else p (t - 1)) j = true ↔
+      ∃ i, i < j ∧ g i = true ∧ ∀ h, i < h → h < j → p h = true := by
+  rw [ripple_true_iff]
+  constructor
+  · rintro ⟨i, hi0, hij, hgi, hp⟩
+    refine ⟨i - 1, by omega, ?_, ?_⟩
+    · have hi_ne : i ≠ 0 := by omega
+      simpa [hi_ne] using hgi
+    · intro h hih hhj
+      have hval := hp (h + 1) (by omega) (by omega)
+      have hne : h + 1 ≠ 0 := by omega
+      have hidx : h + 1 - 1 = h := by omega
+      simpa [hne, hidx] using hval
+  · rintro ⟨i, hij, hgi, hp⟩
+    refine ⟨i + 1, by omega, by omega, ?_, ?_⟩
+    · have hne : i + 1 ≠ 0 := by omega
+      have hidx : i + 1 - 1 = i := by omega
+      simpa [hne, hidx] using hgi
+    · intro h hih hle
+      have hval := hp (h - 1) (by omega) (by omega)
+      have hne : h ≠ 0 := by omega
+      simpa [hne] using hval
+```

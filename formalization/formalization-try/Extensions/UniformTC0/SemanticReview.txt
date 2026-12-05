@@ -1,0 +1,71 @@
+Semantic review — normalized uniform TC0, 2026-11-29
+
+EXACT SCOPE
+The real temporal endpoint is fixed-formula data complexity for MFOLTL on the
+canonical normalized rectangular signed-rational input encoding. Event data
+are finitely encoded rationals interpreted in R. Arithmetic and unrestricted
+quantification retain the manuscript's real semantics; witnesses are not
+restricted to rationals. The separate FO endpoint covers arbitrary fixed real
+FOFormula. Vocabulary, relation order, free-variable count and formula are
+fixed before input length; circuit depth and polynomial exponent may depend
+on these fixed parameters.
+
+The integer endpoint is separately stated for LIA.EmbeddedFormula over
+IntEventDatabase, integer valuations, and unrestricted integer witnesses.
+It includes affine comparisons and fixed-modulus congruences. It must not be
+described as an integer-event adapter to the manuscript's real EventSequence:
+that adapter is not part of this theorem.
+
+ENCODING AND PRESERVATION
+The user authorized changing the input encoding while preserving the event
+and real-logic semantics. Layout/Packing and Layout/SemanticTransport preserve
+events, query time, valuation and satisfaction for every original rational
+input. The normalized encoding is independent of the query formula and has
+polynomial size overhead. No TC0 conversion from the former compact variable-
+length event stream is claimed. This is the chosen finite encoding for the
+complexity theorem, not a precomputed answer or a precomputed runtime oracle.
+
+CLOSED ENDPOINTS
+UniformCompletion.lean supplies binary and standard uniform endpoints for
+NRA temporal, arbitrary real FO, and embedded integer LIA. The final theorem
+types have only the vocabulary parameter; the Statement definitions quantify
+over relation order, free-variable count and formula. No elimination, arithmetic
+operation, database leaf, validator, local-query generator or simulation premise
+is left for the caller. See VALIDATION.txt for the aggregate kernel check.
+
+CONCRETE CONSTRUCTION
+RationalOperations instantiates the actual addition and multiplication word
+families. PolynomialPackedCompiler/Values/Comparison and PolynomialAtomFamily
+supply signed polynomial arithmetic and exact atom semantics. Relational leaves
+use explicit normalized wire addresses. LIA's affine/congruence construction
+uses actual fixed-modulus circuits. TimestampRationalEqualityCorrect handles
+all bit strings, including zero denominators and signed zero, before the full
+validator enforces the exact legal-input image. TimestampValidatorFamily
+assembles it with the other structural and padding checks.
+
+Descriptor routing and complete query witnesses compute the actual local
+connection table in linear encoded-query length. Formula-fixed semantic choice
+(e.g. selecting a real quantifier-eliminated formula) fixes finite program data
+before input length varies. It is not a runtime oracle, and the result does not
+claim an executable compiler with a combined-complexity bound in formula size.
+
+STANDARD UNIFORMITY AND TOTALITY
+CanonicalQueryComplete.validWitness recognizes exactly the image of the query
+encoding from an arbitrary raw bit string, with bound 50*(length+1). It checks
+tag, canonical numeric fields, field count and EOF. TotalQueryUniformity runs
+that parser and the actual local-query program on the original word, charging
+replay and cleanup. Malformed query words reject.
+
+StandardTC0 now includes a standard finite-control machine deciding this total
+raw query relation in linear query length, plus the usual DLOGTIME bound on
+polynomially bounded gate labels. The ordinary multitape compiler charges head
+read/write/move operations, input copying and initialization; word arithmetic
+is not a unit-cost primitive. All local-query forms and both constant values
+are covered. Malformed data-input rejection is independently part of the total
+normalized languages, including nonrepresented lengths and invalid padding.
+
+REVIEW
+Independent Sol review checked the endpoint/language correspondence, raw parser,
+word replay, standard simulation interface and absence of assumed runtime
+oracles. The final authoritative evidence is Lean compilation and transitive
+axiom checking, not agent assertions or isolated proof candidates.

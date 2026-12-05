@@ -1,0 +1,21 @@
+[package]
+name = "crv-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.verus]
+verify = true
+
+[dependencies]
+vstd.workspace = true
+num-bigint.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(verus_keep_ghost)',
+    'cfg(verus_keep_ghost_body)',
+    'cfg(verus_only)',
+] }

@@ -1,0 +1,21 @@
+{
+  "timedOut": false,
+  "agents": [
+    {
+      "agentId": "broker:deepseek-official-flash-ro-572a59b0e735c236:01a223c6-6faa-7e72-8baf-34971b0df6f8",
+      "route": "deepseek-official-flash",
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "status": "completed",
+      "output": "```lean\ntheorem neg_emod_eq_iff (x r m : Int) :\n    (-x) % m = r % m \u2194 x % m = (-r) % m := by\n  change -x \u2261 r [ZMOD m] \u2194 x \u2261 -r [ZMOD m]\n  constructor\n  \u00b7 intro h\n    simpa only [neg_neg] using Int.ModEq.neg h\n  \u00b7 intro h\n    simpa only [neg_neg] using Int.ModEq.neg h\n\ntheorem natCast_emod_eq (x m : Nat) :\n    ((x % m : Nat) : Int) = (x : Int) % (m : Int) := by\n  first\n  | simp\n  | norm_cast\n```"
+    },
+    {
+      "agentId": "broker:deepseek-official-flash-ro-572a59b0e735c236:01a223c8-a2b5-70d1-99fd-1a811de915e5",
+      "route": "deepseek-official-flash",
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "status": "running",
+      "idleMs": 0
+    }
+  ]
+}

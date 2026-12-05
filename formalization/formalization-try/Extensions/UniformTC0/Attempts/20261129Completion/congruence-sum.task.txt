@@ -1,0 +1,15 @@
+In the Rv Lean 4 repository, prove this standalone finite-sum lemma using Mathlib only.
+Return only a compilable Lean snippet with minimal imports. Do not use sorry/axiom/native_decide.
+
+Target (minor syntactic adjustment is allowed):
+
+theorem rectangular_replica_sum (n m : Nat) (weight : Fin n → Nat)
+    (hw : ∀ i, weight i ≤ m) (x : Fin n → Bool) :
+    ∑ p : Fin n × Fin m,
+        (if p.2.val < weight p.1 ∧ x p.1 = true then 1 else 0) =
+      ∑ i : Fin n, (if x i then weight i else 0) := by
+  ...
+
+Likely tools: `Fintype.sum_prod_type`, `Finset.sum_ite_irrel`, and counting
+`{k : Fin m | k.val < weight i}` using `Finset.card_filter`. The assumption
+`hw` ensures the count is exactly `weight i`, including m=0.

@@ -1,0 +1,10 @@
+```lean
+theorem odd3_minterm_iff (l r c : Bool) :
+    odd3 l r c = true ↔ ∃ v : Fin 4, ∀ s : Fin 3,
+      (if (oddMask v).testBit s.val then ![l, r, c] s else !(![l, r, c] s)) = true := by
+  cases l <;> cases r <;> cases c <;> decide
+
+theorem odd3_eq_xor (l r c : Bool) :
+    odd3 l r c = ((l != r) != c) := by
+  cases l <;> cases r <;> cases c <;> decide
+```

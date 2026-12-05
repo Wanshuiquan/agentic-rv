@@ -1,0 +1,152 @@
+Lean4/mathlib bounded proof task. No repo access. Return Lean theorem declarations with actual proof bodies; no sorry/axioms/native_decide. Defs below. Config phase q has var(q,none,none,none) and 3payload stacks; all parser stacks empty. State equality needs `congr 2; funext k; cases k <;> rfl` after simp as needed. Available `FinTM2.step, TM2.step, TM2.stepAux`, `Function.update`. Need actual single step equality theorems, from cfg (some .scan) phase n x y out to cfgnext.
+def store (input markers buffer : List Bool) (fields : Fin 3 → List Bool)
+    (output : List Bool) : Stack → List Bool
+  | .input => input
+  | .markers => markers
+  | .buffer => buffer
+  | .left => fields 0
+  | .middle => fields 1
+  | .right => fields 2
+  | .output => output
+
+def cfg (A : Automaton) (scan : Scan A) (l : Option Label) (q : A.Q)
+    (input markers buffer : List Bool) (fields : Fin 3 → List Bool)
+    (output : List Bool) : (machine A scan).Cfg where
+  l := l
+  var := (q, none, none, none)
+  stk := store input markers buffer fields output
+
+
+module
+
+public import Extensions.UniformTC0.Routes.Machines.DyadicSlice
+public import Extensions.UniformTC0.Routes.Machines.FlexibleNumeric
+
+@[expose] public section
+open Computability StateTransition Turing
+namespace RV.Extensions.UniformTC0.Routes.Machines.DyadicSliceDrop
+open TripleScanner FlexibleQuery
+
+inductive Phase where
+  | drop | boundary | compare | reject | accept
+ deriving DecidableEq
+
+
+instance : Fintype Phase :=
+  Fintype.ofList [.drop, .boundary, .compare, .reject, .accept]
+    (by intro q; cases q <;> simp)
+
+/-- The automaton component supplies finite control; its synchronous transition
+is unused by the asynchronous continuation. -/
+abbrev control : Automaton where
+  Q := Phase
+  initial := .drop
+  transition q _ _ _ := q
+  accept q := decide (q = .accept)
+
+abbrev State := TripleScanner.State control
+
+def setPhase (p : Phase) (_ : State) : State := (p, none, none, none)
+def leftNone (s : State) : Bool := s.2.1.isNone
+def leftTrue (s : State) : Bool := s.2.1.getD false
+def bothNone (s : State) : Bool := s.2.2.1.isNone && s.2.2.2.isNone
+def pairEqual (s : State) : Bool := s.2.2.1.getD false == s.2.2.2.getD false
+
+/-- A real asynchronous stack program for high slicing.  It consumes one
+middle bit for every leading zero in the one-hot left field, verifies the
+unique final one, and then compares the remaining middle and right words. -/
+def scan : FlexibleQuery.Scan control :=
+  .branch (fun s => s.1 == .drop)
+    (.pop .left rememberLeft <|
+      .branch leftNone
+        (.load (setPhase .reject) <| .goto (fun _ => .scan))
+        (.branch leftTrue
+          (.load (setPhase .boundary) <| .goto (fun _ => .scan))
+          (.pop .middle rememberMiddle <|
+            .load (setPhase .drop) <| .goto (fun _ => .scan))))
+    (.branch (fun s => s.1 == .boundary)
+      (.pop .left rememberLeft <|
+        .branch leftNone
+          (.load (setPhase .compare) <| .goto (fun _ => .scan))
+          (.load (setPhase .reject) <| .goto (fun _ => .scan)))
+      (.branch (fun s => s.1 == .compare)
+        (.pop .middle rememberMiddle <| .pop .right rememberRight <|
+          .branch bothNone
+            (.load (setPhase .accept) <| .goto (fun _ => .scan))
+            (.branch pairEqual
+              (.load (setPhase .compare) <| .goto (fun _ => .scan))
+              (.load (setPhase .reject) <| .goto (fun _ => .scan))))
+        (.pop .left rememberLeft <| .pop .middle rememberMiddle <|
+          .pop .right rememberRight <|
+          .branch empty
+            (.push .output (fun s => s.1 == .accept) <|
+              .load (fun _ => initialState control) .halt)
+            (.load (fun s => setPhase s.1 s) <| .goto (fun _ => .scan)))))
+
+abbrev machine := FlexibleQuery.machine control scan
+abbrev cfg := FlexibleQuery.scanCfg control scan
+
+/-- Recover the exponent from an arbitrary one-hot little-endian word. -/
+def exponent? : List Bool → Option Nat
+  | [] => none
+  | true :: rest => if rest = [] then some 0 else none
+  | false :: rest => (exponent? rest).map Nat.succ
+
+
+
+theorem step_drop_false (left middle right output : List Bool) :
+    machine.step (cfg (some .scan) .drop (false :: left) middle right output) =
+      some (cfg (some .scan) .drop left middle.tail right output) := by
+  simp [machine, cfg, scan, FlexibleQuery.machine, FlexibleQuery.program,
+    FlexibleQuery.cfg, FlexibleQuery.store, setPhase, leftNone, leftTrue,
+    FinTM2.step, TM2.step, TM2.stepAux, rememberLeft, rememberMiddle,
+    initialState, Function.update]
+  congr 2; funext k; cases k <;> rfl
+
+theorem step_drop_true (left middle right output : List Bool) :
+    machine.step (cfg (some .scan) .drop (true :: left) middle right output) =
+      some (cfg (some .scan) .boundary left middle right output) := by
+  simp [machine, cfg, scan, FlexibleQuery.machine, FlexibleQuery.program,
+    FlexibleQuery.cfg, FlexibleQuery.store, setPhase, leftNone, leftTrue,
+    FinTM2.step, TM2.step, TM2.stepAux, rememberLeft,
+    initialState, Function.update]
+  congr 2; funext k; cases k <;> rfl
+
+theorem step_drop_nil (middle right output : List Bool) :
+    machine.step (cfg (some .scan) .drop [] middle right output) =
+      some (cfg (some .scan) .reject [] middle right output) := by
+  simp [machine, cfg, scan, FlexibleQuery.machine, FlexibleQuery.program,
+    FlexibleQuery.cfg, FlexibleQuery.store, setPhase, leftNone,
+    FinTM2.step, TM2.step, TM2.stepAux, rememberLeft,
+    initialState, Function.update]
+  congr 2; funext k; cases k <;> rfl
+
+theorem step_boundary_nil (middle right output : List Bool) :
+    machine.step (cfg (some .scan) .boundary [] middle right output) =
+      some (cfg (some .scan) .compare [] middle right output) := by
+  simp [machine, cfg, scan, FlexibleQuery.machine, FlexibleQuery.program,
+    FlexibleQuery.cfg, FlexibleQuery.store, setPhase, leftNone,
+    FinTM2.step, TM2.step, TM2.stepAux, rememberLeft,
+    initialState, Function.update]
+  congr 2; funext k; cases k <;> rfl
+
+theorem step_boundary_cons (b : Bool) (left middle right output : List Bool) :
+    machine.step (cfg (some .scan) .boundary (b :: left) middle right output) =
+      some (cfg (some .scan) .reject left middle right output) := by
+  simp [machine, cfg, scan, FlexibleQuery.machine, FlexibleQuery.program,
+    FlexibleQuery.cfg, FlexibleQuery.store, setPhase, leftNone,
+    FinTM2.step, TM2.step, TM2.stepAux, rememberLeft,
+    initialState, Function.update]
+  congr 2; funext k; cases k <;> rfl
+
+/-- Mathematical total answer of the explicit high-slice continuation. -/
+def answer (words : List Bool × List Bool × List Bool) : Bool :=
+  match exponent? words.1 with
+  | none => false
+  | some k => decide
+      (AdditionScanner.value words.2.1 / (2 ^ k) = AdditionScanner.value words.2.2)
+
+
+end RV.Extensions.UniformTC0.Routes.Machines.DyadicSliceDrop
+
+TASK: Prove compare [] [] ->accept; nonempty other streams -> compare or reject after tail based heads.getD equality. Prove cleanup q∈{reject,accept}, nonempty 3 streams consumes tails and retains canonical var thanks new load; all empty halts with bool(q=accept) prepended output and phase resetdrop.

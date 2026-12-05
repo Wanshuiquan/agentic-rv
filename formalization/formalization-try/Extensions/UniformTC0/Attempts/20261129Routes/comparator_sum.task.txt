@@ -1,0 +1,11 @@
+Lean 4 current mathlib local proof. No repository access. Return self-contained proof of following generic finite sum lemma; no sorry/axioms/native_decide. You MAY use already proved local lemma:
+sum_embedding_support {a m : Nat} (e : Fin a → Fin m) (hinj : Function.Injective e) (f : Fin m → Nat) (g : Fin a → Nat) (hfg : ∀ j, f (e j) = g j) (hout : ∀ i, (∀ j, e j ≠ i) → f i = 0) : (∑ i, f i) = ∑ j, g j
+and local lemma sum_two_points {m : Nat} (a b : Fin m) (hne : a ≠ b) (v : Fin m → Bool) : (∑ i : Fin m, if (i=a ∨ i=b) ∧ v i=true then (1:Nat) else 0) = (if v a then 1 else 0)+(if v b then 1 else 0).
+Target:
+theorem sum_two_points_family {m k : Nat} (a b : Fin m) (hne : a ≠ b)
+(e : Fin k → Fin m) (hinj : Function.Injective e)
+(ha : ∀ j, e j ≠ a) (hb : ∀ j, e j ≠ b)
+(p : Fin k → Prop) [DecidablePred p] (v : Fin m → Bool) :
+(∑ x : Fin m, if ((x=a ∨ x=b) ∨ ∃ j, p j ∧ e j=x) ∧ v x=true then (1:Nat) else 0) =
+(if v a then 1 else 0)+(if v b then 1 else 0)+(∑ j : Fin k, if p j ∧ v(e j)=true then (1:Nat) else 0) := by ...
+Hint classical; pointwise split disjoint supports; Finset.sum_add_distrib; sum_embedding_support. Prefer exact arguments and current ∑ x ∈ s notation.

@@ -1,0 +1,26 @@
+```lean
+theorem mul_pow_absorb (N c e D : Nat) (hc : 0 < c) :
+    (N + 4)^D * (c * (N + 1)^e + 1) ≤
+      (c + 1) * 4^D * (N + 1)^(D + e) := by
+  have hbase : N + 4 ≤ 4 * (N + 1) := by omega
+  have hpow : (N + 4)^D ≤ (4 * (N + 1))^D :=
+    Nat.pow_le_pow_left hbase D
+  have hpow1 : 1 ≤ (N + 1)^e := by
+    simpa using
+      Nat.pow_le_pow_left (show (1 : Nat) ≤ N + 1 by omega) e
+  have hinside : c * (N + 1)^e + 1 ≤ (c + 1) * (N + 1)^e := by
+    calc
+      c * (N + 1)^e + 1 ≤ c * (N + 1)^e + (N + 1)^e :=
+        Nat.add_le_add_left hpow1 _
+      _ = (c + 1) * (N + 1)^e := by ring
+  have hmul :
+      (N + 4)^D * (c * (N + 1)^e + 1) ≤
+        (4 * (N + 1))^D * ((c + 1) * (N + 1)^e) :=
+    Nat.mul_le_mul hpow hinside
+  calc
+    (N + 4)^D * (c * (N + 1)^e + 1)
+        ≤ (4 * (N + 1))^D * ((c + 1) * (N + 1)^e) := hmul
+    _ = (c + 1) * 4^D * (N + 1)^(D + e) := by
+      rw [mul_pow, pow_add]
+      ac_rfl
+```

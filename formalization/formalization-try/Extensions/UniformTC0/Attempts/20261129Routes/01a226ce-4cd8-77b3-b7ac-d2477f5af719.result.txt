@@ -1,0 +1,21 @@
+```lean
+  induction q generalizing v left with
+  | push k f q ih =>
+      simp [liftLeftThenStmt, TM2.stepAux, combineStacks, update_left]
+      exact ih _ _
+  | peek k f q ih =>
+      simp [liftLeftThenStmt, TM2.stepAux, combineStacks]
+      exact ih _ _
+  | pop k f q ih =>
+      simp [liftLeftThenStmt, TM2.stepAux, combineStacks, update_left]
+      exact ih _ _
+  | load f q ih =>
+      simp [liftLeftThenStmt, TM2.stepAux]
+      exact ih _ _
+  | branch f q r ihq ihr =>
+      by_cases h : f v
+      · simpa [liftLeftThenStmt, TM2.stepAux, combineStacks, h] using ihq v left
+      · simpa [liftLeftThenStmt, TM2.stepAux, combineStacks, h] using ihr v left
+  | goto f => rfl
+  | halt => rfl
+```

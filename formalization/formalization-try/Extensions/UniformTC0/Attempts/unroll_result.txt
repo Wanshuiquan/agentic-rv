@@ -1,0 +1,73 @@
+Within the given `namespace RV.Extensions.UniformTC0.Model.IndexedCircuit` and `variable {n : Nat} (C : IndexedCircuit n)` context:
+
+```lean
+open RV.Extensions.ThresholdCircuit
+
+theorem trueFanIn_eq_zero_of_noPathLongerThan_zero
+    (u : Fin C.gateCount → Bool) {gate : Fin C.gateCount}
+    (h : C.NoPathLongerThan 0 gate) :
+    C.trueFanIn u gate = 0 := by
+  unfold trueFanIn
+  apply Finset.sum_eq_zero
+  intro child _
+  have hedge : C.edge gate child = false :=
+    C.noEdge_of_noPathLongerThan_zero (gate := gate) (child := child) h
+  simp [hedge]
+
+theorem not_decide_one_le_eq_decide_eq_zero (s : Nat) :
+    (!decide (1 ≤ s)) = decide (s = 0) := by
+  by_cases hs : s = 0
+  · simp [hs]
+  · have hpos : 1 ≤ s := Nat.one_le_iff_ne_zero.mpr hs
+    simp [hs, hpos]
+
+theorem eval_unroll (fuel : Nat) (gate : Fin C.gateCount)
+    (input : Fin n → Bool) (h : C.NoPathLongerThan fuel gate) :
+    (C.unroll fuel gate).eval input = C.evaluation input gate := by
+  induction fuel generalizing gate with
+  | zero =>
+      rw [C.evaluation_eq input gate]
+      cases hk : C.kind gate with
+      | input index => simp [unroll, hk]
+      | const value => simp [unroll, hk]
+      | neg =>
+          rw [C.trueFanIn_evaluation_eq input gate]
+          have hzero : C.trueFanIn (C.evaluation input) gate = 0 :=
+            C.trueFanIn_eq_zero_of_noPathLongerThan_zero
+              (u := C.evaluation input) (gate := gate) h
+          simp [unroll, hk, hzero]
+      | threshold cutoff =>
+          rw [C.trueFanIn_evaluation_eq input gate]
+          have hzero : C.trueFanIn (C.evaluation input) gate = 0 :=
+            C.trueFanIn_eq_zero_of_noPathLongerThan_zero
+              (u := C.evaluation input) (gate := gate) h
+          simp [unroll, hk, hzero, Nat.le_zero_eq]
+  | succ fuel ih =>
+      have hsum :
+          (∑ child : Fin C.gateCount,
+            if (if C.edge gate child then C.unroll fuel child
+                else (ThresholdCircuit.const false : ThresholdCircuit n)).eval input
+              then 1 else 0)
+            = C.trueFanIn (C.evaluation input) gate := by
+        unfold trueFanIn
+        apply Finset.sum_congr rfl
+        intro child _
+        cases hedge : C.edge gate child with
+        | false => simp [hedge]
+        | true =>
+            have hchild : C.NoPathLongerThan fuel child :=
+              C.noPathLongerThan_child h hedge
+            simp [hedge, ih child hchild]
+      rw [C.evaluation_eq input gate]
+      cases hk : C.kind gate with
+      | input index => simp [unroll, hk]
+      | const value => simp [unroll, hk]
+      | neg =>
+          rw [C.trueFanIn_evaluation_eq input gate]
+          simp only [unroll, hk, ThresholdCircuit.eval, orMany]
+          simpa only [hsum, not_decide_one_le_eq_decide_eq_zero]
+      | threshold cutoff =>
+          rw [C.trueFanIn_evaluation_eq input gate]
+          simp only [unroll, hk, ThresholdCircuit.eval]
+          simpa only [hsum]
+```

@@ -1,0 +1,159 @@
+```lean
+theorem radiusOffsets_mem_of_bounds {m : Nat} {j : Int}
+    (hlo : -(m : Int) ≤ j) (hhi : j ≤ (m : Int)) :
+    j ∈ radiusOffsets m := by
+  have hnon : 0 ≤ j + (m : Int) := by linarith
+  rw [radiusOffsets, List.mem_map]
+  let n : Nat := Int.toNat (j + (m : Int))
+  refine ⟨n, ?_, ?_⟩
+  · rw [List.mem_range]
+    have hn : ((n : Nat) : Int) = j + (m : Int) := by
+      dsimp [n]
+      rw [Int.toNat_of_nonneg hnon]
+    have hnlt : (n : Int) < ((2 * m + 1 : Nat) : Int) := by
+      omega
+    exact_mod_cast hnlt
+  · dsimp [n]
+    rw [Int.toNat_of_nonneg hnon]
+    ring
+
+theorem floorNeighborhood_exists
+    {σ : Vocabulary} {V : Type u}
+    (k d : Nat) (hd : 0 < d) (t : Affine (Fin k ⊕ V)) (m : Nat)
+    (M : IntEventDatabase σ) (ν : V → Int) (as : Fin k → Int)
+    (has : ∀ i, as i ∈ M.activeDomain) (y : Int)
+    (hy : y ∈ Finset.Icc
+      (t.eval (Sum.elim as ν) / (d : Int) - (m : Int))
+      (t.eval (Sum.elim as ν) / (d : Int) + (m : Int))) :
+    ∃ S ∈ floorNeighborhood (σ := σ) (V := V) k d hd t m,
+      ∃ values : Fin S.arity → Int,
+        (∀ i, values i ∈ M.activeDomain) ∧
+        EmbeddedFormula.sat M (Sum.elim values ν) S.guard ∧
+        (S.scale : Int) * y = S.numerator.eval (Sum.elim values ν) := by
+  let z : Int := t.eval (Sum.elim as ν)
+  let r : Nat := Int.toNat (z % (d : Int))
+  let j : Int := y - z / (d : Int)
+  have hy' : z / (d : Int) - (m : Int) ≤ y ∧
+      y ≤ z / (d : Int) + (m : Int) := by
+    simpa only [Finset.mem_Icc, z] using hy
+  have hrlt : r < d := by
+    dsimp [r]
+    exact actual_residue_lt d hd z
+  have hres : z % (d : Int) = (r : Int) := by
+    dsimp [r]
+    exact (actual_residue_cast d hd z).symm
+  have hj_lo : -(m : Int) ≤ j := by
+    dsimp [j]
+    linarith [hy'.1]
+  have hj_hi : j ≤ (m : Int) := by
+    dsimp [j]
+    linarith [hy'.2]
+  have hjmem : j ∈ radiusOffsets m :=
+    radiusOffsets_mem_of_bounds hj_lo hj_hi
+  let S : ScaledTemplate σ V :=
+    { arity := k
+      scale := d
+      positive := hd
+      numerator := addOffset d (.add t (.const (-(r : Int)))) j
+      guard := residueGuard d hd t r
+      guardOnlyAdom := .atom _
+      guardDivisible := by
+        intro M ν h
+        change (d : Int) ∣ t.eval ν - (r : Int) at h
+        change (d : Int) ∣
+          (t.eval ν - (r : Int)) + (d : Int) * j
+        exact h.add ⟨j, rfl⟩ }
+  have hS_mem : S ∈ floorNeighborhood (σ := σ) (V := V) k d hd t m := by
+    rw [floorNeighborhood, List.mem_flatMap]
+    refine ⟨j, hjmem, ?_⟩
+    rw [floorAtOffset, List.mem_map]
+    exact ⟨r, List.mem_range.mpr hrlt, rfl⟩
+  refine ⟨S, hS_mem, as, ?_, ?_, ?_⟩
+  · simpa [S] using has
+  · change EmbeddedFormula.sat M (Sum.elim as ν) (residueGuard d hd t r)
+    rw [residueGuard_correct]
+    change (d : Int) ∣ z - (r : Int)
+    refine ⟨z / (d : Int), ?_⟩
+    have hdiv := Int.emod_add_mul_ediv z (d : Int)
+    rw [hres] at hdiv
+    linarith
+  · change (d : Int) * y =
+      t.eval (Sum.elim as ν) - (r : Int) + (d : Int) * j
+    rw [show y = z / (d : Int) + j by
+      dsimp [j]
+      ring]
+    exact floor_residue_equation hd hres
+
+theorem negFloorNeighborhood_exists
+    {σ : Vocabulary} {V : Type u}
+    (k d : Nat) (hd : 0 < d) (t : Affine (Fin k ⊕ V)) (m : Nat)
+    (M : IntEventDatabase σ) (ν : V → Int) (as : Fin k → Int)
+    (has : ∀ i, as i ∈ M.activeDomain) (y : Int)
+    (hy : y ∈ Finset.Icc
+      (-(t.eval (Sum.elim as ν) / (d : Int)) - (m : Int))
+      (-(t.eval (Sum.elim as ν) / (d : Int)) + (m : Int))) :
+    ∃ S ∈ negFloorNeighborhood (σ := σ) (V := V) k d hd t m,
+      ∃ values : Fin S.arity → Int,
+        (∀ i, values i ∈ M.activeDomain) ∧
+        EmbeddedFormula.sat M (Sum.elim values ν) S.guard ∧
+        (S.scale : Int) * y = S.numerator.eval (Sum.elim values ν) := by
+  let z : Int := t.eval (Sum.elim as ν)
+  let r : Nat := Int.toNat (z % (d : Int))
+  let j : Int := y - (-(z / (d : Int)))
+  have hy' : -(z / (d : Int)) - (m : Int) ≤ y ∧
+      y ≤ -(z / (d : Int)) + (m : Int) := by
+    simpa only [Finset.mem_Icc, z] using hy
+  have hrlt : r < d := by
+    dsimp [r]
+    exact actual_residue_lt d hd z
+  have hres : z % (d : Int) = (r : Int) := by
+    dsimp [r]
+    exact (actual_residue_cast d hd z).symm
+  have hj_lo : -(m : Int) ≤ j := by
+    dsimp [j]
+    linarith [hy'.1]
+  have hj_hi : j ≤ (m : Int) := by
+    dsimp [j]
+    linarith [hy'.2]
+  have hjmem : j ∈ radiusOffsets m :=
+    radiusOffsets_mem_of_bounds hj_lo hj_hi
+  let S : ScaledTemplate σ V :=
+    { arity := k
+      scale := d
+      positive := hd
+      numerator := addOffset d (.add (.neg t) (.const (r : Int))) j
+      guard := residueGuard d hd t r
+      guardOnlyAdom := .atom _
+      guardDivisible := by
+        intro M ν h
+        change (d : Int) ∣ t.eval ν - (r : Int) at h
+        change (d : Int) ∣
+          -t.eval ν + (r : Int) + (d : Int) * j
+        rcases h with ⟨q, hq⟩
+        refine ⟨-q + j, ?_⟩
+        calc
+          -t.eval ν + (r : Int) + (d : Int) * j =
+              -(t.eval ν - (r : Int)) + (d : Int) * j := by ring
+          _ = -((d : Int) * q) + (d : Int) * j := by rw [hq]
+          _ = (d : Int) * (-q + j) := by ring }
+  have hS_mem : S ∈ negFloorNeighborhood (σ := σ) (V := V) k d hd t m := by
+    rw [negFloorNeighborhood, List.mem_flatMap]
+    refine ⟨j, hjmem, ?_⟩
+    rw [negFloorAtOffset, List.mem_map]
+    exact ⟨r, List.mem_range.mpr hrlt, rfl⟩
+  refine ⟨S, hS_mem, as, ?_, ?_, ?_⟩
+  · simpa [S] using has
+  · change EmbeddedFormula.sat M (Sum.elim as ν) (residueGuard d hd t r)
+    rw [residueGuard_correct]
+    change (d : Int) ∣ z - (r : Int)
+    refine ⟨z / (d : Int), ?_⟩
+    have hdiv := Int.emod_add_mul_ediv z (d : Int)
+    rw [hres] at hdiv
+    linarith
+  · change (d : Int) * y =
+      -t.eval (Sum.elim as ν) + (r : Int) + (d : Int) * j
+    rw [show y = -(z / (d : Int)) + j by
+      dsimp [j]
+      ring]
+    exact negFloor_residue_equation hd hres
+```

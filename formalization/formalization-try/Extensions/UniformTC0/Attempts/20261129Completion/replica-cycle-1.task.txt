@@ -1,0 +1,12 @@
+Lean4/mathlib bounded arithmetic proof, no repository access. Provide actual Lean code, no sorry/axiom/native_decide. Imports Mathlib.Data.Nat.ModEq and mathlib tactics. Target:
+theorem replica_cycle_iff (m p n g a r k : Nat) (hm : 0 < m) (hp : 0 < p) (hr : r < p) :
+  (n + m*a + k ≤ g ∧ ((m*p-1)*n+g) % (m*p) = (k+m*(a+r)) % (m*p)) ↔
+  ∃ i : Nat, a ≤ i ∧ g = n+m*i+k ∧ (i-a)%p=r := by ...
+This eliminates a quotient from a finite fixed-modulus replica address query. Suggested forward: g≥n+k gives t=g-n-k, g=n+k+t. ModEq cancels n using ((M-1)*n+g)=M*n+k+t, then cancels k; t≡m*(a+r) MODm*p. Reduce modulo m via Nat.ModEq.of_dvd (dvd_mul_right m p) to show m|t. Write t=m*i. Cancel m in larger ModEq using Nat.ModEq.mul_left_cancel' (Nat.ne_of_gt hm). Cancel a after i≥a; use hr to remove r%p. Backwards reverse. Useful exact APIs:
+Nat.ModEq := equality of remainders;
+Nat.ModEq.add_left_cancel' (c:Nat)(h:c+a≡c+b[MODn]):a≡b[MODn];
+Nat.ModEq.of_dvd (d:m∣n)(h:a≡b[MODn]):a≡b[MODm];
+Nat.ModEq.mul_left_cancel' {a b c m:Nat}(hc:c≠0): c*a≡c*b[MODc*m]→a≡b[MODm];
+Nat.ModEq.mul_left' c h : c*a≡c*b[MODc*m];
+Nat.modEq_zero_iff_dvd : a≡0[MODm]↔m∣a.
+Use have equalities via omega/nlinarith/ring as appropriate; no division on variable values in simplifier loops. Return concise proof. You may split into helpers.

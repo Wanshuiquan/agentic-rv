@@ -1,0 +1,18 @@
+```lean
+theorem sum_bool_exists {m : Nat} (v : Fin m → Bool) :
+    (1 ≤ ∑ i : Fin m, if v i then 1 else 0) ↔ ∃ i, v i = true := by
+  constructor
+  · intro h
+    by_contra hnone
+    push_neg at hnone
+    have hzero : (∑ i : Fin m, if v i then 1 else 0) = 0 := by
+      apply Finset.sum_eq_zero
+      intro i _
+      cases hb : v i <;> simp_all
+    omega
+  · rintro ⟨i, hi⟩
+    calc
+      1 = (if v i then 1 else 0 : Nat) := by simp [hi]
+      _ ≤ ∑ j : Fin m, if v j then 1 else 0 := by
+        exact Finset.single_le_sum (fun j _ => Nat.zero_le _) (Finset.mem_univ i)
+```

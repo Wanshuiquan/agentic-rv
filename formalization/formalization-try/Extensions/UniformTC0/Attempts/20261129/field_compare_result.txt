@@ -1,0 +1,128 @@
+Insert after `compareEmpty` inside the existing namespace:
+
+```lean
+private lemma max_succ_succ (m n : ℕ) :
+    max (m + 1) (n + 1) = max m n + 1 := by
+  by_cases h : m ≤ n
+  · have h' : m + 1 ≤ n + 1 := by omega
+    simp [Nat.max_def, h, h']
+  · have h' : ¬ m + 1 ≤ n + 1 := by omega
+    simp [Nat.max_def, h, h']
+
+private lemma max_zero_left (n : ℕ) : max 0 n = n := by
+  simp [Nat.max_def]
+
+private lemma max_zero_right (n : ℕ) : max n 0 = n := by
+  cases n <;> simp [Nat.max_def]
+
+@[simp] theorem step_leftOnly (previousLeft previousRight : Option Bool) (equal : Bool)
+    (leftBit : Bool) (left output : List Bool) :
+    machine.step (cfg (some ()) ((previousLeft, previousRight), equal)
+      (leftBit :: left) [] output) =
+    some (cfg (some ()) ((some leftBit, none), false) left [] output) := by
+  simp [FinTM2.step, machine, cfg, TM2.step, TM2.stepAux, rememberLeft,
+    rememberRight, bothEmpty, Function.update]
+  congr 2
+  funext stack
+  cases stack <;> rfl
+
+@[simp] theorem step_rightOnly (previousLeft previousRight : Option Bool) (equal : Bool)
+    (rightBit : Bool) (right output : List Bool) :
+    machine.step (cfg (some ()) ((previousLeft, previousRight), equal)
+      [] (rightBit :: right) output) =
+    some (cfg (some ()) ((none, some rightBit), false) [] right output) := by
+  simp [FinTM2.step, machine, cfg, TM2.step, TM2.stepAux, rememberLeft,
+    rememberRight, bothEmpty, Function.update]
+  congr 2
+  funext stack
+  cases stack <;> rfl
+
+private lemma decide_cons_eq (a b : Bool) (left right : List Bool) :
+    decide (a :: left = b :: right) =
+      (decide (a = b) && decide (left = right)) := by
+  by_cases hab : a = b
+  · subst b
+    by_cases hlr : left = right
+    · subst right
+      simp
+    · have hne : (a :: left) ≠ (a :: right) := by
+        intro h
+        injection h with hhead htail
+        exact hlr htail
+      simp [hne, hlr]
+  · have hne : (a :: left) ≠ (b :: right) := by
+      intro h
+      injection h with hhead htail
+      exact hab hhead
+    simp [hne, hab]
+
+def compareLists (left right output : List Bool) (pl pr : Option Bool) (equal : Bool) :
+    StateTransition.EvalsToInTime machine.step
+      (cfg (some ()) ((pl, pr), equal) left right output)
+      (some (cfg none initialState [] [] ((equal && decide (left = right)) :: output)))
+      (max left.length right.length + 1) :=
+  match left, right with
+  | [], [] => by
+      exact
+        { steps := 1
+          evals_in_steps := by
+            simpa using step_empty pl pr equal output
+          steps_le_m := by
+            simp }
+  | [], b :: right => by
+      let hstep : StateTransition.EvalsToInTime machine.step
+          (cfg (some ()) ((pl, pr), equal) [] (b :: right) output)
+          (some (cfg (some ()) ((none, some b), false) [] right output)) 1 :=
+        { steps := 1
+          evals_in_steps := step_rightOnly pl pr equal b right output
+          steps_le_m := le_rfl }
+      let hrest := compareLists [] right output none (some b) false
+      simpa [List.length_cons, max_zero_left] using
+        (StateTransition.EvalsToInTime.trans machine.step 1
+          (max ([] : List Bool).length right.length + 1)
+          (cfg (some ()) ((pl, pr), equal) [] (b :: right) output)
+          (cfg (some ()) ((none, some b), false) [] right output)
+          (some (cfg none initialState [] []
+            ((false && decide (([] : List Bool) = right)) :: output)))
+          hstep hrest)
+  | a :: left, [] => by
+      let hstep : StateTransition.EvalsToInTime machine.step
+          (cfg (some ()) ((pl, pr), equal) (a :: left) [] output)
+          (some (cfg (some ()) ((some a, none), false) left [] output)) 1 :=
+        { steps := 1
+          evals_in_steps := step_leftOnly pl pr equal a left output
+          steps_le_m := le_rfl }
+      let hrest := compareLists left [] output (some a) none false
+      simpa [List.length_cons, max_zero_right] using
+        (StateTransition.EvalsToInTime.trans machine.step 1
+          (max left.length ([] : List Bool).length + 1)
+          (cfg (some ()) ((pl, pr), equal) (a :: left) [] output)
+          (cfg (some ()) ((some a, none), false) left [] output)
+          (some (cfg none initialState [] []
+            ((false && decide (left = ([] : List Bool))) :: output)))
+          hstep hrest)
+  | a :: left, b :: right => by
+      let hstep : StateTransition.EvalsToInTime machine.step
+          (cfg (some ()) ((pl, pr), equal) (a :: left) (b :: right) output)
+          (some (cfg (some ()) ((some a, some b), equal && decide (a = b))
+            left right output)) 1 :=
+        { steps := 1
+          evals_in_steps := step_pair pl pr equal a b left right output
+          steps_le_m := le_rfl }
+      let hrest := compareLists left right output (some a) (some b)
+        (equal && decide (a = b))
+      simpa [decide_cons_eq, Bool.and_assoc, List.length_cons, max_succ_succ] using
+        (StateTransition.EvalsToInTime.trans machine.step 1
+          (max left.length right.length + 1)
+          (cfg (some ()) ((pl, pr), equal) (a :: left) (b :: right) output)
+          (cfg (some ()) ((some a, some b), equal && decide (a = b))
+            left right output)
+          (some (cfg none initialState [] []
+            (((equal && decide (a = b)) && decide (left = right)) :: output)))
+          hstep hrest)
+termination_by left right output pl pr equal => left.length + right.length
+decreasing_by
+  all_goals simp_wf
+  all_goals simp [List.length_cons]
+  all_goals omega
+```

@@ -1,0 +1,9 @@
+```lean
+have htoNat : (2 * m + 1).toNat = 2 * m.toNat + 1 := by
+  omega
+```
+
+```lean
+      _ = cuts.card * (2 * m.toNat + 1) := by
+        simp only [Finset.sum_const, nsmul_eq_mul, Nat.cast_id]
+```

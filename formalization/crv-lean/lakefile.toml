@@ -1,0 +1,36 @@
+name = "crvLean"
+version = "0.1.0"
+defaultTargets = ["EventSequence", "Logic", "CrvBase", "CrvBlock1", "CrvBlock2", "CrvBlock3", "CrvBlock4", "CrvAudit"]
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4.git"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+
+[[lean_lib]]
+name = "EventSequence"
+
+[[lean_lib]]
+name = "Logic"
+
+[[lean_lib]]
+name = "CrvBase"
+
+[[lean_lib]]
+name = "CrvBlock1"
+globs = ["CrvBlock1.*"]
+
+[[lean_lib]]
+name = "CrvBlock2"
+globs = ["CrvBlock2.*"]
+
+[[lean_lib]]
+name = "CrvBlock3"
+globs = ["CrvBlock3.*"]
+
+[[lean_lib]]
+name = "CrvBlock4"
+globs = ["CrvBlock4.*"]
+
+[[lean_lib]]
+name = "CrvAudit"

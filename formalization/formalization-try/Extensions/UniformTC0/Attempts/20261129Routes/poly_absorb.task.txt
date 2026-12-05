@@ -1,0 +1,1 @@
+Provide Lean 4/mathlib proof of exact local arithmetic lemma over Nat: theorem mul_pow_absorb (N c e D : Nat) (hc : 0 < c) : (N + 4)^D * (c * (N + 1)^e + 1) ≤ (c + 1) * 4^D * (N + 1)^(D + e) := by ... . No sorry/axioms/native_decide. Hint N+4≤4*(N+1), 1≤(N+1)^e, use Nat.pow_le_pow_left, mul_pow,pow_add. Return self-contained proof text only.

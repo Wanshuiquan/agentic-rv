@@ -1,0 +1,31 @@
+```lean
+namespace Affine
+
+theorem eval_mod_congr {V : Type u} (p : Affine V) (m : Int)
+    (ν μ : V → Int) (h : ∀ v, ν v % m = μ v % m) :
+    p.eval ν % m = p.eval μ % m := by
+  induction p with
+  | const z => rfl
+  | var v => exact h v
+  | add p q ihp ihq =>
+      simp only [eval, Int.add_emod, ihp, ihq]
+  | neg p ih =>
+      simp only [eval, Int.neg_emod, ih]
+  | smul a p ih =>
+      simp only [eval, Int.mul_emod, ih]
+
+end Affine
+
+namespace Congruence
+
+theorem eval_iff_of_modEq {V : Type u} (c : Congruence V) (ν μ : V → Int)
+    (h : ∀ v, ν v % (c.modulus : Int) = μ v % (c.modulus : Int)) :
+    c.eval ν ↔ c.eval μ := by
+  have hterm :
+      c.term.eval ν % (c.modulus : Int) =
+        c.term.eval μ % (c.modulus : Int) :=
+    Affine.eval_mod_congr c.term (c.modulus : Int) ν μ h
+  simp only [eval, Int.dvd_iff_emod_eq_zero, Int.sub_emod, hterm]
+
+end Congruence
+```

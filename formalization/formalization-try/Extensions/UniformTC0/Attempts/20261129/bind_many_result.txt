@@ -1,0 +1,86 @@
+private theorem bindMany_env_zero {V : Type u} (ν : V → Int)
+    (values : Fin 0 → Int) :
+    (fun x : Fin 0 ⊕ V => ν (Sum.elim Fin.elim0 id x)) =
+      Sum.elim values ν := by
+  funext x
+  cases x with
+  | inl i => cases i
+  | inr v => rfl
+
+private theorem bindMany_env_succ {V : Type u} {k : Nat}
+    (values : Fin k → Int) (ν : V → Int) (a : Int) :
+    (fun x : Fin (k + 1) ⊕ V =>
+      Sum.elim values (extendInt ν a) (frontParameter x)) =
+      Sum.elim (Fin.cons a values) ν := by
+  funext x
+  cases x with
+  | inl i =>
+      refine Fin.cases ?_ ?_ i
+      · rfl
+      · intro j
+        rfl
+  | inr v => rfl
+
+private theorem bindMany_env_succ_tail {V : Type u} {k : Nat}
+    (values : Fin (k + 1) → Int) (ν : V → Int) :
+    (fun x : Fin (k + 1) ⊕ V =>
+      Sum.elim (fun i : Fin k => values i.succ) (extendInt ν (values 0))
+        (frontParameter x)) =
+      Sum.elim values ν := by
+  funext x
+  cases x with
+  | inl i =>
+      refine Fin.cases ?_ ?_ i
+      · rfl
+      · intro j
+        rfl
+  | inr v => rfl
+
+theorem sat_bindMany {V : Type u} (k : Nat)
+    (φ : EmbeddedFormula σ (Fin k ⊕ V)) (M : IntEventDatabase σ) (ν : V → Int) :
+    sat M ν (bindMany k φ) ↔
+      ∃ values : Fin k → Int,
+        (∀ i, values i ∈ M.activeDomain) ∧ sat M (Sum.elim values ν) φ := by
+  induction k generalizing V with
+  | zero =>
+      change sat M ν (φ.rename (Sum.elim Fin.elim0 id)) ↔
+        ∃ values : Fin 0 → Int,
+          (∀ i, values i ∈ M.activeDomain) ∧ sat M (Sum.elim values ν) φ
+      constructor
+      · intro h
+        have h' := (sat_rename (Sum.elim Fin.elim0 id) M ν φ).mp h
+        refine ⟨Fin.elim0, ?_, ?_⟩
+        · intro i
+          cases i
+        · rwa [bindMany_env_zero ν Fin.elim0] at h'
+      · rintro ⟨values, _, h⟩
+        apply (sat_rename (Sum.elim Fin.elim0 id) M ν φ).mpr
+        rwa [bindMany_env_zero ν values]
+  | succ k ih =>
+      change (∃ a : Int, a ∈ M.activeDomain ∧
+          sat M (extendInt ν a) (bindMany k (φ.rename frontParameter))) ↔
+        ∃ values : Fin (k + 1) → Int,
+          (∀ i, values i ∈ M.activeDomain) ∧ sat M (Sum.elim values ν) φ
+      constructor
+      · rintro ⟨a, ha, h⟩
+        rcases (ih (φ.rename frontParameter) M (extendInt ν a)).mp h with
+          ⟨values, hvalues, hsat⟩
+        refine ⟨Fin.cons a values, ?_, ?_⟩
+        · intro i
+          refine Fin.cases ?_ ?_ i
+          · exact ha
+          · intro j
+            exact hvalues j
+        · have h' := (sat_rename frontParameter M
+              (Sum.elim values (extendInt ν a)) φ).mp hsat
+          rwa [bindMany_env_succ (V := V) (k := k) values ν a] at h'
+      · rintro ⟨values, hvalues, hsat⟩
+        refine ⟨values 0, hvalues 0, ?_⟩
+        apply (ih (φ.rename frontParameter) M
+          (extendInt ν (values 0))).mpr
+        refine ⟨fun i => values i.succ, ?_, ?_⟩
+        · intro i
+          exact hvalues i.succ
+        · apply (sat_rename frontParameter M
+            (Sum.elim (fun i => values i.succ) (extendInt ν (values 0))) φ).mpr
+          rwa [bindMany_env_succ_tail (V := V) (k := k) values ν]

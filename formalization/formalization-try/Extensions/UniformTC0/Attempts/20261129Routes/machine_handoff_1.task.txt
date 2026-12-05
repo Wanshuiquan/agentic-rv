@@ -1,0 +1,20 @@
+Lean 4/mathlib local proof fragment. No repository access. Only provide proof body, no sorry/axioms. Existing APIs: BoolMachine has finite types K, Λ, σ, main:Λ, m:Λ→TM2.Stmt (fun _:K=>Bool) Λ σ; A.Cfg := TM2.Cfg (fun _:A.K=>Bool) A.Λ A.σ. combineStacks left right (.inl k)=left k and (.inr k)=right k. sumMachine A B has stack Sum A.K B.K, label Sum A.Λ B.Λ, state A.σ×B.σ. Public lemma update_left A B left right k value states Function.update (combineStacks left right) (.inl k) value = combineStacks (Function.update left k value) right.
+def liftLeftThenStmt (A B : BoolMachine) :
+ TM2.Stmt (fun _ : A.K => Bool) A.Λ A.σ →
+ TM2.Stmt (fun _ : Sum A.K B.K => Bool) (Sum A.Λ B.Λ) (A.σ × B.σ)
+ | .push k f q => .push (.inl k) (fun s => f s.1) (liftLeftThenStmt A B q)
+ | .peek k f q => .peek (.inl k) (fun s x => (f s.1 x,s.2)) (liftLeftThenStmt A B q)
+ | .pop k f q => .pop (.inl k) (fun s x => (f s.1 x,s.2)) (liftLeftThenStmt A B q)
+ | .load f q => .load (fun s => (f s.1,s.2)) (liftLeftThenStmt A B q)
+ | .branch f q r => .branch (fun s => f s.1) (liftLeftThenStmt A B q) (liftLeftThenStmt A B r)
+ | .goto f => .goto (fun s => .inl (f s.1))
+ | .halt => .goto (fun _ => .inr B.main)
+def handoffCfg (A B : BoolMachine) (c : A.Cfg) (bs : B.σ) (bstk : B.K→List Bool) : (sumMachine A B).Cfg := { l := c.l.elim (some (.inr B.main)) (some ∘ Sum.inl), var := (c.var,bs), stk := combineStacks c.stk bstk }
+theorem liftLeftThen_stepAux (A B : BoolMachine)
+(q : TM2.Stmt (fun _ : A.K => Bool) A.Λ A.σ)
+(v : A.σ) (left : A.K → List Bool) (bs : B.σ) (right : B.K→List Bool) :
+ TM2.stepAux (liftLeftThenStmt A B q) (v,bs) (combineStacks left right) =
+ handoffCfg A B (TM2.stepAux q v left) bs right := by
+-- induction q generalizing v left; push/pop use update_left; peek/load IH; branch cases f v; goto/halt rfl
+
+Try robust simp/rewrite proof and diagnose dependent configuration elaboration.

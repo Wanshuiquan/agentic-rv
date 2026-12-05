@@ -1,0 +1,33 @@
+```lean
+lemma all_eq_false_reverse (xs : List Bool) :
+    List.all (fun b => !b) (xs.reverse) = List.all (fun b => !b) xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+      simp [List.reverse_cons, List.all_append, ih, Bool.and_comm]
+
+lemma all_append_all_zero (bits rest : List Bool) :
+    List.all (fun b => !b) (bits ++ rest) =
+      (List.all (fun b => !b) bits && List.all (fun b => !b) rest) := by
+  rw [List.all_append]
+
+lemma all_append_all_zero_of_left (bits rest : List Bool)
+    (h : List.all (fun b => !b) bits = true) :
+    List.all (fun b => !b) (bits ++ rest) =
+      List.all (fun b => !b) rest := by
+  simp [List.all_append, h]
+
+lemma take_append_length (bits rest : List Bool) :
+    (bits ++ rest).take bits.length = bits := by
+  induction bits with
+  | nil => simp
+  | cons b tail ih =>
+      simp [ih]
+
+lemma drop_append_length (bits rest : List Bool) :
+    (bits ++ rest).drop bits.length = rest := by
+  induction bits with
+  | nil => simp
+  | cons b tail ih =>
+      simp [ih]
+```

@@ -1,0 +1,21 @@
+Return a short Lean 4 mathlib proof only; no repository access or tools. Prove a local arithmetic lemma needed for comparator local-table correctness. Definitions:
+def connected (w parent child : Nat) : Prop :=
+  (2*w ≤ parent ∧ parent < 3*w ∧ child = parent - 2*w) ∨
+  (3*w ≤ parent ∧ parent < 4*w ∧ child = parent - 2*w) ∨
+  (4*w ≤ parent ∧ parent < 5*w ∧
+    (child = parent - 2*w ∨ child = parent - w)) ∨
+  (5*w ≤ parent ∧ parent < 6*w ∧
+    (child = parent - 5*w ∨ child = parent - 4*w)) ∨
+  (6*w ≤ parent ∧ parent < 7*w ∧
+    (child = parent - 2*w ∨ child = parent - w)) ∨
+  (7*w ≤ parent ∧ parent < 8*w ∧
+    (child = parent - 5*w ∨ child = parent - 6*w ∨
+      (6*w ≤ child ∧ child < 7*w ∧ parent - 7*w < child - 6*w))) ∨
+  (parent = 8*w ∧ 7*w ≤ child ∧ child < 8*w)
+
+
+Target:
+theorem connected_ranges {w p c : Nat} (h : connected w p c) :
+ p < 8*w+1 ∧ c < 8*w+1 := by
+ ...
+Use rcases/disjunction cases and omega. No sorry, axioms, native_decide. Keep output under 1000 tokens.

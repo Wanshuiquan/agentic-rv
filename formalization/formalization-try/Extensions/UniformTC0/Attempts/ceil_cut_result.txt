@@ -1,0 +1,20 @@
+```lean
+def ceilDiv (b p : Int) : Int := -((-b) / p)
+
+theorem le_zero_iff_ceilCut_le {a b x : Int} (ha : a < 0) :
+    a * x + b ≤ 0 ↔ ceilDiv b (-a) ≤ x := by
+  have hp : (0 : Int) < -a := by linarith
+  rw [ceilDiv]
+  constructor
+  · intro h
+    have hx : -x ≤ (-b) / (-a) := by
+      rw [Int.le_ediv_iff_mul_le hp]
+      rw [show (-x) * (-a) = a * x by ring]
+      linarith
+    linarith
+  · intro h
+    have hx : -x ≤ (-b) / (-a) := by linarith
+    rw [Int.le_ediv_iff_mul_le hp] at hx
+    rw [show (-x) * (-a) = a * x by ring] at hx
+    linarith
+```
