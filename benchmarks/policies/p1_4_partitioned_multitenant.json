@@ -1,0 +1,60 @@
+{
+  "partition_keys": [
+    [
+      "callerPrincipal"
+    ]
+  ],
+  "leaves": [
+    {
+      "id": "intra_partition_prev_auth",
+      "formula": {
+        "kind": "previous",
+        "window": {
+          "amount": 10,
+          "unit": "seconds"
+        },
+        "inner": {
+          "kind": "predicate",
+          "identity": {
+            "namespace": [
+              "App",
+              "Action"
+            ],
+            "action": "Auth",
+            "kind": "request"
+          },
+          "args": []
+        }
+      }
+    },
+    {
+      "id": "intra_partition_tp_eq_1",
+      "formula": {
+        "kind": "exists",
+        "var": "t",
+        "inner": {
+          "kind": "and",
+          "lhs": {
+            "kind": "tp",
+            "name": "t"
+          },
+          "rhs": {
+            "kind": "comparison",
+            "op": "eq",
+            "lhs": {
+              "kind": "var",
+              "name": "t"
+            },
+            "rhs": {
+              "kind": "lit",
+              "value": {
+                "type": "int",
+                "value": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

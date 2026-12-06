@@ -11,6 +11,8 @@ use crate::eval::{
     eval_bool_with_audit, eval_rows_with_audit,
 };
 use crate::value::{Env, Row};
+#[cfg(verus_keep_ghost)]
+use crate::value::DogwoodValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -267,13 +269,31 @@ pub struct ExDogwoodEvent(DogwoodEvent);
 #[verifier::external_body]
 pub struct ExDogwoodFormula(DogwoodFormula);
 
-pub uninterp spec fn dogwood_bool_spec(trace: Seq<DogwoodEvent>, i: usize, f: DogwoodFormula) -> bool;
-pub uninterp spec fn plan_bool_spec(plan: BoolPlan, trace: Seq<DogwoodEvent>, i: usize) -> bool;
+pub uninterp spec fn safe_fragment_formula_spec(s: SafeFragment) -> DogwoodFormula;
+
+pub uninterp spec fn dogwood_bool_spec(
+    trace: Seq<DogwoodEvent>,
+    i: usize,
+    env: Seq<(String, DogwoodValue)>,
+    f: DogwoodFormula,
+) -> bool;
+pub uninterp spec fn plan_bool_spec(
+    plan: BoolPlan,
+    trace: Seq<DogwoodEvent>,
+    i: usize,
+    env: Seq<(String, DogwoodValue)>,
+) -> bool;
 
 /// Compile a certified `SafeFragment` into separate Boolean and relational core plans
 /// (`CRV.Dogwood.toCorePlan`, `CRV.Dogwood.dogwood_safe_fragment_sound`).
 #[verifier::external_body]
-pub fn to_core_plan(safe: &SafeFragment) -> (res: (BoolPlan, RowsPlan)) {
+pub fn to_core_plan(safe: &SafeFragment) -> (res: (BoolPlan, RowsPlan))
+    ensures
+        forall|trace: Seq<DogwoodEvent>, i: usize, env: Seq<(String, DogwoodValue)>|
+            i < trace.len()
+            ==> #[trigger] plan_bool_spec(res.0, trace, i, env)
+                == dogwood_bool_spec(trace, i, env, safe_fragment_formula_spec(*safe)),
+{
     (
         BoolPlan {
             formula: safe.formula.clone(),
@@ -295,7 +315,7 @@ pub fn eval_checked_bool(
         i < trace@.len(),
     ensures
         match res {
-            Some(v) => v == plan_bool_spec(*plan, trace@, i),
+            Some(v) => v == plan_bool_spec(*plan, trace@, i, env@),
             None => true,
         },
 {

@@ -1,0 +1,201 @@
+{
+  "partition_keys": [],
+  "leaves": [
+    {
+      "id": "sum_with_tp_le_limit",
+      "formula": {
+        "kind": "comparison",
+        "op": "le",
+        "lhs": {
+          "kind": "agg",
+          "agg": {
+            "kind": "sum",
+            "column": "a"
+          },
+          "for_vars": [
+            "a",
+            "t"
+          ],
+          "body": {
+            "kind": "formerly",
+            "window": {
+              "amount": 100,
+              "unit": "seconds"
+            },
+            "inner": {
+              "kind": "and",
+              "lhs": {
+                "kind": "predicate",
+                "identity": {
+                  "namespace": [
+                    "App",
+                    "Action"
+                  ],
+                  "action": "Charge",
+                  "kind": "request"
+                },
+                "args": [
+                  [
+                    "amount",
+                    {
+                      "kind": "var",
+                      "name": "a"
+                    }
+                  ]
+                ]
+              },
+              "rhs": {
+                "kind": "tp",
+                "name": "t"
+              }
+            }
+          }
+        },
+        "rhs": {
+          "kind": "lit",
+          "value": {
+            "type": "int",
+            "value": 9223372036854775757
+          }
+        }
+      }
+    },
+    {
+      "id": "count_dedup_amount_only_eq_1",
+      "formula": {
+        "kind": "comparison",
+        "op": "eq",
+        "lhs": {
+          "kind": "agg",
+          "agg": {
+            "kind": "count"
+          },
+          "for_vars": [
+            "a"
+          ],
+          "body": {
+            "kind": "formerly",
+            "window": {
+              "amount": 100,
+              "unit": "seconds"
+            },
+            "inner": {
+              "kind": "predicate",
+              "identity": {
+                "namespace": [
+                  "App",
+                  "Action"
+                ],
+                "action": "SmallFee",
+                "kind": "request"
+              },
+              "args": [
+                [
+                  "amount",
+                  {
+                    "kind": "var",
+                    "name": "a"
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "rhs": {
+          "kind": "lit",
+          "value": {
+            "type": "int",
+            "value": 1
+          }
+        }
+      }
+    },
+    {
+      "id": "count_dedup_amount_tp_eq_2",
+      "formula": {
+        "kind": "comparison",
+        "op": "eq",
+        "lhs": {
+          "kind": "agg",
+          "agg": {
+            "kind": "count"
+          },
+          "for_vars": [
+            "a",
+            "t"
+          ],
+          "body": {
+            "kind": "formerly",
+            "window": {
+              "amount": 100,
+              "unit": "seconds"
+            },
+            "inner": {
+              "kind": "and",
+              "lhs": {
+                "kind": "predicate",
+                "identity": {
+                  "namespace": [
+                    "App",
+                    "Action"
+                  ],
+                  "action": "SmallFee",
+                  "kind": "request"
+                },
+                "args": [
+                  [
+                    "amount",
+                    {
+                      "kind": "var",
+                      "name": "a"
+                    }
+                  ]
+                ]
+              },
+              "rhs": {
+                "kind": "tp",
+                "name": "t"
+              }
+            }
+          }
+        },
+        "rhs": {
+          "kind": "lit",
+          "value": {
+            "type": "int",
+            "value": 2
+          }
+        }
+      }
+    },
+    {
+      "id": "exists_tp_nonempty",
+      "formula": {
+        "kind": "exists",
+        "var": "t",
+        "inner": {
+          "kind": "and",
+          "lhs": {
+            "kind": "tp",
+            "name": "t"
+          },
+          "rhs": {
+            "kind": "comparison",
+            "op": "ge",
+            "lhs": {
+              "kind": "var",
+              "name": "t"
+            },
+            "rhs": {
+              "kind": "lit",
+              "value": {
+                "type": "int",
+                "value": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

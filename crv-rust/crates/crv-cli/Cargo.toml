@@ -1,0 +1,22 @@
+[package]
+name = "crv-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "crv"
+path = "src/main.rs"
+
+[package.metadata.verus]
+verify = false
+
+[dependencies]
+crv-core = { path = "../crv-core" }
+crv-parallel = { path = "../crv-parallel" }
+crv-cuda = { path = "../crv-cuda" }
+crv-dogwood = { path = "../crv-dogwood" }
+num-bigint.workspace = true
+num-rational.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -109,28 +109,52 @@ impl IndexedTrace {
             && monotone_times_spec(self.ts@)
     }
 
-    #[verifier::external_body]
-    pub fn from_parts(ts: Vec<ExactRat>, snapshots: Vec<Snapshot>, base_idx: usize) -> (res: Result<Self, &'static str>)
+    pub fn try_new(ts: Vec<ExactRat>, snapshots: Vec<Snapshot>, base_idx: usize) -> (res: Option<Self>)
+        requires
+            forall|k: int| 0 <= k < ts@.len() ==> (#[trigger] ts@[k]).wf(),
         ensures
             match res {
-                Ok(t) => t.wf_spec() && t.base_idx == base_idx && t.ts@ == ts@,
-                Err(_) => true,
+                Some(t) => t.wf_spec()
+                    && t.base_idx == base_idx
+                    && t.base_idx + t.ts@.len() <= usize::MAX
+                    && t.ts@ == ts@
+                    && t.snapshots@ == snapshots@,
+                None => true,
             },
     {
-        if ts.is_empty() {
-            return Err("trace must be non-empty");
+        if ts.len() == 0 || ts.len() != snapshots.len() || ts.len() > usize::MAX - base_idx {
+            return None;
         }
-        if ts.len() != snapshots.len() {
-            return Err("timestamps and snapshots lengths must match");
-        }
-        let mut i = 1usize;
-        while i < ts.len() {
+        let mut i: usize = 1;
+        while i < ts.len()
+            invariant
+                1 <= i <= ts@.len(),
+                forall|k: int| 0 <= k < ts@.len() ==> (#[trigger] ts@[k]).wf(),
+                forall|a: int, b: int|
+                    0 <= a < b < i ==> rat_le((#[trigger] ts@[a]).view_rat(), (#[trigger] ts@[b]).view_rat()),
+            decreases ts@.len() - i,
+        {
             if !ts[i - 1].le_rat(&ts[i]) {
-                return Err("timestamps must be monotone non-decreasing");
+                return None;
+            }
+            proof {
+                assert forall|a: int, b: int|
+                    0 <= a < b < i + 1
+                    implies rat_le((#[trigger] ts@[a]).view_rat(), (#[trigger] ts@[b]).view_rat()) by {
+                    if b == i {
+                        if a < i - 1 {
+                            ExactRat::lemma_rat_le_trans(
+                                ts@[a].view_rat(),
+                                ts@[i - 1].view_rat(),
+                                ts@[i as int].view_rat(),
+                            );
+                        }
+                    }
+                };
             }
             i += 1;
         }
-        Ok(IndexedTrace {
+        Some(IndexedTrace {
             ts,
             snapshots,
             base_idx,
@@ -178,10 +202,10 @@ impl IndexedTrace {
         true
     }
 
-    #[verifier::external_body]
     pub fn global_idx(&self, local_idx: usize) -> (res: usize)
         requires
             local_idx < self.ts@.len(),
+            self.base_idx + self.ts@.len() <= usize::MAX,
         ensures
             res == self.base_idx + local_idx,
     {
@@ -278,3 +302,23 @@ impl IndexedTrace {
 }
 
 } // verus!
+
+impl IndexedTrace {
+    pub fn from_parts(
+        ts: Vec<ExactRat>,
+        snapshots: Vec<Snapshot>,
+        base_idx: usize,
+    ) -> Result<Self, &'static str> {
+        if ts.is_empty() {
+            return Err("trace must be non-empty");
+        }
+        if ts.len() != snapshots.len() {
+            return Err("timestamps and snapshots lengths must match");
+        }
+        if base_idx.checked_add(ts.len()).is_none() {
+            return Err("base_idx + trace length overflows usize");
+        }
+        Self::try_new(ts, snapshots, base_idx)
+            .ok_or("timestamps must be monotone non-decreasing")
+    }
+}

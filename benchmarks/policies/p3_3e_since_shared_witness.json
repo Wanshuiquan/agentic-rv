@@ -1,0 +1,62 @@
+{
+  "kind": "ex_r",
+  "inner": {
+    "kind": "since",
+    "interval": {
+      "left": 0,
+      "right": 2,
+      "left_open": false,
+      "right_open": false
+    },
+    "lhs": {
+      "kind": "ex_adom",
+      "inner": {
+        "kind": "conj",
+        "lhs": {
+          "kind": "rel",
+          "rel": "A",
+          "args": [
+            0
+          ]
+        },
+        "rhs": {
+          "kind": "atom",
+          "op": "eq",
+          "lhs": {
+            "kind": "var",
+            "id": 1
+          },
+          "rhs": {
+            "kind": "var",
+            "id": 0
+          }
+        }
+      }
+    },
+    "rhs": {
+      "kind": "ex_adom",
+      "inner": {
+        "kind": "conj",
+        "lhs": {
+          "kind": "rel",
+          "rel": "B",
+          "args": [
+            0
+          ]
+        },
+        "rhs": {
+          "kind": "atom",
+          "op": "eq",
+          "lhs": {
+            "kind": "var",
+            "id": 1
+          },
+          "rhs": {
+            "kind": "var",
+            "id": 0
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "kind": "ex_r",
+  "inner": {
+    "kind": "neg",
+    "inner": {
+      "kind": "rel",
+      "rel": "R",
+      "args": [
+        0
+      ]
+    }
+  }
+}

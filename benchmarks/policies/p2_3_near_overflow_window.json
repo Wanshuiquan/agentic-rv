@@ -1,0 +1,19 @@
+{
+  "kind": "once",
+  "interval": {
+    "left": 0,
+    "right": 10,
+    "left_open": false,
+    "right_open": false
+  },
+  "inner": {
+    "kind": "ex_adom",
+    "inner": {
+      "kind": "rel",
+      "rel": "R",
+      "args": [
+        0
+      ]
+    }
+  }
+}

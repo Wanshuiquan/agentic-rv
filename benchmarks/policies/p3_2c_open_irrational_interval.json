@@ -1,0 +1,45 @@
+{
+  "kind": "ex_r",
+  "inner": {
+    "kind": "conj",
+    "lhs": {
+      "kind": "atom",
+      "op": "gt",
+      "lhs": {
+        "kind": "var",
+        "id": 0
+      },
+      "rhs": {
+        "kind": "const",
+        "value": "7/5"
+      }
+    },
+    "rhs": {
+      "kind": "conj",
+      "lhs": {
+        "kind": "atom",
+        "op": "lt",
+        "lhs": {
+          "kind": "var",
+          "id": 0
+        },
+        "rhs": {
+          "kind": "const",
+          "value": "3/2"
+        }
+      },
+      "rhs": {
+        "kind": "atom",
+        "op": "ne",
+        "lhs": {
+          "kind": "var",
+          "id": 0
+        },
+        "rhs": {
+          "kind": "const",
+          "value": "29/20"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,23 @@
+# provenance: {"timestamp_utc":"2026-12-05T18:35:37Z","git_commit":"424b82d0dcd5a12f6d66a5b3fb81583f3ac1f722","git_dirty":true,"rustc_version":"rustc 1.100.1 (20ddd0171 2026-11-25)","verus_version":"Verus Version: 0.2026.09.20.aef82ed","lean_toolchain":"leanprover/lean4:v4.36.0","z3_version":"Z3 version 4.17.0 - 64 bit","cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","cpu_logical_cores":32,"host_ram_kib":32760216,"gpu_device":"none (CpuSimBackend)","rayon_num_threads_env":"unset (per-run pool)","prng_seed":20261205,"profile":"pilot","cli_invocations":["crv check-policy --policy <path> --json","crv eval-core --policy <path> --trace <path> [--trace <path>...] --json","crv eval-temporal --trace <path> --op <since|until> --interval <json> --mode <merge|bsearch|since-queue|single-anchor|cuda-sim-bsearch|cuda-sim-merge> --json","crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] --json","/home/heyang-li/research/Rv/crv-rust/target/release/crv-bench run-all --repo-root /home/heyang-li/research/Rv --benchmarks-dir /home/heyang-li/research/Rv/benchmarks --out-dir /home/heyang-li/research/Rv/benchmarks/results/pilot --profile pilot --seed 20261205 --crv-bin /home/heyang-li/research/Rv/crv-rust/target/release/crv"]}
+workload,param_name,param_val,n,monitor,stream_median_ms,stream_iqr_ms,p50_ns,p99_ns,p99_9_ns,max_ns,max_queue_len,parity_ok
+steady_window,W,10,20000,SinceQueue_0inI,0.629079,0.004620,50.0,160.0,200.0,3900.0,7,true
+steady_window,W,10,20000,SinceQueue_0notInI,0.632169,0.004620,50.0,110.0,150.0,210.0,7,true
+steady_window,W,10,20000,SingleAnchor,0.926513,0.005060,60.0,100.0,100.0,4490.0,1,true
+steady_window,W,10,20000,HellyDeque,2.298201,0.005108,130.0,220.0,260.0,4840.0,15,true
+steady_window,W,100,20000,SinceQueue_0inI,0.630238,0.004340,50.0,150.0,170.0,17480.0,12,true
+steady_window,W,100,20000,SinceQueue_0notInI,0.632519,0.003633,50.0,90.0,100.0,150.0,12,true
+steady_window,W,100,20000,SingleAnchor,0.940589,0.001586,60.0,100.0,100.0,16660.0,1,true
+steady_window,W,100,20000,HellyDeque,2.370016,0.018343,120.0,250.0,290.0,17580.0,35,true
+steady_window,W,1000,20000,SinceQueue_0inI,0.620439,0.003805,50.0,90.0,100.0,4650.0,12,true
+steady_window,W,1000,20000,SinceQueue_0notInI,0.622594,0.004848,50.0,90.0,100.0,250.0,12,true
+steady_window,W,1000,20000,SingleAnchor,0.925918,0.006348,60.0,100.0,110.0,4530.0,1,true
+steady_window,W,1000,20000,HellyDeque,2.336481,0.017803,120.0,250.0,300.0,4870.0,197,true
+burst_jump_expiry,burst_q,100,20000,SinceQueue_0notInI,1.752542,0.007547,80.0,2300.1,2820.0,5879.0,90,true
+burst_jump_expiry,burst_q,100,20000,SingleAnchor,1.022623,0.010515,70.0,80.0,100.0,4520.0,1,true
+burst_jump_expiry,burst_q,100,20000,HellyDeque,4.083133,0.017973,160.0,4724.0,6410.0,6600.0,312,true
+burst_jump_expiry,burst_q,1000,20000,SinceQueue_0notInI,2.054232,0.001707,90.0,130.0,663.8,35680.0,824,true
+burst_jump_expiry,burst_q,1000,20000,SingleAnchor,1.016824,0.003556,70.0,80.0,100.0,4560.0,1,true
+burst_jump_expiry,burst_q,1000,20000,HellyDeque,4.038369,0.015920,160.0,230.0,5343.9,62580.0,3059,true
+burst_jump_expiry,burst_q,4000,20000,SinceQueue_0notInI,2.088616,0.003883,100.0,150.0,180.0,135080.0,3213,true
+burst_jump_expiry,burst_q,4000,20000,SingleAnchor,1.014818,0.001933,70.0,80.0,100.0,120.0,1,true
+burst_jump_expiry,burst_q,4000,20000,HellyDeque,3.892084,0.018612,160.0,210.0,360.0,240320.0,12216,true

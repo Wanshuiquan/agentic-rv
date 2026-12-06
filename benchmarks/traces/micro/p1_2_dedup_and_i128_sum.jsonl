@@ -1,0 +1,5 @@
+{"ts": 10, "identity": {"namespace": ["App", "Action"], "action": "SmallFee", "kind": "request"}, "fields": [["amount", {"type": "int", "value": 5}]]}
+{"ts": 10, "identity": {"namespace": ["App", "Action"], "action": "SmallFee", "kind": "request"}, "fields": [["amount", {"type": "int", "value": 5}]]}
+{"ts": 12, "identity": {"namespace": ["App", "Action"], "action": "Charge", "kind": "request"}, "fields": [["amount", {"type": "int", "value": 9223372036854775807}]]}
+{"ts": 13, "identity": {"namespace": ["App", "Action"], "action": "Charge", "kind": "request"}, "fields": [["amount", {"type": "int", "value": 100}]]}
+{"ts": 14, "identity": {"namespace": ["App", "Action"], "action": "Charge", "kind": "request"}, "fields": [["amount", {"type": "int", "value": -150}]]}

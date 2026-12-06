@@ -1,0 +1,24 @@
+# provenance: {"timestamp_utc":"2026-12-05T18:35:37Z","git_commit":"424b82d0dcd5a12f6d66a5b3fb81583f3ac1f722","git_dirty":true,"rustc_version":"rustc 1.100.1 (20ddd0171 2026-11-25)","verus_version":"Verus Version: 0.2026.09.20.aef82ed","lean_toolchain":"leanprover/lean4:v4.36.0","z3_version":"Z3 version 4.17.0 - 64 bit","cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","cpu_logical_cores":32,"host_ram_kib":32760216,"gpu_device":"none (CpuSimBackend)","rayon_num_threads_env":"unset (per-run pool)","prng_seed":20261205,"profile":"pilot","cli_invocations":["crv check-policy --policy <path> --json","crv eval-core --policy <path> --trace <path> [--trace <path>...] --json","crv eval-temporal --trace <path> --op <since|until> --interval <json> --mode <merge|bsearch|since-queue|single-anchor|cuda-sim-bsearch|cuda-sim-merge> --json","crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] --json","/home/heyang-li/research/Rv/crv-rust/target/release/crv-bench run-all --repo-root /home/heyang-li/research/Rv --benchmarks-dir /home/heyang-li/research/Rv/benchmarks --out-dir /home/heyang-li/research/Rv/benchmarks/results/pilot --profile pilot --seed 20261205 --crv-bin /home/heyang-li/research/Rv/crv-rust/target/release/crv"]}
+policy_id,family,compile_count,recompile_count,runtime_smt_calls,past_only,event_guarded_adom,past_horizon,future_horizon,compile_median_ms,compile_iqr_ms,eval_traces_count,eval_total_points,eval_median_ms,eval_iqr_ms,z3_matched,z3_fp,z3_fn,z3_unknown,z3_timeout
+P2.1a,P2,1,0,0,false,true,0,0,0.000195,0.000010,2,3,0.000850,0.000017,3,0,0,0,0
+P2.1b,P2,1,0,0,false,true,0,0,0.000195,0.000010,2,3,0.000535,0.000010,3,0,0,0,0
+P2.1c,P2,1,0,0,true,true,0,0,0.000195,0.000025,2,3,0.000840,0.000047,3,0,0,0,0
+P2.2,P2,1,0,0,true,true,4,0,0.000260,0.000043,1,5,0.005630,0.000170,5,0,0,0,0
+P2.3,P2,1,0,0,true,true,10,0,0.000285,0.000065,2,8,0.008360,0.000260,8,0,0,0,0
+P3.1a,P3,1,0,0,true,true,5,0,0.001495,0.000275,2,5,0.005510,0.000112,5,0,0,0,0
+P3.1b,P3,1,0,0,true,true,0,0,0.000435,0.000063,1,1,0.000545,0.000032,1,0,0,0,0
+P3.2a,P3,1,0,0,true,true,5,0,0.002245,0.000512,9,39,16.432703,0.121213,39,0,0,0,0
+P3.2b-unsat,P3,1,0,0,true,true,0,0,0.000555,0.000122,1,1,0.000765,0.000027,1,0,0,0,0
+P3.2b-sat,P3,1,0,0,true,true,0,0,0.000605,0.000160,1,1,0.000750,0.000035,1,0,0,0,0
+P3.2c,P3,1,0,0,true,true,0,0,0.000615,0.000153,1,1,0.000800,0.000043,1,0,0,0,0
+P3.2d,P3,1,0,0,true,true,0,0,0.000335,0.000025,1,1,0.000480,0.000028,1,0,0,0,0
+P3.2e,P3,1,0,0,true,true,5,0,0.001155,0.000175,2,5,0.004500,0.000177,5,0,0,0,0
+P3.3a-disj,P3,1,0,0,true,true,0,0,0.001160,0.000300,1,1,0.006915,0.000133,1,0,0,0,0
+P3.3a-root7,P3,1,0,0,true,true,0,0,0.000155,0.000020,1,1,0.000315,0.000010,1,0,0,0,0
+P3.3b-sat,P3,1,0,0,true,true,0,0,0.000605,0.000135,1,1,0.011500,0.000432,1,0,0,0,0
+P3.3b-unsat,P3,1,0,0,true,true,0,0,0.000650,0.000055,1,1,0.010490,0.000457,1,0,0,0,0
+P3.3b-neg,P3,1,0,0,true,true,5,0,0.000790,0.000110,2,5,0.006835,0.000160,5,0,0,0,0
+P3.3c-pos,P3,1,0,0,true,true,0,0,0.000170,0.000022,2,2,0.000625,0.000018,2,0,0,0,0
+P3.3c-neg,P3,1,0,0,true,true,0,0,0.000260,0.000188,1,1,0.000520,0.000020,1,0,0,0,0
+P3.3d,P3,1,0,0,true,true,0,0,0.001340,0.000223,2,2,0.000990,0.000037,2,0,0,0,0
+P3.3e,P3,1,0,0,true,true,2,0,0.001645,0.000247,2,4,0.008765,0.000302,4,0,0,0,0

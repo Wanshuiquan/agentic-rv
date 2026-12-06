@@ -1,0 +1,2 @@
+{"ts": 100, "identity": {"namespace": ["Retail", "Action"], "action": "RefundToken", "kind": "request"}, "fields": [["sessionId", {"type": "str", "value": "sess-2"}], ["token", {"type": "null"}]]}
+{"ts": 110, "identity": {"namespace": ["Retail", "Action"], "action": "RefundOrder", "kind": "request"}, "fields": [["sessionId", {"type": "str", "value": "sess-2"}]], "context_values": [[["orderId"], {"type": "str", "value": "ord-99"}]]}

@@ -324,3 +324,127 @@ fn window_buffer_evict_rejects_unsafe_cutoff() {
         &ExactRat::from_i64(8), // now - max_horizon = 2 < 5!
     );
 }
+
+#[test]
+fn in_place_since_queue_and_helly_deque_parity() {
+    let mut rng = Lcg(0xCAFE_1234_5678_9ABC);
+    let ts: Vec<ExactRat> = (0..180)
+        .scan(ExactRat::zero(), |acc, _| {
+            if rng.gen_bool(1, 3) {
+                *acc = acc.add(&ExactRat::zero());
+            } else {
+                *acc = acc.add(&ExactRat::new(rng.gen_range(1, 5) as i128, 2));
+            }
+            Some(acc.clone())
+        })
+        .collect();
+    let theta: Vec<bool> = (0..ts.len()).map(|_| rng.gen_bool(4, 5)).collect();
+    let eta: Vec<bool> = (0..ts.len()).map(|_| rng.gen_bool(2, 5)).collect();
+
+    for iv in [
+        Interval::closed(ExactRat::one(), ExactRat::from_i64(5)),
+        Interval {
+            left: ExactRat::zero(),
+            right: RightBound::Finite(ExactRat::from_i64(6)),
+            left_open: false,
+            right_open: true,
+        },
+    ] {
+        let mut q_pure = SinceQueue::new(iv.clone());
+        let mut q_inp = SinceQueue::new(iv);
+        for i in 0..ts.len() {
+            let v_pure = q_pure.step(ts[i].clone(), theta[i], eta[i]);
+            let v_inp = q_inp.step_in_place(ts[i].clone(), theta[i], eta[i]);
+            assert_eq!(v_inp, v_pure, "SinceQueue verdict mismatch at {i}");
+            assert_eq!(q_inp, q_pure, "SinceQueue full state mismatch at {i}");
+        }
+    }
+
+    let window = ExactRat::from_i64(5);
+    let mut dq_pure = HellyDeque::new(window.clone());
+    let mut dq_inp = HellyDeque::new(window);
+    assert_eq!(dq_inp.queue_lens(), (0, 0, 0, 0, 0));
+
+    let targeted = vec![
+        HellyContribution {
+            ts: ExactRat::from_i64(1),
+            guard_ok: true,
+            opt_lower: Some(LowerBound::Finite {
+                val: ExactRat::from_i64(5),
+                strict: false,
+            }),
+            opt_upper: None,
+            opt_excl: Some(ExactRat::from_i64(5)),
+        },
+        HellyContribution {
+            ts: ExactRat::from_i64(4),
+            guard_ok: true,
+            opt_lower: None,
+            opt_upper: Some(UpperBound::Finite {
+                val: ExactRat::from_i64(5),
+                strict: false,
+            }),
+            opt_excl: Some(ExactRat::from_i64(5)),
+        },
+        HellyContribution {
+            ts: ExactRat::from_i64(7),
+            guard_ok: true,
+            opt_lower: Some(LowerBound::Finite {
+                val: ExactRat::from_i64(5),
+                strict: false,
+            }),
+            opt_upper: None,
+            opt_excl: None,
+        },
+        HellyContribution {
+            ts: ExactRat::from_i64(10),
+            guard_ok: true,
+            opt_lower: None,
+            opt_upper: Some(UpperBound::Finite {
+                val: ExactRat::from_i64(5),
+                strict: false,
+            }),
+            opt_excl: None,
+        },
+    ];
+    for (idx, c) in targeted.iter().enumerate() {
+        let vp = dq_pure.step(c);
+        let vi = dq_inp.step_in_place(c);
+        assert_eq!(vi, vp, "targeted HellyDeque verdict mismatch at {idx}");
+        assert_eq!(dq_inp, dq_pure, "targeted HellyDeque state mismatch at {idx}");
+    }
+
+    let mut t = ExactRat::from_i64(10);
+    for step_idx in 0..200 {
+        t = t.add(&ExactRat::new(rng.gen_range(0, 3) as i128, 2));
+        let c = HellyContribution {
+            ts: t.clone(),
+            guard_ok: rng.gen_bool(7, 8),
+            opt_lower: if rng.gen_bool(1, 2) {
+                Some(LowerBound::Finite {
+                    val: ExactRat::from_i64(rng.gen_range(0, 6)),
+                    strict: rng.gen_bool(1, 2),
+                })
+            } else {
+                None
+            },
+            opt_upper: if rng.gen_bool(1, 2) {
+                Some(UpperBound::Finite {
+                    val: ExactRat::from_i64(rng.gen_range(2, 8)),
+                    strict: rng.gen_bool(1, 2),
+                })
+            } else {
+                None
+            },
+            opt_excl: if rng.gen_bool(1, 3) {
+                Some(ExactRat::from_i64(rng.gen_range(0, 8)))
+            } else {
+                None
+            },
+        };
+        let vp = dq_pure.step(&c);
+        let vi = dq_inp.step_in_place(&c);
+        assert_eq!(vi, vp, "random HellyDeque verdict mismatch at {step_idx}");
+        assert_eq!(dq_inp, dq_pure, "random HellyDeque state mismatch at {step_idx}");
+    }
+}

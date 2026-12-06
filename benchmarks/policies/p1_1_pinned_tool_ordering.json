@@ -1,0 +1,73 @@
+{
+  "partition_keys": [
+    [
+      "callerPrincipal"
+    ]
+  ],
+  "leaves": [
+    {
+      "id": "auth_formerly_60s",
+      "formula": {
+        "kind": "formerly",
+        "window": {
+          "amount": 60,
+          "unit": "seconds"
+        },
+        "inner": {
+          "kind": "predicate",
+          "identity": {
+            "namespace": [
+              "App",
+              "Action"
+            ],
+            "action": "Auth",
+            "kind": "request"
+          },
+          "args": [
+            [
+              "callerPrincipal",
+              {
+                "kind": "context_field",
+                "path": [
+                  "callerPrincipal"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "id": "auth_previous_30s",
+      "formula": {
+        "kind": "previous",
+        "window": {
+          "amount": 30,
+          "unit": "seconds"
+        },
+        "inner": {
+          "kind": "predicate",
+          "identity": {
+            "namespace": [
+              "App",
+              "Action"
+            ],
+            "action": "Auth",
+            "kind": "request"
+          },
+          "args": [
+            [
+              "callerPrincipal",
+              {
+                "kind": "context_field",
+                "path": [
+                  "callerPrincipal"
+                ]
+              }
+            ]
+          ]
+        }
+      }
+    }
+  ]
+}

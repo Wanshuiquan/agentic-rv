@@ -1,0 +1,50 @@
+{
+  "kind": "ex_r",
+  "inner": {
+    "kind": "neg",
+    "inner": {
+      "kind": "once",
+      "interval": {
+        "left": 0,
+        "right": 5,
+        "left_open": false,
+        "right_open": false
+      },
+      "inner": {
+        "kind": "ex_adom",
+        "inner": {
+          "kind": "conj",
+          "lhs": {
+            "kind": "rel",
+            "rel": "Bad",
+            "args": [
+              0
+            ]
+          },
+          "rhs": {
+            "kind": "neg",
+            "inner": {
+              "kind": "atom",
+              "op": "eq",
+              "lhs": {
+                "kind": "mul",
+                "lhs": {
+                  "kind": "const",
+                  "value": 0
+                },
+                "rhs": {
+                  "kind": "var",
+                  "id": 1
+                }
+              },
+              "rhs": {
+                "kind": "const",
+                "value": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

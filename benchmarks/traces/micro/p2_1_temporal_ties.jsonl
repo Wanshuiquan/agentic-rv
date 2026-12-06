@@ -1,0 +1,4 @@
+{"ts": 0, "theta": true, "eta": true}
+{"ts": 0, "theta": true, "eta": false}
+{"ts": 1, "theta": true, "eta": true}
+{"ts": 1, "theta": false, "eta": false}

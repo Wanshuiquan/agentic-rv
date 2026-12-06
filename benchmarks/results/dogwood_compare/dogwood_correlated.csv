@@ -1,0 +1,24 @@
+# provenance: {"timestamp_utc":"2026-12-05T22:46:38Z","git_commit":"424b82d0dcd5a12f6d66a5b3fb81583f3ac1f722","git_dirty":true,"rustc_version":"rustc 1.100.1 (20ddd0171 2026-11-25)","verus_version":"Verus Version: 0.2026.09.20.aef82ed","lean_toolchain":"leanprover/lean4:v4.36.0","z3_version":"Z3 version 4.17.0 - 64 bit","cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","cpu_logical_cores":32,"host_ram_kib":32760216,"gpu_device":"none (CpuSimBackend)","rayon_num_threads_env":"unset (per-run pool)","prng_seed":20261205,"profile":"dogwood_compare","cli_invocations":["/home/heyang-li/research/Rv/crv-rust/target/release/crv-bench dogwood-compare --repo-root /home/heyang-li/research/Rv --out-dir /home/heyang-li/research/Rv/benchmarks/results/dogwood_compare --seed 20261205"]}
+workload,k_keys,n,engine,observe_median_ms,evaluate_median_ms,median_ms,iqr_ms,events_per_sec,decision_count,true_count,p50_us,p99_us,max_us,incremental_leaves,agg_memo_hits,agg_memo_misses,parity_ok
+formerly_ctx_correlated,64,1000,in_memory_engine,0.4799,5.0372,5.6040,0.0535,178444.0,666,231,9.140,13.047,15.510,-,-,-,true
+formerly_ctx_correlated,64,1000,local_engine,0.6206,0.6768,1.2955,0.0024,771886.7,666,231,1.500,2.214,6.440,1,0,0,true
+formerly_ctx_correlated,64,1000,crv_dogwood_engine,0.8415,4.5292,5.2921,0.0287,188961.3,666,231,9.050,11.039,14.570,-,-,-,true
+formerly_ctx_correlated,64,5000,in_memory_engine,4.8816,34.7703,39.3783,0.2582,126973.4,3333,1126,11.159,20.444,30.820,-,-,-,true
+formerly_ctx_correlated,64,5000,local_engine,3.1423,3.4639,6.5827,0.0138,759563.7,3333,1126,1.530,2.270,6.240,1,0,0,true
+formerly_ctx_correlated,64,5000,crv_dogwood_engine,4.7794,30.1529,35.1319,0.5281,142321.0,3333,1126,10.140,17.014,32.640,-,-,-,true
+formerly_ctx_correlated,64,10000,in_memory_engine,11.7823,84.7513,96.7815,0.3715,103325.5,6666,2348,14.420,27.020,146.009,-,-,-,true
+formerly_ctx_correlated,64,10000,local_engine,6.8118,6.9311,13.8630,0.6171,721342.0,6666,2348,1.590,2.404,18.150,1,0,0,true
+formerly_ctx_correlated,64,10000,crv_dogwood_engine,12.6524,73.4025,85.8329,0.4049,116505.5,6666,2348,11.990,22.659,93.110,-,-,-,true
+formerly_ctx_correlated,64,50000,local_engine,51.2591,34.4150,86.1225,0.1540,580568.3,33333,11511,1.930,2.780,8.000,1,0,0,true
+count_formerly_agg,64,1000,in_memory_engine,0.6140,9.8794,10.4604,0.1119,95598.7,285,213,35.980,51.522,56.820,-,-,-,true
+count_formerly_agg,64,1000,local_engine,0.8128,5.9660,6.7564,0.0213,148008.8,285,213,21.460,40.586,44.840,1,0,285,true
+count_formerly_agg,64,1000,crv_dogwood_engine,0.9054,57.2960,58.0719,0.1106,17220.0,285,213,152.880,529.943,541.579,-,-,-,true
+count_formerly_agg,64,5000,in_memory_engine,6.1140,60.2735,65.8212,0.3192,75963.4,1418,1071,43.045,61.934,89.279,-,-,-,true
+count_formerly_agg,64,5000,local_engine,4.1681,30.8136,34.8410,0.0751,143508.9,1418,1071,23.390,41.150,45.820,1,0,1418,true
+count_formerly_agg,64,5000,crv_dogwood_engine,4.8935,295.2810,300.3174,1.6857,16649.0,1418,1071,171.109,519.358,532.579,-,-,-,true
+sum_since_agg,64,1000,in_memory_engine,0.4866,6.2015,6.7761,0.0326,147578.1,495,15,12.750,19.371,22.400,-,-,-,true
+sum_since_agg,64,1000,local_engine,0.8965,1.1838,2.0856,0.0073,479477.2,495,15,2.470,7.670,8.010,1,0,495,true
+sum_since_agg,64,1000,crv_dogwood_engine,0.9910,5.5465,6.5229,0.0473,153305.4,495,15,12.090,16.443,17.640,-,-,-,true
+sum_since_agg,64,5000,in_memory_engine,4.7316,38.3765,43.4467,0.1010,115083.6,2510,117,16.080,22.753,29.110,-,-,-,true
+sum_since_agg,64,5000,local_engine,4.5157,6.2991,10.8076,0.0628,462638.9,2510,117,2.490,7.670,12.340,1,0,2510,true
+sum_since_agg,64,5000,crv_dogwood_engine,5.4451,38.0577,43.2328,0.1579,115653.0,2510,117,15.955,23.168,27.679,-,-,-,true

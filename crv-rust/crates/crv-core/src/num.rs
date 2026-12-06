@@ -160,19 +160,19 @@ impl ExactRat {
         self.clone()
     }
 
-    #[verifier::external_body]
     pub fn from_i64(n: i64) -> (res: Self)
         ensures
             res.wf(),
+            res.view_rat() == (n as int, 1int),
             rat_eq(res.view_rat(), (n as int, 1)),
     {
         ExactRat::Small { num: n as i128, den: 1 }
     }
 
-    #[verifier::external_body]
     pub fn from_i128(n: i128) -> (res: Self)
         ensures
             res.wf(),
+            res.view_rat() == (n as int, 1int),
             rat_eq(res.view_rat(), (n as int, 1)),
     {
         ExactRat::Small { num: n, den: 1 }
@@ -190,7 +190,6 @@ impl ExactRat {
         normalize_i128(num, den)
     }
 
-    #[verifier::external_body]
     pub fn zero() -> (res: Self)
         ensures
             res.wf(),
@@ -200,7 +199,6 @@ impl ExactRat {
         ExactRat::Small { num: 0, den: 1 }
     }
 
-    #[verifier::external_body]
     pub fn one() -> (res: Self)
         ensures
             res.wf(),
@@ -598,6 +596,84 @@ impl ExactRat {
                 lhs.1 == a.1 * half.1,
                 rhs.0 == a.0 * b.1 + b.0 * a.1,
                 rhs.1 == 2 * a.1 * b.1;
+    }
+
+    pub proof fn lemma_rat_le_trans(a: (int, int), b: (int, int), c: (int, int))
+        requires
+            rat_wf(a),
+            rat_wf(b),
+            rat_wf(c),
+            rat_le(a, b),
+            rat_le(b, c),
+        ensures
+            rat_le(a, c),
+    {
+        assert(a.0 * c.1 <= c.0 * a.1) by (nonlinear_arith)
+            requires
+                a.1 > 0,
+                b.1 > 0,
+                c.1 > 0,
+                a.0 * b.1 <= b.0 * a.1,
+                b.0 * c.1 <= c.0 * b.1;
+    }
+
+    pub proof fn lemma_rat_sub_one_lt(r: (int, int), sub_val: (int, int))
+        requires
+            rat_wf(r),
+            rat_wf(sub_val),
+            rat_eq(sub_val, rat_sub(r, (1, 1))),
+        ensures
+            rat_lt(sub_val, r),
+    {
+        let diff = rat_sub(r, (1, 1));
+        assert(sub_val.0 * r.1 < r.0 * sub_val.1) by (nonlinear_arith)
+            requires
+                r.1 > 0,
+                sub_val.1 > 0,
+                diff.0 == r.0 * 1 - 1 * r.1,
+                diff.1 == r.1 * 1,
+                sub_val.0 * diff.1 == diff.0 * sub_val.1;
+    }
+
+    pub proof fn lemma_rat_lt_add_one(r: (int, int), add_val: (int, int))
+        requires
+            rat_wf(r),
+            rat_wf(add_val),
+            rat_eq(add_val, rat_add(r, (1, 1))),
+        ensures
+            rat_lt(r, add_val),
+    {
+        let sum = rat_add(r, (1, 1));
+        assert(r.0 * add_val.1 < add_val.0 * r.1) by (nonlinear_arith)
+            requires
+                r.1 > 0,
+                add_val.1 > 0,
+                sum.0 == r.0 * 1 + 1 * r.1,
+                sum.1 == r.1 * 1,
+                add_val.0 * sum.1 == sum.0 * add_val.1;
+    }
+
+    pub proof fn lemma_rat_mid_between(a: (int, int), b: (int, int), m: (int, int))
+        requires
+            rat_wf(a),
+            rat_wf(b),
+            rat_wf(m),
+            rat_lt(a, b),
+            rat_eq(m, rat_mid(a, b)),
+        ensures
+            rat_lt(a, m),
+            rat_lt(m, b),
+    {
+        let mid = rat_mid(a, b);
+        assert(a.0 * m.1 < m.0 * a.1 && m.0 * b.1 < b.0 * m.1) by (nonlinear_arith)
+            requires
+                a.1 > 0,
+                b.1 > 0,
+                m.1 > 0,
+                a.0 * b.1 < b.0 * a.1,
+                mid.0 == a.0 * b.1 + b.0 * a.1,
+                mid.1 == 2 * a.1 * b.1,
+                m.0 * mid.1 == mid.0 * m.1;
     }
 }
 

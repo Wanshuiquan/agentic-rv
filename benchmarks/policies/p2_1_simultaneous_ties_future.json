@@ -1,0 +1,14 @@
+{
+  "kind": "eventually",
+  "interval": {
+    "left": 0,
+    "right": 0,
+    "left_open": false,
+    "right_open": false
+  },
+  "inner": {
+    "kind": "rel",
+    "rel": "R",
+    "args": []
+  }
+}

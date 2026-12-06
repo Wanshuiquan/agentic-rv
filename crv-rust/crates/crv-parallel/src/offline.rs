@@ -125,7 +125,7 @@ fn merge_ranks_slice<T: Ord + Sync>(
     if ys.is_empty() {
         return;
     }
-    if ys.len() <= MERGE_PAR_THRESHOLD {
+    if xs.len() + ys.len() <= MERGE_PAR_THRESHOLD {
         let mut j = 0usize;
         for (dst, y) in out.iter_mut().zip(ys.iter()) {
             while j < xs.len() && before_cmp(right_first, &xs[j], y) {
@@ -135,19 +135,33 @@ fn merge_ranks_slice<T: Ord + Sync>(
         }
         return;
     }
-    let y_mid = ys.len() / 2;
-    let pivot = &ys[y_mid];
-    let split_x = xs.partition_point(|x| before_cmp(right_first, x, pivot));
-    let (x_left, x_right) = xs.split_at(split_x);
-    let (y_left, y_right_incl) = ys.split_at(y_mid);
-    let (o_left, o_right_incl) = out.split_at_mut(y_mid);
-    let (o_mid, o_right) = o_right_incl.split_at_mut(1);
-    o_mid[0] = x_offset + split_x;
-    let y_right = &y_right_incl[1..];
-    rayon::join(
-        || merge_ranks_slice(right_first, x_left, x_offset, y_left, o_left),
-        || merge_ranks_slice(right_first, x_right, x_offset + split_x, y_right, o_right),
-    );
+    if ys.len() >= xs.len() {
+        let y_mid = ys.len() / 2;
+        let pivot = &ys[y_mid];
+        let split_x = xs.partition_point(|x| before_cmp(right_first, x, pivot));
+        let (x_left, x_right) = xs.split_at(split_x);
+        let (y_left, y_right_incl) = ys.split_at(y_mid);
+        let (o_left, o_right_incl) = out.split_at_mut(y_mid);
+        let (o_mid, o_right) = o_right_incl.split_at_mut(1);
+        o_mid[0] = x_offset + split_x;
+        let y_right = &y_right_incl[1..];
+        rayon::join(
+            || merge_ranks_slice(right_first, x_left, x_offset, y_left, o_left),
+            || merge_ranks_slice(right_first, x_right, x_offset + split_x, y_right, o_right),
+        );
+    } else {
+        let x_mid = xs.len() / 2;
+        let pivot = &xs[x_mid];
+        let split_y = ys.partition_point(|y| !before_cmp(right_first, pivot, y));
+        let (x_left, x_right_incl) = xs.split_at(x_mid);
+        let x_right = &x_right_incl[1..];
+        let (y_left, y_right) = ys.split_at(split_y);
+        let (o_left, o_right) = out.split_at_mut(split_y);
+        rayon::join(
+            || merge_ranks_slice(right_first, x_left, x_offset, y_left, o_left),
+            || merge_ranks_slice(right_first, x_right, x_offset + x_mid + 1, y_right, o_right),
+        );
+    }
 }
 
 fn try_scale_i128(ts: &[ExactRat], interval: &Interval) -> Option<(Vec<i128>, i128, Option<i128>)> {

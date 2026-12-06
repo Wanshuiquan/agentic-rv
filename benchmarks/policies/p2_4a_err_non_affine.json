@@ -1,0 +1,22 @@
+{
+  "kind": "ex_r",
+  "inner": {
+    "kind": "atom",
+    "op": "eq",
+    "lhs": {
+      "kind": "mul",
+      "lhs": {
+        "kind": "var",
+        "id": 0
+      },
+      "rhs": {
+        "kind": "var",
+        "id": 0
+      }
+    },
+    "rhs": {
+      "kind": "const",
+      "value": 2
+    }
+  }
+}

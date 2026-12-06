@@ -1,0 +1,3 @@
+{"ts": 10, "identity": {"namespace": ["App", "Action"], "action": "Auth", "kind": "request"}, "fields": [["callerPrincipal", {"type": "str", "value": "alice"}]]}
+{"ts": 12, "identity": {"namespace": ["App", "Action"], "action": "Auth", "kind": "request"}, "fields": [["callerPrincipal", {"type": "str", "value": "bob"}]]}
+{"ts": 15, "identity": {"namespace": ["App", "Action"], "action": "Tool", "kind": "request"}, "fields": [["callerPrincipal", {"type": "str", "value": "alice"}]]}

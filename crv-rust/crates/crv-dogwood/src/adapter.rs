@@ -173,8 +173,8 @@ impl TemporalAdapter {
         }
     }
 
-    /// Evaluate every prepared leaf ID at the most recently observed event (`engine.rs:368-371`).
-    pub fn evaluate(&self) -> Result<BTreeMap<String, bool>, String> {
+    /// Return the active trace slice (partitioned by last event when enabled, otherwise global).
+    pub fn active_trace(&self) -> Result<&[DogwoodEvent], String> {
         let trace: &[DogwoodEvent] = if self.partitioning_enabled && !self.partition_keys.is_empty() {
             let Some(ref pkey) = self.last_partition else {
                 return Err("no event observed".to_string());
@@ -186,10 +186,15 @@ impl TemporalAdapter {
         } else {
             self.global_trace.as_slice()
         };
-
         if trace.is_empty() {
             return Err("no event observed".to_string());
         }
+        Ok(trace)
+    }
+
+    /// Evaluate every prepared leaf ID at the most recently observed event (`engine.rs:368-371`).
+    pub fn evaluate(&self) -> Result<BTreeMap<String, bool>, String> {
+        let trace = self.active_trace()?;
 
         let empty_env = Vec::new();
         let idx = trace.len() - 1;

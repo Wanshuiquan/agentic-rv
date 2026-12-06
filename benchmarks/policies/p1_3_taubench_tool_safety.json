@@ -1,0 +1,150 @@
+{
+  "partition_keys": [
+    [
+      "sessionId"
+    ]
+  ],
+  "leaves": [
+    {
+      "id": "order_confirmed_and_decimal_match",
+      "formula": {
+        "kind": "and",
+        "lhs": {
+          "kind": "formerly",
+          "window": {
+            "amount": 300,
+            "unit": "seconds"
+          },
+          "inner": {
+            "kind": "predicate",
+            "identity": {
+              "namespace": [
+                "Retail",
+                "Action"
+              ],
+              "action": "UserConfirm",
+              "kind": "request"
+            },
+            "args": [
+              [
+                "orderId",
+                {
+                  "kind": "context_field",
+                  "path": [
+                    "orderId"
+                  ]
+                }
+              ],
+              [
+                "fee",
+                {
+                  "kind": "lit",
+                  "value": {
+                    "type": "decimal",
+                    "raw": "2.50"
+                  }
+                }
+              ]
+            ]
+          }
+        },
+        "rhs": {
+          "kind": "formerly",
+          "window": {
+            "amount": 300,
+            "unit": "seconds"
+          },
+          "inner": {
+            "kind": "predicate",
+            "identity": {
+              "namespace": [
+                "Retail",
+                "Action"
+              ],
+              "action": "GetOrder",
+              "kind": "response"
+            },
+            "args": [
+              [
+                "orderId",
+                {
+                  "kind": "context_field",
+                  "path": [
+                    "orderId"
+                  ]
+                }
+              ],
+              [
+                "meta",
+                {
+                  "kind": "lit",
+                  "value": {
+                    "type": "obj",
+                    "fields": [
+                      [
+                        "status",
+                        {
+                          "type": "str",
+                          "value": "verified"
+                        }
+                      ]
+                    ]
+                  }
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "unresolved_ne_must_be_false",
+      "formula": {
+        "kind": "comparison",
+        "op": "ne",
+        "lhs": {
+          "kind": "context_field",
+          "path": [
+            "missingOverride"
+          ]
+        },
+        "rhs": {
+          "kind": "lit",
+          "value": {
+            "type": "str",
+            "value": "bypass"
+          }
+        }
+      }
+    },
+    {
+      "id": "null_field_rejected_by_wildcard",
+      "formula": {
+        "kind": "formerly",
+        "window": {
+          "amount": 300,
+          "unit": "seconds"
+        },
+        "inner": {
+          "kind": "predicate",
+          "identity": {
+            "namespace": [
+              "Retail",
+              "Action"
+            ],
+            "action": "RefundToken",
+            "kind": "request"
+          },
+          "args": [
+            [
+              "token",
+              {
+                "kind": "wildcard"
+              }
+            ]
+          ]
+        }
+      }
+    }
+  ]
+}

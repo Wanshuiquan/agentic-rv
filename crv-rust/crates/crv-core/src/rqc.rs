@@ -700,7 +700,6 @@ fn sort_and_dedup_roots(roots: &[ExactRat]) -> (res: Vec<ExactRat>)
 /// Tier 3 Sorted-Cell canonical sample-point construction.
 /// Mirrors `CRV.samplePointsQ`, `CRV.samplePointsQ_nonempty`, `CRV.samplePointsQ_length_le`,
 /// `CRV.samplePointsQ_strictMono`, and `CRV.mem_samplePointsQ_of_mem`.
-#[verifier::external_body]
 pub fn build_sample_points(roots: &[ExactRat]) -> (samples: Vec<ExactRat>)
     requires
         forall|i: int| 0 <= i < roots@.len() ==> (#[trigger] roots@[i]).wf(),
@@ -711,21 +710,99 @@ pub fn build_sample_points(roots: &[ExactRat]) -> (samples: Vec<ExactRat>)
         forall|i: int| 0 <= i < roots@.len() ==> contains_rat_elem(samples@, (#[trigger] roots@[i]).view_rat()),
 {
     let dedup = sort_and_dedup_roots(roots);
-    if dedup.is_empty() {
-        return vec![ExactRat::zero()];
+    if dedup.len() == 0 {
+        proof {
+            if roots@.len() > 0 {
+                assert(contains_rat_elem(dedup@, roots@[0].view_rat()));
+            }
+        }
+        let mut samples: Vec<ExactRat> = Vec::new();
+        samples.push(ExactRat::zero());
+        return samples;
     }
+
     let one = ExactRat::one();
-    let mut samples = Vec::with_capacity(2 * dedup.len() + 1);
-    samples.push(dedup[0].sub(&one));
-    let mut i = 0;
-    while i < dedup.len() {
-        samples.push(dedup[i].clone());
-        if i + 1 < dedup.len() {
-            samples.push(dedup[i].midpoint(&dedup[i + 1]));
+    let mut samples: Vec<ExactRat> = Vec::new();
+    let first = dedup[0].sub(&one);
+    proof {
+        ExactRat::lemma_rat_sub_one_lt(dedup@[0].view_rat(), first.view_rat());
+    }
+    samples.push(first);
+
+    let mut i: usize = 0;
+    while i < dedup.len()
+        invariant
+            0 <= i <= dedup@.len(),
+            dedup@.len() > 0,
+            dedup@.len() <= roots@.len(),
+            strictly_increasing_spec(dedup@),
+            one.wf(),
+            one.view_rat() == (1int, 1int),
+            samples@.len() == 2 * (i as int) + 1,
+            strictly_increasing_spec(samples@),
+            i < dedup@.len() ==> rat_lt(samples@[2 * (i as int)].view_rat(), dedup@[i as int].view_rat()),
+            forall|k: int| 0 <= k < i ==> (#[trigger] samples@[2 * k + 1]) == dedup@[k],
+        decreases dedup@.len() - i,
+    {
+        let ghost pre_len: int = samples@.len() as int;
+        let ghost prev_tail = samples@[pre_len - 1];
+        let cur = dedup[i].clone_rat();
+        samples.push(cur);
+        proof {
+            assert forall|a: int| 0 <= a < pre_len
+                implies rat_lt((#[trigger] samples@[a]).view_rat(), samples@[pre_len].view_rat()) by {
+                if a < pre_len - 1 {
+                    ExactRat::lemma_rat_lt_trans(
+                        samples@[a].view_rat(),
+                        prev_tail.view_rat(),
+                        cur.view_rat(),
+                    );
+                }
+            };
+        }
+
+        let ghost mid_len: int = samples@.len() as int;
+        let next_pt = if i + 1 < dedup.len() {
+            let m = dedup[i].midpoint(&dedup[i + 1]);
+            proof {
+                ExactRat::lemma_rat_mid_between(
+                    dedup@[i as int].view_rat(),
+                    dedup@[(i + 1) as int].view_rat(),
+                    m.view_rat(),
+                );
+            }
+            m
         } else {
-            samples.push(dedup[i].add(&one));
+            let a = dedup[i].add(&one);
+            proof {
+                ExactRat::lemma_rat_lt_add_one(dedup@[i as int].view_rat(), a.view_rat());
+            }
+            a
+        };
+        samples.push(next_pt);
+        proof {
+            assert forall|a: int| 0 <= a < mid_len
+                implies rat_lt((#[trigger] samples@[a]).view_rat(), samples@[mid_len].view_rat()) by {
+                if a < mid_len - 1 {
+                    ExactRat::lemma_rat_lt_trans(
+                        samples@[a].view_rat(),
+                        cur.view_rat(),
+                        next_pt.view_rat(),
+                    );
+                }
+            };
         }
         i += 1;
+    }
+
+    proof {
+        assert forall|r_idx: int| 0 <= r_idx < roots@.len()
+            implies contains_rat_elem(samples@, (#[trigger] roots@[r_idx]).view_rat()) by {
+            assert(contains_rat_elem(dedup@, roots@[r_idx].view_rat()));
+            let k = choose|k: int| 0 <= k < dedup@.len() && rat_eq(dedup@[k].view_rat(), roots@[r_idx].view_rat());
+            assert(samples@[2 * k + 1] == dedup@[k]);
+            assert(rat_eq(samples@[2 * k + 1].view_rat(), roots@[r_idx].view_rat()));
+        };
     }
     samples
 }

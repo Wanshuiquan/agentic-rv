@@ -1,0 +1,25 @@
+{
+  "kind": "ex_adom",
+  "inner": {
+    "kind": "disj",
+    "lhs": {
+      "kind": "rel",
+      "rel": "R",
+      "args": [
+        0
+      ]
+    },
+    "rhs": {
+      "kind": "atom",
+      "op": "eq",
+      "lhs": {
+        "kind": "var",
+        "id": 0
+      },
+      "rhs": {
+        "kind": "const",
+        "value": 7
+      }
+    }
+  }
+}

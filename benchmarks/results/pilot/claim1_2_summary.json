@@ -1,0 +1,1426 @@
+{
+  "provenance": {
+    "timestamp_utc": "2026-12-05T18:35:37Z",
+    "git_commit": "424b82d0dcd5a12f6d66a5b3fb81583f3ac1f722",
+    "git_dirty": true,
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "verus_version": "Verus Version: 0.2026.09.20.aef82ed",
+    "lean_toolchain": "leanprover/lean4:v4.36.0",
+    "z3_version": "Z3 version 4.17.0 - 64 bit",
+    "cpu_model": "AMD Ryzen 9 5950X 16-Core Processor",
+    "cpu_logical_cores": 32,
+    "host_ram_kib": 32760216,
+    "gpu_device": "none (CpuSimBackend)",
+    "rayon_num_threads_env": "unset (per-run pool)",
+    "prng_seed": 20261205,
+    "profile": "pilot",
+    "cli_invocations": [
+      "crv check-policy --policy <path> --json",
+      "crv eval-core --policy <path> --trace <path> [--trace <path>...] --json",
+      "crv eval-temporal --trace <path> --op <since|until> --interval <json> --mode <merge|bsearch|since-queue|single-anchor|cuda-sim-bsearch|cuda-sim-merge> --json",
+      "crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] --json",
+      "/home/heyang-li/research/Rv/crv-rust/target/release/crv-bench run-all --repo-root /home/heyang-li/research/Rv --benchmarks-dir /home/heyang-li/research/Rv/benchmarks --out-dir /home/heyang-li/research/Rv/benchmarks/results/pilot --profile pilot --seed 20261205 --crv-bin /home/heyang-li/research/Rv/crv-rust/target/release/crv"
+    ]
+  },
+  "claim1_compile_once_rows": [
+    {
+      "policy_id": "P2.1a",
+      "family": "P2",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": false,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00019500000000000002,
+        "iqr_ms": 9.999999999999999e-6,
+        "min_ms": 0.00018,
+        "max_ms": 0.00034
+      },
+      "eval_traces_count": 2,
+      "eval_total_points": 3,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00085,
+        "iqr_ms": 0.000017499999999999937,
+        "min_ms": 0.00083,
+        "max_ms": 0.00111
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 3,
+        "matched": 3,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P2.1b",
+      "family": "P2",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": false,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00019500000000000002,
+        "iqr_ms": 9.999999999999999e-6,
+        "min_ms": 0.00018,
+        "max_ms": 0.0003
+      },
+      "eval_traces_count": 2,
+      "eval_total_points": 3,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.000535,
+        "iqr_ms": 0.000010000000000000026,
+        "min_ms": 0.00053,
+        "max_ms": 0.00074
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 3,
+        "matched": 3,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P2.1c",
+      "family": "P2",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00019500000000000002,
+        "iqr_ms": 0.000024999999999999984,
+        "min_ms": 0.00018,
+        "max_ms": 0.00025
+      },
+      "eval_traces_count": 2,
+      "eval_total_points": 3,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00084,
+        "iqr_ms": 0.00004749999999999991,
+        "min_ms": 0.00083,
+        "max_ms": 0.00116
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 3,
+        "matched": 3,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P2.2",
+      "family": "P2",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "4",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00026,
+        "iqr_ms": 0.0000425,
+        "min_ms": 0.00024,
+        "max_ms": 0.00047
+      },
+      "eval_traces_count": 1,
+      "eval_total_points": 5,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00563,
+        "iqr_ms": 0.00017,
+        "min_ms": 0.00522,
+        "max_ms": 0.00748
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 5,
+        "matched": 5,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P2.3",
+      "family": "P2",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "10",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.000285,
+        "iqr_ms": 0.00006500000000000001,
+        "min_ms": 0.00027,
+        "max_ms": 0.00067
+      },
+      "eval_traces_count": 2,
+      "eval_total_points": 8,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00836,
+        "iqr_ms": 0.00026000000000000155,
+        "min_ms": 0.00811,
+        "max_ms": 0.02058
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 8,
+        "matched": 8,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.1a",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "5",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.001495,
+        "iqr_ms": 0.00027500000000000007,
+        "min_ms": 0.00133,
+        "max_ms": 0.00215
+      },
+      "eval_traces_count": 2,
+      "eval_total_points": 5,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.005509999999999999,
+        "iqr_ms": 0.00011249999999999975,
+        "min_ms": 0.00537,
+        "max_ms": 0.00576
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 5,
+        "matched": 5,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.1b",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.000435,
+        "iqr_ms": 0.0000625,
+        "min_ms": 0.00042,
+        "max_ms": 0.0007
+      },
+      "eval_traces_count": 1,
+      "eval_total_points": 1,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.000545,
+        "iqr_ms": 0.00003249999999999998,
+        "min_ms": 0.00052,
+        "max_ms": 0.00067
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 1,
+        "matched": 1,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.2a",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "5",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.0022449999999999996,
+        "iqr_ms": 0.0005124999999999995,
+        "min_ms": 0.00215,
+        "max_ms": 0.00283
+      },
+      "eval_traces_count": 9,
+      "eval_total_points": 39,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 16.432703,
+        "iqr_ms": 0.12121250000000217,
+        "min_ms": 16.336852,
+        "max_ms": 16.602732
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 39,
+        "matched": 39,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.2b-unsat",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.0005549999999999999,
+        "iqr_ms": 0.0001225,
+        "min_ms": 0.00052,
+        "max_ms": 0.00083
+      },
+      "eval_traces_count": 1,
+      "eval_total_points": 1,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.0007650000000000001,
+        "iqr_ms": 0.000027499999999999855,
+        "min_ms": 0.00074,
+        "max_ms": 0.00109
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 1,
+        "matched": 1,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.2b-sat",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.000605,
+        "iqr_ms": 0.00015999999999999999,
+        "min_ms": 0.00058,
+        "max_ms": 0.00143
+      },
+      "eval_traces_count": 1,
+      "eval_total_points": 1,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00075,
+        "iqr_ms": 0.00003500000000000009,
+        "min_ms": 0.00073,
+        "max_ms": 0.00084
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 1,
+        "matched": 1,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.2c",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.000615,
+        "iqr_ms": 0.00015250000000000007,
+        "min_ms": 0.00057,
+        "max_ms": 0.00131
+      },
+      "eval_traces_count": 1,
+      "eval_total_points": 1,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.0008,
+        "iqr_ms": 0.0000425,
+        "min_ms": 0.00077,
+        "max_ms": 0.00088
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 1,
+        "matched": 1,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.2d",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.000335,
+        "iqr_ms": 0.000024999999999999957,
+        "min_ms": 0.00031,
+        "max_ms": 0.00057
+      },
+      "eval_traces_count": 1,
+      "eval_total_points": 1,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00048,
+        "iqr_ms": 0.000027500000000000018,
+        "min_ms": 0.00047,
+        "max_ms": 0.00054
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 1,
+        "matched": 1,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.2e",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "5",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.001155,
+        "iqr_ms": 0.00017500000000000024,
+        "min_ms": 0.00107,
+        "max_ms": 0.00207
+      },
+      "eval_traces_count": 2,
+      "eval_total_points": 5,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.0045000000000000005,
+        "iqr_ms": 0.0001774999999999997,
+        "min_ms": 0.00436,
+        "max_ms": 0.00473
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 5,
+        "matched": 5,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.3a-disj",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00116,
+        "iqr_ms": 0.00030000000000000014,
+        "min_ms": 0.00108,
+        "max_ms": 0.00173
+      },
+      "eval_traces_count": 1,
+      "eval_total_points": 1,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.006915,
+        "iqr_ms": 0.00013250000000000067,
+        "min_ms": 0.00676,
+        "max_ms": 0.00737
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 1,
+        "matched": 1,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.3a-root7",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.000155,
+        "iqr_ms": 0.000020000000000000025,
+        "min_ms": 0.00014,
+        "max_ms": 0.00028
+      },
+      "eval_traces_count": 1,
+      "eval_total_points": 1,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.000315,
+        "iqr_ms": 0.000010000000000000026,
+        "min_ms": 0.0003,
+        "max_ms": 0.00035
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 1,
+        "matched": 1,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.3b-sat",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.000605,
+        "iqr_ms": 0.00013499999999999992,
+        "min_ms": 0.00058,
+        "max_ms": 0.00109
+      },
+      "eval_traces_count": 1,
+      "eval_total_points": 1,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.0115,
+        "iqr_ms": 0.00043249999999999886,
+        "min_ms": 0.0112,
+        "max_ms": 0.01263
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 1,
+        "matched": 1,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.3b-unsat",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00065,
+        "iqr_ms": 0.00005499999999999993,
+        "min_ms": 0.00064,
+        "max_ms": 0.00098
+      },
+      "eval_traces_count": 1,
+      "eval_total_points": 1,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.01049,
+        "iqr_ms": 0.0004574999999999996,
+        "min_ms": 0.01029,
+        "max_ms": 0.01142
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 1,
+        "matched": 1,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.3b-neg",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "5",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00079,
+        "iqr_ms": 0.00010999999999999996,
+        "min_ms": 0.000769,
+        "max_ms": 0.00109
+      },
+      "eval_traces_count": 2,
+      "eval_total_points": 5,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.006835,
+        "iqr_ms": 0.00016000000000000042,
+        "min_ms": 0.00668,
+        "max_ms": 0.00739
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 5,
+        "matched": 5,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.3c-pos",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00017,
+        "iqr_ms": 0.000022499999999999978,
+        "min_ms": 0.00016,
+        "max_ms": 0.00027
+      },
+      "eval_traces_count": 2,
+      "eval_total_points": 2,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.000625,
+        "iqr_ms": 0.000017500000000000046,
+        "min_ms": 0.00061,
+        "max_ms": 0.00105
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 2,
+        "matched": 2,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.3c-neg",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00026,
+        "iqr_ms": 0.0001875,
+        "min_ms": 0.00023,
+        "max_ms": 0.00121
+      },
+      "eval_traces_count": 1,
+      "eval_total_points": 1,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00052,
+        "iqr_ms": 0.000019999999999999944,
+        "min_ms": 0.0005,
+        "max_ms": 0.00059
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 1,
+        "matched": 1,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.3d",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "0",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00134,
+        "iqr_ms": 0.00022250000000000004,
+        "min_ms": 0.00121,
+        "max_ms": 0.00235
+      },
+      "eval_traces_count": 2,
+      "eval_total_points": 2,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.00099,
+        "iqr_ms": 0.00003749999999999999,
+        "min_ms": 0.00096,
+        "max_ms": 0.00125
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 2,
+        "matched": 2,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    },
+    {
+      "policy_id": "P3.3e",
+      "family": "P3",
+      "compile_count": 1,
+      "recompile_count": 0,
+      "runtime_smt_calls": 0,
+      "past_only": true,
+      "event_guarded_adom": true,
+      "past_horizon": "2",
+      "future_horizon": "0",
+      "compile_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.0016450000000000002,
+        "iqr_ms": 0.0002474999999999999,
+        "min_ms": 0.00145,
+        "max_ms": 0.00812
+      },
+      "eval_traces_count": 2,
+      "eval_total_points": 4,
+      "eval_stats": {
+        "warmup_runs": 3,
+        "timed_runs": 10,
+        "median_ms": 0.008764999999999998,
+        "iqr_ms": 0.0003024999999999972,
+        "min_ms": 0.00863,
+        "max_ms": 0.00968
+      },
+      "expected_verdict_mismatches": 0,
+      "z3_summary": {
+        "total_queries": 4,
+        "matched": 4,
+        "false_positives": 0,
+        "false_negatives": 0,
+        "z3_unknown": 0,
+        "z3_timeout": 0
+      }
+    }
+  ],
+  "claim1_total_eval_points": 94,
+  "claim1_total_mismatches": 0,
+  "claim2_micro_z3": {
+    "total_queries": 94,
+    "matched": 94,
+    "false_positives": 0,
+    "false_negatives": 0,
+    "z3_unknown": 0,
+    "z3_timeout": 0
+  },
+  "claim2_random_core_z3": {
+    "total_queries": 366,
+    "matched": 366,
+    "false_positives": 0,
+    "false_negatives": 0,
+    "z3_unknown": 0,
+    "z3_timeout": 0
+  },
+  "claim2_random_helly_z3": {
+    "total_queries": 120,
+    "matched": 120,
+    "false_positives": 0,
+    "false_negatives": 0,
+    "z3_unknown": 0,
+    "z3_timeout": 0
+  },
+  "claim2_combined_z3": {
+    "total_queries": 580,
+    "matched": 580,
+    "false_positives": 0,
+    "false_negatives": 0,
+    "z3_unknown": 0,
+    "z3_timeout": 0
+  },
+  "claim2_dogwood_upstream": {
+    "enabled": true,
+    "cases": [
+      {
+        "id": "P1.1-upstream",
+        "description": "Pinned multi-principal Auth -> Tool ordering with cross-tenant Bob isolation",
+        "partition_enabled": true,
+        "steps_checked": 3,
+        "matched": 3,
+        "mismatches": 0
+      },
+      {
+        "id": "P1.2-upstream",
+        "description": "Unpinned i128 sum clamp and (amount) vs (amount, tp) dedup counts",
+        "partition_enabled": false,
+        "steps_checked": 5,
+        "matched": 5,
+        "mismatches": 0
+      },
+      {
+        "id": "P1.3-upstream",
+        "description": "tau-bench retail confirmation, GetOrder response, and 02.5 == 2.50 decimal canonicalization",
+        "partition_enabled": false,
+        "steps_checked": 4,
+        "matched": 4,
+        "mismatches": 0
+      },
+      {
+        "id": "P1.4-upstream",
+        "description": "Partitioned ABA intra-partition tp==1 and Nonconforming pre-mutation rejection",
+        "partition_enabled": true,
+        "steps_checked": 5,
+        "matched": 5,
+        "mismatches": 0
+      }
+    ],
+    "total_checks": 17,
+    "total_matched": 17,
+    "total_mismatches": 0
+  },
+  "cli_checks": [
+    {
+      "check_name": "eval-dogwood:P1.1:traces/micro/p1_1_pos_alice.jsonl:adapter",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_1_pinned_tool_ordering.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_1_pos_alice.jsonl --eval-mode adapter --json --partition",
+      "passed": true,
+      "detail": "matched 2 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.1:traces/micro/p1_1_pos_alice.jsonl:bool",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_1_pinned_tool_ordering.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_1_pos_alice.jsonl --eval-mode bool --json --partition",
+      "passed": true,
+      "detail": "matched 2 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.1:traces/micro/p1_1_pos_alice.jsonl:rows",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_1_pinned_tool_ordering.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_1_pos_alice.jsonl --eval-mode rows --json --partition",
+      "passed": true,
+      "detail": "matched 2 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.1:traces/micro/p1_1_cross_tenant_bob.jsonl:adapter",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_1_pinned_tool_ordering.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_1_cross_tenant_bob.jsonl --eval-mode adapter --json --partition",
+      "passed": true,
+      "detail": "matched 2 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.1:traces/micro/p1_1_cross_tenant_bob.jsonl:bool",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_1_pinned_tool_ordering.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_1_cross_tenant_bob.jsonl --eval-mode bool --json --partition",
+      "passed": true,
+      "detail": "matched 2 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.1:traces/micro/p1_1_cross_tenant_bob.jsonl:rows",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_1_pinned_tool_ordering.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_1_cross_tenant_bob.jsonl --eval-mode rows --json --partition",
+      "passed": true,
+      "detail": "matched 2 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.2:traces/micro/p1_2_dedup_and_i128_sum.jsonl:adapter",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_2_unpinned_spending_cap.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_2_dedup_and_i128_sum.jsonl --eval-mode adapter --json",
+      "passed": true,
+      "detail": "matched 4 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.2:traces/micro/p1_2_dedup_and_i128_sum.jsonl:bool",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_2_unpinned_spending_cap.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_2_dedup_and_i128_sum.jsonl --eval-mode bool --json",
+      "passed": true,
+      "detail": "matched 4 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.2:traces/micro/p1_2_dedup_and_i128_sum.jsonl:rows",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_2_unpinned_spending_cap.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_2_dedup_and_i128_sum.jsonl --eval-mode rows --json",
+      "passed": true,
+      "detail": "matched 4 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.3:traces/micro/p1_3_taubench_ok.jsonl:adapter",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_3_taubench_tool_safety.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_3_taubench_ok.jsonl --eval-mode adapter --json --partition",
+      "passed": true,
+      "detail": "matched 3 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.3:traces/micro/p1_3_taubench_ok.jsonl:bool",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_3_taubench_tool_safety.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_3_taubench_ok.jsonl --eval-mode bool --json --partition",
+      "passed": true,
+      "detail": "matched 3 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.3:traces/micro/p1_3_taubench_ok.jsonl:rows",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_3_taubench_tool_safety.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_3_taubench_ok.jsonl --eval-mode rows --json --partition",
+      "passed": true,
+      "detail": "matched 3 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.3:traces/micro/p1_3_taubench_null_unresolved.jsonl:adapter",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_3_taubench_tool_safety.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_3_taubench_null_unresolved.jsonl --eval-mode adapter --json --partition",
+      "passed": true,
+      "detail": "matched 3 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.3:traces/micro/p1_3_taubench_null_unresolved.jsonl:bool",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_3_taubench_tool_safety.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_3_taubench_null_unresolved.jsonl --eval-mode bool --json --partition",
+      "passed": true,
+      "detail": "matched 3 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.3:traces/micro/p1_3_taubench_null_unresolved.jsonl:rows",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_3_taubench_tool_safety.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_3_taubench_null_unresolved.jsonl --eval-mode rows --json --partition",
+      "passed": true,
+      "detail": "matched 3 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.4:traces/micro/p1_4_aba_isolation.jsonl:adapter",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_4_partitioned_multitenant.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_4_aba_isolation.jsonl --eval-mode adapter --json --partition",
+      "passed": true,
+      "detail": "matched 2 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.4:traces/micro/p1_4_aba_isolation.jsonl:bool",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_4_partitioned_multitenant.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_4_aba_isolation.jsonl --eval-mode bool --json --partition",
+      "passed": true,
+      "detail": "matched 2 leaves"
+    },
+    {
+      "check_name": "eval-dogwood:P1.4:traces/micro/p1_4_aba_isolation.jsonl:rows",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_4_partitioned_multitenant.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_4_aba_isolation.jsonl --eval-mode rows --json --partition",
+      "passed": true,
+      "detail": "matched 2 leaves"
+    },
+    {
+      "check_name": "eval-dogwood-reject:P1.4",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_4_partitioned_multitenant.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_4_out_of_order_reject.jsonl --partition",
+      "passed": true,
+      "detail": "rejected with Nonconforming"
+    },
+    {
+      "check_name": "check-policy:P2.1a",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_1_simultaneous_ties_future.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P2.1a",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_1_simultaneous_ties_future.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_1_tie_single.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_1_tie_appended.json --json",
+      "passed": true,
+      "detail": "2 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P2.1b",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_1_simultaneous_ties_next.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P2.1b",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_1_simultaneous_ties_next.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_1_tie_single.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_1_tie_appended.json --json",
+      "passed": true,
+      "detail": "2 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P2.1c",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_1_simultaneous_ties_past.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P2.1c",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_1_simultaneous_ties_past.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_1_tie_single.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_1_tie_appended.json --json",
+      "passed": true,
+      "detail": "2 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P2.2",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_2_delayed_since.json --json",
+      "passed": true,
+      "detail": "valid=true (4, 0)"
+    },
+    {
+      "check_name": "eval-core:P2.2",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_2_delayed_since.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_2_delayed_since.jsonl --json",
+      "passed": true,
+      "detail": "1 micro trace(s) matched"
+    },
+    {
+      "check_name": "eval-temporal:P2.2:merge",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_2_delayed_temporal.jsonl --op since --interval {\"left\":1,\"right\":4,\"left_open\":true,\"right_open\":false} --mode merge --json",
+      "passed": true,
+      "detail": "parity ok"
+    },
+    {
+      "check_name": "eval-temporal:P2.2:bsearch",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_2_delayed_temporal.jsonl --op since --interval {\"left\":1,\"right\":4,\"left_open\":true,\"right_open\":false} --mode bsearch --json",
+      "passed": true,
+      "detail": "parity ok"
+    },
+    {
+      "check_name": "eval-temporal:P2.2:since-queue",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_2_delayed_temporal.jsonl --op since --interval {\"left\":1,\"right\":4,\"left_open\":true,\"right_open\":false} --mode since-queue --json",
+      "passed": true,
+      "detail": "parity ok"
+    },
+    {
+      "check_name": "eval-temporal:P2.2:cuda-sim-bsearch",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_2_delayed_temporal.jsonl --op since --interval {\"left\":1,\"right\":4,\"left_open\":true,\"right_open\":false} --mode cuda-sim-bsearch --json",
+      "passed": true,
+      "detail": "parity ok"
+    },
+    {
+      "check_name": "eval-temporal:P2.2:cuda-sim-merge",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_2_delayed_temporal.jsonl --op since --interval {\"left\":1,\"right\":4,\"left_open\":true,\"right_open\":false} --mode cuda-sim-merge --json",
+      "passed": true,
+      "detail": "parity ok"
+    },
+    {
+      "check_name": "eval-temporal:P2.2:single-anchor-reject",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_2_delayed_temporal.jsonl --op since --interval {\"left\":1,\"right\":4,\"left_open\":true,\"right_open\":false} --mode single-anchor",
+      "passed": true,
+      "detail": "rejected 0 not in I cleanly"
+    },
+    {
+      "check_name": "check-policy:P2.3",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_3_near_overflow_window.json --json",
+      "passed": true,
+      "detail": "valid=true (10, 0)"
+    },
+    {
+      "check_name": "eval-core:P2.3",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_3_near_overflow_window.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_3_extreme_i128.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_3_mixed_primes.jsonl --json",
+      "passed": true,
+      "detail": "2 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy-reject:P2.4a",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_4a_err_non_affine.json --json",
+      "passed": true,
+      "detail": "rejected with NonAffineProduct"
+    },
+    {
+      "check_name": "check-policy-reject:P2.4b",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_4b_err_malformed_interval.json --json",
+      "passed": true,
+      "detail": "rejected with MalformedInterval"
+    },
+    {
+      "check_name": "check-policy-reject:P2.4c",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_4c_err_unbounded_horizon.json --json",
+      "passed": true,
+      "detail": "rejected with UnboundedHorizon"
+    },
+    {
+      "check_name": "check-policy-reject:P2.4d",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_4d_err_unguarded_adom.json --json",
+      "passed": true,
+      "detail": "rejected with UnguardedAdom"
+    },
+    {
+      "check_name": "check-policy:P3.1a",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_1_tier1_equality_subst.json --json",
+      "passed": true,
+      "detail": "valid=true (5, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.1a",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_1_tier1_equality_subst.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_1_pos.jsonl --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_1_neg.jsonl --json",
+      "passed": true,
+      "detail": "2 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.1b",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_1b_tier1_zero_coeff_unsat.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.1b",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_1b_tier1_zero_coeff_unsat.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3_unit_empty.json --json",
+      "passed": true,
+      "detail": "1 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.2a",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_2_calibration_offset.json --json",
+      "passed": true,
+      "detail": "valid=true (5, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.2a",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_2_calibration_offset.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_2_unseen_singleton.jsonl --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_2_unseen_midpoint_ok.jsonl --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_2_unsat_spread.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_2_empty_window.json --json",
+      "passed": true,
+      "detail": "4 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.2b-unsat",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_2b_excluded_singleton.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.2b-unsat",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_2b_excluded_singleton.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3_unit_empty.json --json",
+      "passed": true,
+      "detail": "1 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.2b-sat",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_2b_singleton_not_excluded.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.2b-sat",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_2b_singleton_not_excluded.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3_unit_empty.json --json",
+      "passed": true,
+      "detail": "1 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.2c",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_2c_open_irrational_interval.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.2c",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_2c_open_irrational_interval.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3_unit_empty.json --json",
+      "passed": true,
+      "detail": "1 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.2d",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_2d_strict_tie_break.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.2d",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_2d_strict_tie_break.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3_unit_empty.json --json",
+      "passed": true,
+      "detail": "1 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.2e",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_2e_guard_collapse_window.json --json",
+      "passed": true,
+      "detail": "valid=true (5, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.2e",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_2e_guard_collapse_window.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_2e_guard_triggered.jsonl --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_2e_guard_absent.jsonl --json",
+      "passed": true,
+      "detail": "2 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.3a-disj",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3a_tier3_disj_neg.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.3a-disj",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3a_tier3_disj_neg.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3_unit_empty.json --json",
+      "passed": true,
+      "detail": "1 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.3a-root7",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3a_exact_root_7.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.3a-root7",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3a_exact_root_7.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3_unit_empty.json --json",
+      "passed": true,
+      "detail": "1 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.3b-sat",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3b_tier3_nested_elim.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.3b-sat",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3b_tier3_nested_elim.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3_unit_empty.json --json",
+      "passed": true,
+      "detail": "1 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.3b-unsat",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3b_nested_unsat.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.3b-unsat",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3b_nested_unsat.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3_unit_empty.json --json",
+      "passed": true,
+      "detail": "1 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.3b-neg",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3b_negated_exists.json --json",
+      "passed": true,
+      "detail": "valid=true (5, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.3b-neg",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3b_negated_exists.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_1_pos.jsonl --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_1_neg.jsonl --json",
+      "passed": true,
+      "detail": "2 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.3c-pos",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3c_tier3_relational_pos.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.3c-pos",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3c_tier3_relational_pos.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3c_rel_7.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3_unit_empty.json --json",
+      "passed": true,
+      "detail": "2 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.3c-neg",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3c_tier3_relational_neg.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.3c-neg",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3c_tier3_relational_neg.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3c_rel_0.json --json",
+      "passed": true,
+      "detail": "1 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.3d",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3d_parametric_exadom.json --json",
+      "passed": true,
+      "detail": "valid=true (0, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.3d",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3d_parametric_exadom.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3d_param_7.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3d_param_0.json --json",
+      "passed": true,
+      "detail": "2 micro trace(s) matched"
+    },
+    {
+      "check_name": "check-policy:P3.3e",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv check-policy --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3e_since_shared_witness.json --json",
+      "passed": true,
+      "detail": "valid=true (2, 0)"
+    },
+    {
+      "check_name": "eval-core:P3.3e",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p3_3e_since_shared_witness.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3e_since_split_trap.jsonl --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p3_3e_since_shared_ok.jsonl --json",
+      "passed": true,
+      "detail": "2 micro trace(s) matched"
+    },
+    {
+      "check_name": "reject-empty:core",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-core --policy /home/heyang-li/research/Rv/benchmarks/policies/p2_1_simultaneous_ties_past.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/empty_core.json",
+      "passed": true,
+      "detail": "cleanly rejected `non-empty`"
+    },
+    {
+      "check_name": "reject-empty:temporal",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/empty_temporal.json --op since --interval {\"left\":0,\"right\":1} --mode merge",
+      "passed": true,
+      "detail": "cleanly rejected `at least one`"
+    },
+    {
+      "check_name": "eval-temporal:ties-since:merge",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_1_temporal_ties.jsonl --op since --interval {\"left\":0,\"right\":1} --mode merge --json",
+      "passed": true,
+      "detail": "all 6 modes agree"
+    },
+    {
+      "check_name": "eval-temporal:ties-since:bsearch",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_1_temporal_ties.jsonl --op since --interval {\"left\":0,\"right\":1} --mode bsearch --json",
+      "passed": true,
+      "detail": "all 6 modes agree"
+    },
+    {
+      "check_name": "eval-temporal:ties-since:since-queue",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_1_temporal_ties.jsonl --op since --interval {\"left\":0,\"right\":1} --mode since-queue --json",
+      "passed": true,
+      "detail": "all 6 modes agree"
+    },
+    {
+      "check_name": "eval-temporal:ties-since:single-anchor",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_1_temporal_ties.jsonl --op since --interval {\"left\":0,\"right\":1} --mode single-anchor --json",
+      "passed": true,
+      "detail": "all 6 modes agree"
+    },
+    {
+      "check_name": "eval-temporal:ties-since:cuda-sim-bsearch",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_1_temporal_ties.jsonl --op since --interval {\"left\":0,\"right\":1} --mode cuda-sim-bsearch --json",
+      "passed": true,
+      "detail": "all 6 modes agree"
+    },
+    {
+      "check_name": "eval-temporal:ties-since:cuda-sim-merge",
+      "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_1_temporal_ties.jsonl --op since --interval {\"left\":0,\"right\":1} --mode cuda-sim-merge --json",
+      "passed": true,
+      "detail": "all 6 modes agree"
+    }
+  ],
+  "all_passed": true
+}

@@ -1,0 +1,936 @@
+{
+  "suite_version": "0.1.0",
+  "date": "2026-12-05",
+  "policies": [
+    {
+      "id": "P1.1",
+      "family": "P1",
+      "engine": "dogwood",
+      "policy_path": "policies/p1_1_pinned_tool_ordering.json",
+      "description": "Pinned tool-call ordering (formerly 60s + previous 30s) across principals without cross-tenant interference",
+      "expected_static_check": {
+        "valid": true,
+        "safe_fragment": true
+      },
+      "required_event_schema": "dogwood:pinned.dwschema (callerPrincipal entity)",
+      "pinned_oracle_classification": "crv-dogwood (adapter/bool/rows) + upstream InMemoryTemporalEngine",
+      "counterexample_refs": [
+        "[M-11]",
+        "[C-4]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p1_1_pos_alice.jsonl",
+          "partition": true,
+          "expected_leaf_verdicts": {
+            "auth_formerly_60s": true,
+            "auth_previous_30s": true
+          }
+        },
+        {
+          "trace_path": "traces/micro/p1_1_cross_tenant_bob.jsonl",
+          "partition": true,
+          "expected_leaf_verdicts": {
+            "auth_formerly_60s": false,
+            "auth_previous_30s": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "P1.2",
+      "family": "P1",
+      "engine": "dogwood",
+      "policy_path": "policies/p1_2_unpinned_spending_cap.json",
+      "description": "Unpinned spending cap with i128 sum clamp, (amount) vs (amount, tp) projection dedup, and 0-ary tp(t)",
+      "expected_static_check": {
+        "valid": true,
+        "safe_fragment": true
+      },
+      "required_event_schema": "dogwood:unpinned.dwschema",
+      "pinned_oracle_classification": "crv-dogwood (adapter/bool/rows) + upstream InMemoryTemporalEngine",
+      "counterexample_refs": [
+        "[M-8]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p1_2_dedup_and_i128_sum.jsonl",
+          "partition": false,
+          "expected_leaf_verdicts": {
+            "sum_with_tp_le_limit": true,
+            "count_dedup_amount_only_eq_1": true,
+            "count_dedup_amount_tp_eq_2": true,
+            "exists_tp_nonempty": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "P1.3",
+      "family": "P1",
+      "engine": "dogwood",
+      "policy_path": "policies/p1_3_taubench_tool_safety.json",
+      "description": "tau-bench retail refund workflow with 4-digit Cedar decimal canonicalization, Null stripping, and unresolved !=",
+      "expected_static_check": {
+        "valid": true,
+        "safe_fragment": true
+      },
+      "required_event_schema": "dogwood:tau-bench retail schema (sessionId)",
+      "pinned_oracle_classification": "crv-dogwood (adapter/bool/rows) + upstream InMemoryTemporalEngine",
+      "counterexample_refs": [
+        "[M-9]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p1_3_taubench_ok.jsonl",
+          "partition": true,
+          "expected_leaf_verdicts": {
+            "order_confirmed_and_decimal_match": true,
+            "unresolved_ne_must_be_false": false,
+            "null_field_rejected_by_wildcard": false
+          }
+        },
+        {
+          "trace_path": "traces/micro/p1_3_taubench_null_unresolved.jsonl",
+          "partition": true,
+          "expected_leaf_verdicts": {
+            "order_confirmed_and_decimal_match": false,
+            "unresolved_ne_must_be_false": false,
+            "null_field_rejected_by_wildcard": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "P1.4",
+      "family": "P1",
+      "engine": "dogwood",
+      "policy_path": "policies/p1_4_partitioned_multitenant.json",
+      "description": "Partitioned multi-tenant isolation, intra-partition tp=1 numbering, and atomic out-of-order rejection",
+      "expected_static_check": {
+        "valid": true,
+        "safe_fragment": true
+      },
+      "required_event_schema": "dogwood:partitioned callerPrincipal",
+      "pinned_oracle_classification": "crv-dogwood (adapter/bool/rows) + upstream InMemoryTemporalEngine",
+      "counterexample_refs": [
+        "[M-11]",
+        "[M-12]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p1_4_aba_isolation.jsonl",
+          "partition": true,
+          "expected_leaf_verdicts": {
+            "intra_partition_prev_auth": true,
+            "intra_partition_tp_eq_1": true
+          }
+        },
+        {
+          "trace_path": "traces/micro/p1_4_out_of_order_reject.jsonl",
+          "partition": true,
+          "expected_error": "Nonconforming"
+        }
+      ]
+    },
+    {
+      "id": "P2.1a",
+      "family": "P2",
+      "engine": "core",
+      "policy_path": "policies/p2_1_simultaneous_ties_future.json",
+      "description": "Simultaneous-event tie Eventually_[0,0] R showing Delta+=0 future tie flip vs PastOnly",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": false,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:R()",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[C-1]",
+        "[M-4]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p2_1_tie_single.json",
+          "expected_verdicts": [
+            false
+          ]
+        },
+        {
+          "trace_path": "traces/micro/p2_1_tie_appended.json",
+          "expected_verdicts": [
+            true,
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P2.1b",
+      "family": "P2",
+      "engine": "core",
+      "policy_path": "policies/p2_1_simultaneous_ties_next.json",
+      "description": "Simultaneous-event tie Next_[0,0] R confirming index-ordered future tie",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": false,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:R()",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[C-1]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p2_1_tie_single.json",
+          "expected_verdicts": [
+            false
+          ]
+        },
+        {
+          "trace_path": "traces/micro/p2_1_tie_appended.json",
+          "expected_verdicts": [
+            true,
+            false
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P2.1c",
+      "family": "P2",
+      "engine": "core",
+      "policy_path": "policies/p2_1_simultaneous_ties_past.json",
+      "description": "PastOnly Once_[0,0] R confirming prefix invariance at index 0 across same-timestamp append",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:R()",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[C-1]",
+        "[m-1]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p2_1_tie_single.json",
+          "expected_verdicts": [
+            false
+          ]
+        },
+        {
+          "trace_path": "traces/micro/p2_1_tie_appended.json",
+          "expected_verdicts": [
+            false,
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P2.2",
+      "family": "P2",
+      "engine": "core",
+      "policy_path": "policies/p2_2_delayed_since.json",
+      "description": "Positive lower bound Since_(1,4](A, B) with 0 not in I (requires SinceQueue, rejects SingleAnchor)",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "4",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:A(), B()",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan + crv-parallel (SinceQueue/MergeRank/BSearch) + crv-cuda CpuSim",
+      "counterexample_refs": [
+        "[M-5]",
+        "[M-6]"
+      ],
+      "temporal_interval": {
+        "left": 1,
+        "right": 4,
+        "left_open": true,
+        "right_open": false
+      },
+      "temporal_trace_path": "traces/micro/p2_2_delayed_temporal.jsonl",
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p2_2_delayed_since.jsonl",
+          "expected_verdicts": [
+            false,
+            false,
+            true,
+            true,
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P2.3",
+      "family": "P2",
+      "engine": "core",
+      "policy_path": "policies/p2_3_near_overflow_window.json",
+      "description": "Near-i128::MAX timestamp window and mixed prime denominators",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "10",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:R(x)",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-10]",
+        "[M-16]",
+        "[M-4]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p2_3_extreme_i128.json",
+          "expected_verdicts": [
+            true,
+            true,
+            false
+          ]
+        },
+        {
+          "trace_path": "traces/micro/p2_3_mixed_primes.jsonl",
+          "expected_verdicts": [
+            true,
+            true,
+            true,
+            true,
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P2.4a",
+      "family": "P2",
+      "engine": "core_error",
+      "policy_path": "policies/p2_4a_err_non_affine.json",
+      "description": "Compile-time rejection: non-affine variable product z*z = 2",
+      "expected_static_check": {
+        "valid": false,
+        "error_kind": "NonAffineProduct"
+      },
+      "required_event_schema": "none (compile error)",
+      "pinned_oracle_classification": "crv-core::compile_lra Err + crv check-policy exit 2",
+      "counterexample_refs": [
+        "[M-3]",
+        "[M-1]"
+      ],
+      "micro_traces": []
+    },
+    {
+      "id": "P2.4b",
+      "family": "P2",
+      "engine": "core_error",
+      "policy_path": "policies/p2_4b_err_malformed_interval.json",
+      "description": "Compile-time rejection: negative interval [-1, -1]",
+      "expected_static_check": {
+        "valid": false,
+        "error_kind": "MalformedInterval"
+      },
+      "required_event_schema": "none (compile error)",
+      "pinned_oracle_classification": "crv-core::compile_lra Err + crv check-policy exit 2",
+      "counterexample_refs": [
+        "[M-4]"
+      ],
+      "micro_traces": []
+    },
+    {
+      "id": "P2.4c",
+      "family": "P2",
+      "engine": "core_error",
+      "policy_path": "policies/p2_4c_err_unbounded_horizon.json",
+      "description": "Compile-time rejection: unbounded future horizon [0, inf)",
+      "expected_static_check": {
+        "valid": false,
+        "error_kind": "UnboundedHorizon"
+      },
+      "required_event_schema": "none (compile error)",
+      "pinned_oracle_classification": "crv-core::compile_lra Err + crv check-policy exit 2",
+      "counterexample_refs": [
+        "[M-4]"
+      ],
+      "micro_traces": []
+    },
+    {
+      "id": "P2.4d",
+      "family": "P2",
+      "engine": "core_error",
+      "policy_path": "policies/p2_4d_err_unguarded_adom.json",
+      "description": "Compile-time rejection: unguarded active domain disjunction ExAdom(R(y) || y=7)",
+      "expected_static_check": {
+        "valid": false,
+        "error_kind": "UnguardedAdom"
+      },
+      "required_event_schema": "none (compile error)",
+      "pinned_oracle_classification": "crv-core::compile_lra Err + crv check-policy exit 2",
+      "counterexample_refs": [
+        "[C-2]"
+      ],
+      "micro_traces": []
+    },
+    {
+      "id": "P3.1a",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_1_tier1_equality_subst.json",
+      "description": "Tier 1 equality witness 2z = x with 0*z = 0 guard inside Once_[0,5]",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "5",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:M(x)",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[C-3]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_1_pos.jsonl",
+          "expected_verdicts": [
+            true,
+            true,
+            false
+          ]
+        },
+        {
+          "trace_path": "traces/micro/p3_1_neg.jsonl",
+          "expected_verdicts": [
+            false,
+            false
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.1b",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_1b_tier1_zero_coeff_unsat.json",
+      "description": "Tier 1 zero-coefficient guard collapse 0*z = 1",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:any",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-6]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_3_unit_empty.json",
+          "expected_verdicts": [
+            false
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.2a",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_2_calibration_offset.json",
+      "description": "Core milestone additive calibration offset: exists c in R. forall (x,y) in window. |y-x-c| <= 1/4",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "5",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:M(x, y)",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[C-3]",
+        "[M-7]",
+        "[M-17]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_2_unseen_singleton.jsonl",
+          "expected_verdicts": [
+            true,
+            true,
+            false
+          ]
+        },
+        {
+          "trace_path": "traces/micro/p3_2_unseen_midpoint_ok.jsonl",
+          "expected_verdicts": [
+            true,
+            true
+          ]
+        },
+        {
+          "trace_path": "traces/micro/p3_2_unsat_spread.json",
+          "expected_verdicts": [
+            true,
+            false
+          ]
+        },
+        {
+          "trace_path": "traces/micro/p3_2_empty_window.json",
+          "expected_verdicts": [
+            true,
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.2b-unsat",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_2b_excluded_singleton.json",
+      "description": "Tier 2 closed singleton excluded: c >= 5 && c <= 5 && c != 5",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:any",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-7]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_3_unit_empty.json",
+          "expected_verdicts": [
+            false
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.2b-sat",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_2b_singleton_not_excluded.json",
+      "description": "Tier 2 closed singleton non-excluded: c >= 5 && c <= 5 && c != 4",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:any",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-7]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_3_unit_empty.json",
+          "expected_verdicts": [
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.2c",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_2c_open_irrational_interval.json",
+      "description": "Tier 2 open interval containing sqrt(2): c > 7/5 && c < 3/2 && c != 29/20",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:any",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[C-3]",
+        "[M-7]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_3_unit_empty.json",
+          "expected_verdicts": [
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.2d",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_2d_strict_tie_break.json",
+      "description": "Tier 2 strictness tie-breaking: c > 1 && c <= 1",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:any",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-7]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_3_unit_empty.json",
+          "expected_verdicts": [
+            false
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.2e",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_2e_guard_collapse_window.json",
+      "description": "Independent guard collapse 0*c = 1 inside Once_[0,5] window",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "5",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:Bad(x)",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-6]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_2e_guard_triggered.jsonl",
+          "expected_verdicts": [
+            false,
+            false,
+            true
+          ]
+        },
+        {
+          "trace_path": "traces/micro/p3_2e_guard_absent.jsonl",
+          "expected_verdicts": [
+            true,
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.3a-disj",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_3a_tier3_disj_neg.json",
+      "description": "Tier 3 SortedCell disjunction/negation over real variable",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:any",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-14]",
+        "[C-5]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_3_unit_empty.json",
+          "expected_verdicts": [
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.3a-root7",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_3a_exact_root_7.json",
+      "description": "Exact root singleton inclusion check ExR(z = 7)",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:any",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[C-5]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_3_unit_empty.json",
+          "expected_verdicts": [
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.3b-sat",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_3b_tier3_nested_elim.json",
+      "description": "Nested real quantifier elimination ExR(ExR(y = x && y = 4 - x))",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:any",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-1]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_3_unit_empty.json",
+          "expected_verdicts": [
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.3b-unsat",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_3b_nested_unsat.json",
+      "description": "Nested parallel inconsistent elimination ExR(ExR(y = x && y = x + 1))",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:any",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-1]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_3_unit_empty.json",
+          "expected_verdicts": [
+            false
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.3b-neg",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_3b_negated_exists.json",
+      "description": "Negated quantifier scoping check Neg(ExR(Once_[0,5](ExAdom(M(y) && x = y))))",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "5",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:M(y)",
+      "pinned_oracle_classification": "Z3 LRA (non-hoisted negated exists) + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-2]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_1_pos.jsonl",
+          "expected_verdicts": [
+            false,
+            false,
+            true
+          ]
+        },
+        {
+          "trace_path": "traces/micro/p3_1_neg.jsonl",
+          "expected_verdicts": [
+            true,
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.3c-pos",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_3c_tier3_relational_pos.json",
+      "description": "Relational instantiation ExR(R(z))",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:R(z)",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-1]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_3c_rel_7.json",
+          "expected_verdicts": [
+            true
+          ]
+        },
+        {
+          "trace_path": "traces/micro/p3_3_unit_empty.json",
+          "expected_verdicts": [
+            false
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.3c-neg",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_3c_tier3_relational_neg.json",
+      "description": "Negated relational instantiation ExR(!R(z))",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:R(z)",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-1]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_3c_rel_0.json",
+          "expected_verdicts": [
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.3d",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_3d_parametric_exadom.json",
+      "description": "Parametric linear instantiation under ExAdom: ExAdom(P(y) && ExR(y*z > 1))",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "0",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:P(y)",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-1]",
+        "[M-15]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_3d_param_7.json",
+          "expected_verdicts": [
+            true
+          ]
+        },
+        {
+          "trace_path": "traces/micro/p3_3d_param_0.json",
+          "expected_verdicts": [
+            false
+          ]
+        }
+      ]
+    },
+    {
+      "id": "P3.3e",
+      "family": "P3",
+      "engine": "core",
+      "policy_path": "policies/p3_3e_since_shared_witness.json",
+      "description": "Shared real witness across Since arms (forbids invalid scope splitting)",
+      "expected_static_check": {
+        "valid": true,
+        "past_only": true,
+        "event_guarded_adom": true,
+        "past_horizon": "2",
+        "future_horizon": "0"
+      },
+      "required_event_schema": "core:A(x), B(y)",
+      "pinned_oracle_classification": "Z3 LRA + crv-core::eval_plan",
+      "counterexample_refs": [
+        "[M-2]"
+      ],
+      "micro_traces": [
+        {
+          "trace_path": "traces/micro/p3_3e_since_split_trap.jsonl",
+          "expected_verdicts": [
+            true,
+            false
+          ]
+        },
+        {
+          "trace_path": "traces/micro/p3_3e_since_shared_ok.jsonl",
+          "expected_verdicts": [
+            true,
+            true
+          ]
+        }
+      ]
+    }
+  ],
+  "negative_trace_rejections": [
+    {
+      "engine": "core",
+      "trace_path": "traces/micro/empty_core.json",
+      "expected_error_substr": "non-empty"
+    },
+    {
+      "engine": "temporal",
+      "trace_path": "traces/micro/empty_temporal.json",
+      "expected_error_substr": "at least one"
+    }
+  ]
+}

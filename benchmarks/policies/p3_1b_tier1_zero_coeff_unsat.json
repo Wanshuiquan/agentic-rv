@@ -1,0 +1,37 @@
+{
+  "kind": "ex_r",
+  "inner": {
+    "kind": "conj",
+    "lhs": {
+      "kind": "atom",
+      "op": "eq",
+      "lhs": {
+        "kind": "mul",
+        "lhs": {
+          "kind": "const",
+          "value": 0
+        },
+        "rhs": {
+          "kind": "var",
+          "id": 0
+        }
+      },
+      "rhs": {
+        "kind": "const",
+        "value": 1
+      }
+    },
+    "rhs": {
+      "kind": "atom",
+      "op": "eq",
+      "lhs": {
+        "kind": "var",
+        "id": 0
+      },
+      "rhs": {
+        "kind": "const",
+        "value": 5
+      }
+    }
+  }
+}

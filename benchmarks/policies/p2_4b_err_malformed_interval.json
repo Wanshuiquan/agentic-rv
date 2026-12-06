@@ -1,0 +1,14 @@
+{
+  "kind": "once",
+  "interval": {
+    "left": -1,
+    "right": -1,
+    "left_open": false,
+    "right_open": false
+  },
+  "inner": {
+    "kind": "rel",
+    "rel": "P",
+    "args": []
+  }
+}

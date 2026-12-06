@@ -1,0 +1,2 @@
+{"ts": 10, "identity": {"namespace": ["App", "Action"], "action": "Auth", "kind": "request"}, "fields": [["callerPrincipal", {"type": "entity", "ty": "App::User", "id": "alice"}]]}
+{"ts": 20, "identity": {"namespace": ["App", "Action"], "action": "Tool", "kind": "request"}, "fields": [["callerPrincipal", {"type": "entity", "ty": "App::User", "id": "bob"}]], "context_values": [[["callerPrincipal"], {"type": "entity", "ty": "App::User", "id": "bob"}]]}

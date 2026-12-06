@@ -1,0 +1,19 @@
+{
+  "kind": "since",
+  "interval": {
+    "left": 1,
+    "right": 4,
+    "left_open": true,
+    "right_open": false
+  },
+  "lhs": {
+    "kind": "rel",
+    "rel": "A",
+    "args": []
+  },
+  "rhs": {
+    "kind": "rel",
+    "rel": "B",
+    "args": []
+  }
+}

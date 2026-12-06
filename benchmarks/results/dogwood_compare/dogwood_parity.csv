@@ -1,0 +1,6 @@
+# provenance: {"timestamp_utc":"2026-12-05T22:46:38Z","git_commit":"424b82d0dcd5a12f6d66a5b3fb81583f3ac1f722","git_dirty":true,"rustc_version":"rustc 1.100.1 (20ddd0171 2026-11-25)","verus_version":"Verus Version: 0.2026.09.20.aef82ed","lean_toolchain":"leanprover/lean4:v4.36.0","z3_version":"Z3 version 4.17.0 - 64 bit","cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","cpu_logical_cores":32,"host_ram_kib":32760216,"gpu_device":"none (CpuSimBackend)","rayon_num_threads_env":"unset (per-run pool)","prng_seed":20261205,"profile":"dogwood_compare","cli_invocations":["/home/heyang-li/research/Rv/crv-rust/target/release/crv-bench dogwood-compare --repo-root /home/heyang-li/research/Rv --out-dir /home/heyang-li/research/Rv/benchmarks/results/dogwood_compare --seed 20261205"]}
+id,partition_enabled,steps_checked,in_memory_vs_local_matched,in_memory_vs_crv_matched,local_incremental_leaves,all_matched
+P1.1-pinned,true,3,3,3,2,true
+P1.2-unpinned-agg,false,5,5,5,1,true
+P1.3-retail,false,4,4,4,2,true
+P1.4-since-boundary,false,9,9,9,2,true
