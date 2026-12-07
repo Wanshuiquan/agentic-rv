@@ -1,6 +1,6 @@
 name = "crvLean"
 version = "0.1.0"
-defaultTargets = ["EventSequence", "Logic", "CrvBase", "CrvBlock1", "CrvBlock2", "CrvBlock3", "CrvBlock4", "CrvAudit"]
+defaultTargets = ["EventSequence", "Logic", "CrvBase", "CrvBlock1", "CrvBlock2", "CrvBlock3", "CrvBlock4", "CrvBlock5", "CrvAudit"]
 
 [[require]]
 name = "mathlib"
@@ -31,6 +31,10 @@ globs = ["CrvBlock3.*"]
 [[lean_lib]]
 name = "CrvBlock4"
 globs = ["CrvBlock4.*"]
+
+[[lean_lib]]
+name = "CrvBlock5"
+globs = ["CrvBlock5.*"]
 
 [[lean_lib]]
 name = "CrvAudit"

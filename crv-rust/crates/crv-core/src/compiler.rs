@@ -22,23 +22,72 @@ pub enum ConstAffineExpr {
 }
 
 impl ConstAffineExpr {
+    fn add_s(a: Self, b: Self) -> Self {
+        match (a, b) {
+            (ConstAffineExpr::Const(x), ConstAffineExpr::Const(y)) => {
+                ConstAffineExpr::Const(x.add(&y))
+            }
+            (ConstAffineExpr::Const(x), e) if x.is_zero() => e,
+            (e, ConstAffineExpr::Const(y)) if y.is_zero() => e,
+            (a, b) => ConstAffineExpr::Add(Box::new(a), Box::new(b)),
+        }
+    }
+
+    fn sub_s(a: Self, b: Self) -> Self {
+        match (a, b) {
+            (ConstAffineExpr::Const(x), ConstAffineExpr::Const(y)) => {
+                ConstAffineExpr::Const(x.sub(&y))
+            }
+            (e, ConstAffineExpr::Const(y)) if y.is_zero() => e,
+            (ConstAffineExpr::Const(x), b) if x.is_zero() => {
+                Self::smul_s(ExactRat::from_i64(-1), b)
+            }
+            (a, b) => ConstAffineExpr::Sub(Box::new(a), Box::new(b)),
+        }
+    }
+
+    fn smul_s(q: ExactRat, a: Self) -> Self {
+        if q.is_zero() {
+            return ConstAffineExpr::Const(ExactRat::zero());
+        }
+        if q.eq_rat(&ExactRat::one()) {
+            return a;
+        }
+        match a {
+            ConstAffineExpr::Const(x) => ConstAffineExpr::Const(q.mul(&x)),
+            ConstAffineExpr::Smul(d, inner) => Self::smul_s(q.mul(&d), *inner),
+            other => ConstAffineExpr::Smul(q, Box::new(other)),
+        }
+    }
+
+    /// Evaluates strictly ground expressions; returns `None` if any `Var(_)` occurs.
+    pub fn try_eval_const(&self) -> Option<ExactRat> {
+        match self {
+            ConstAffineExpr::Const(q) => Some(q.clone()),
+            ConstAffineExpr::Var(_) => None,
+            ConstAffineExpr::Add(a, b) => Some(a.try_eval_const()?.add(&b.try_eval_const()?)),
+            ConstAffineExpr::Sub(a, b) => Some(a.try_eval_const()?.sub(&b.try_eval_const()?)),
+            ConstAffineExpr::Smul(q, a) => {
+                if q.is_zero() {
+                    Some(ExactRat::zero())
+                } else {
+                    Some(q.mul(&a.try_eval_const()?))
+                }
+            }
+        }
+    }
+
     pub fn from_poly(p: &Poly) -> Option<Self> {
         match p {
             Poly::Const(q) => Some(ConstAffineExpr::Const(q.clone())),
             Poly::Var(v) => Some(ConstAffineExpr::Var(*v)),
-            Poly::Add(a, b) => Some(ConstAffineExpr::Add(
-                Box::new(Self::from_poly(a)?),
-                Box::new(Self::from_poly(b)?),
-            )),
-            Poly::Sub(a, b) => Some(ConstAffineExpr::Sub(
-                Box::new(Self::from_poly(a)?),
-                Box::new(Self::from_poly(b)?),
-            )),
+            Poly::Add(a, b) => Some(Self::add_s(Self::from_poly(a)?, Self::from_poly(b)?)),
+            Poly::Sub(a, b) => Some(Self::sub_s(Self::from_poly(a)?, Self::from_poly(b)?)),
             Poly::Mul(a, b) => {
                 if let Some(q) = a.poly_constant() {
-                    Some(ConstAffineExpr::Smul(q, Box::new(Self::from_poly(b)?)))
+                    Some(Self::smul_s(q, Self::from_poly(b)?))
                 } else if let Some(q) = b.poly_constant() {
-                    Some(ConstAffineExpr::Smul(q, Box::new(Self::from_poly(a)?)))
+                    Some(Self::smul_s(q, Self::from_poly(a)?))
                 } else {
                     None
                 }
@@ -62,13 +111,9 @@ impl ConstAffineExpr {
             ConstAffineExpr::Const(q) => ConstAffineExpr::Const(q.clone()),
             ConstAffineExpr::Var(0) => z.clone(),
             ConstAffineExpr::Var(k) => ConstAffineExpr::Var(*k - 1),
-            ConstAffineExpr::Add(a, b) => {
-                ConstAffineExpr::Add(Box::new(a.subst_zero(z)), Box::new(b.subst_zero(z)))
-            }
-            ConstAffineExpr::Sub(a, b) => {
-                ConstAffineExpr::Sub(Box::new(a.subst_zero(z)), Box::new(b.subst_zero(z)))
-            }
-            ConstAffineExpr::Smul(q, a) => ConstAffineExpr::Smul(q.clone(), Box::new(a.subst_zero(z))),
+            ConstAffineExpr::Add(a, b) => Self::add_s(a.subst_zero(z), b.subst_zero(z)),
+            ConstAffineExpr::Sub(a, b) => Self::sub_s(a.subst_zero(z), b.subst_zero(z)),
+            ConstAffineExpr::Smul(q, a) => Self::smul_s(q.clone(), a.subst_zero(z)),
         }
     }
 
@@ -81,25 +126,16 @@ impl ConstAffineExpr {
             ConstAffineExpr::Add(a, b) => {
                 let (ca, ra) = a.split_zero();
                 let (cb, rb) = b.split_zero();
-                (
-                    ca.add(&cb),
-                    ConstAffineExpr::Add(Box::new(ra), Box::new(rb)),
-                )
+                (ca.add(&cb), Self::add_s(ra, rb))
             }
             ConstAffineExpr::Sub(a, b) => {
                 let (ca, ra) = a.split_zero();
                 let (cb, rb) = b.split_zero();
-                (
-                    ca.sub(&cb),
-                    ConstAffineExpr::Sub(Box::new(ra), Box::new(rb)),
-                )
+                (ca.sub(&cb), Self::sub_s(ra, rb))
             }
             ConstAffineExpr::Smul(q, a) => {
                 let (c, r) = a.split_zero();
-                (
-                    q.mul(&c),
-                    ConstAffineExpr::Smul(q.clone(), Box::new(r)),
-                )
+                (q.mul(&c), Self::smul_s(q.clone(), r))
             }
         }
     }
@@ -112,6 +148,17 @@ pub struct ConstAffineAtom {
     pub rhs: ConstAffineExpr,
 }
 
+fn cmp_op_neg(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Eq => CmpOp::Ne,
+        CmpOp::Ne => CmpOp::Eq,
+        CmpOp::Lt => CmpOp::Ge,
+        CmpOp::Le => CmpOp::Gt,
+        CmpOp::Gt => CmpOp::Le,
+        CmpOp::Ge => CmpOp::Lt,
+    }
+}
+
 impl ConstAffineAtom {
     pub fn from_arith_atom(a: &ArithAtom) -> Option<Self> {
         Some(Self {
@@ -119,6 +166,13 @@ impl ConstAffineAtom {
             lhs: ConstAffineExpr::from_poly(&a.lhs)?,
             rhs: ConstAffineExpr::from_poly(&a.rhs)?,
         })
+    }
+
+    pub fn try_eval_const(&self) -> Option<bool> {
+        Some(
+            self.op
+                .eval_rat(&self.lhs.try_eval_const()?, &self.rhs.try_eval_const()?),
+        )
     }
 
     pub fn eval_rat(&self, env: &[ExactRat]) -> bool {
@@ -142,10 +196,7 @@ impl ConstAffineAtom {
             None
         } else {
             let inv = ExactRat::one().div_checked(&coeff)?;
-            Some(ConstAffineExpr::Smul(
-                inv,
-                Box::new(ConstAffineExpr::Sub(Box::new(ry), Box::new(rx))),
-            ))
+            Some(ConstAffineExpr::smul_s(inv, ConstAffineExpr::sub_s(ry, rx)))
         }
     }
 
@@ -169,6 +220,430 @@ pub enum QFLinearFormula {
     Disj(Box<QFLinearFormula>, Box<QFLinearFormula>),
 }
 
+fn qf_neg(p: QFLinearFormula) -> QFLinearFormula {
+    match p.as_const_bool() {
+        Some(b) => QFLinearFormula::from_bool(!b),
+        None => match p {
+            QFLinearFormula::Neg(inner) => *inner,
+            other => QFLinearFormula::Neg(Box::new(other)),
+        },
+    }
+}
+
+fn qf_conj(p: QFLinearFormula, q: QFLinearFormula) -> QFLinearFormula {
+    match p.as_const_bool() {
+        Some(false) => return QFLinearFormula::falsum(),
+        Some(true) => {
+            return match q.as_const_bool() {
+                Some(b) => QFLinearFormula::from_bool(b),
+                None => q,
+            };
+        }
+        None => {}
+    }
+    match q.as_const_bool() {
+        Some(false) => QFLinearFormula::falsum(),
+        Some(true) => p,
+        None => QFLinearFormula::Conj(Box::new(p), Box::new(q)),
+    }
+}
+
+fn qf_disj(p: QFLinearFormula, q: QFLinearFormula) -> QFLinearFormula {
+    match p.as_const_bool() {
+        Some(true) => return QFLinearFormula::verum(),
+        Some(false) => {
+            return match q.as_const_bool() {
+                Some(b) => QFLinearFormula::from_bool(b),
+                None => q,
+            };
+        }
+        None => {}
+    }
+    match q.as_const_bool() {
+        Some(true) => QFLinearFormula::verum(),
+        Some(false) => p,
+        None => QFLinearFormula::Disj(Box::new(p), Box::new(q)),
+    }
+}
+
+fn reduce_balanced<T, F>(mut items: Vec<T>, combine: F) -> T
+where
+    F: Fn(T, T) -> T,
+{
+    while items.len() > 1 {
+        let mut next = Vec::with_capacity(items.len().div_ceil(2));
+        let mut it = items.into_iter();
+        while let Some(a) = it.next() {
+            if let Some(b) = it.next() {
+                next.push(combine(a, b));
+            } else {
+                next.push(a);
+            }
+        }
+        items = next;
+    }
+    items.pop().expect("non-empty items")
+}
+
+#[derive(Debug, Clone)]
+enum LraNormNNF {
+    Const(bool),
+    Free(ConstAffineAtom),
+    Unit {
+        op: CmpOp,
+        bound: ConstAffineExpr,
+    },
+    Conj {
+        lhs: Box<LraNormNNF>,
+        rhs: Box<LraNormNNF>,
+        has_unit: bool,
+    },
+    Disj {
+        lhs: Box<LraNormNNF>,
+        rhs: Box<LraNormNNF>,
+        has_unit: bool,
+    },
+}
+
+impl LraNormNNF {
+    fn has_unit(&self) -> bool {
+        match self {
+            LraNormNNF::Const(_) | LraNormNNF::Free(_) => false,
+            LraNormNNF::Unit { .. } => true,
+            LraNormNNF::Conj { has_unit, .. } | LraNormNNF::Disj { has_unit, .. } => *has_unit,
+        }
+    }
+
+    fn conj(lhs: Self, rhs: Self) -> Self {
+        match (lhs, rhs) {
+            (LraNormNNF::Const(false), _) | (_, LraNormNNF::Const(false)) => {
+                LraNormNNF::Const(false)
+            }
+            (LraNormNNF::Const(true), q) | (q, LraNormNNF::Const(true)) => q,
+            (l, r) => {
+                let has_unit = l.has_unit() || r.has_unit();
+                LraNormNNF::Conj {
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                    has_unit,
+                }
+            }
+        }
+    }
+
+    fn disj(lhs: Self, rhs: Self) -> Self {
+        match (lhs, rhs) {
+            (LraNormNNF::Const(true), _) | (_, LraNormNNF::Const(true)) => LraNormNNF::Const(true),
+            (LraNormNNF::Const(false), q) | (q, LraNormNNF::Const(false)) => q,
+            (l, r) => {
+                let has_unit = l.has_unit() || r.has_unit();
+                LraNormNNF::Disj {
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                    has_unit,
+                }
+            }
+        }
+    }
+
+    fn norm_atom(pos: bool, a: &ConstAffineAtom) -> Self {
+        let eff_op = if pos { a.op } else { cmp_op_neg(a.op) };
+        let (ax, rx) = a.lhs.split_zero();
+        let (ay, ry) = a.rhs.split_zero();
+        let coeff = ax.sub(&ay);
+        if coeff.is_zero() {
+            let fa = ConstAffineAtom {
+                op: eff_op,
+                lhs: rx,
+                rhs: ry,
+            };
+            if let Some(b) = fa.try_eval_const() {
+                LraNormNNF::Const(b)
+            } else {
+                LraNormNNF::Free(fa)
+            }
+        } else {
+            let theta = if coeff.is_positive() {
+                eff_op
+            } else {
+                eff_op.rev()
+            };
+            let inv = ExactRat::one()
+                .div_checked(&coeff)
+                .expect("non-zero coefficient has exact reciprocal");
+            let bound = ConstAffineExpr::smul_s(inv, ConstAffineExpr::sub_s(ry, rx));
+            LraNormNNF::Unit { op: theta, bound }
+        }
+    }
+
+    fn from_qf(f: &QFLinearFormula, pos: bool) -> Self {
+        match f {
+            QFLinearFormula::Atom(a) => Self::norm_atom(pos, a),
+            QFLinearFormula::Neg(p) => Self::from_qf(p, !pos),
+            QFLinearFormula::Conj(p, q) => {
+                if pos {
+                    Self::conj(Self::from_qf(p, true), Self::from_qf(q, true))
+                } else {
+                    Self::disj(Self::from_qf(p, false), Self::from_qf(q, false))
+                }
+            }
+            QFLinearFormula::Disj(p, q) => {
+                if pos {
+                    Self::disj(Self::from_qf(p, true), Self::from_qf(q, true))
+                } else {
+                    Self::conj(Self::from_qf(p, false), Self::from_qf(q, false))
+                }
+            }
+        }
+    }
+
+    fn to_free_qf(&self) -> QFLinearFormula {
+        match self {
+            LraNormNNF::Const(b) => QFLinearFormula::from_bool(*b),
+            LraNormNNF::Free(a) => QFLinearFormula::Atom(a.clone()),
+            LraNormNNF::Conj { lhs, rhs, .. } => qf_conj(lhs.to_free_qf(), rhs.to_free_qf()),
+            LraNormNNF::Disj { lhs, rhs, .. } => qf_disj(lhs.to_free_qf(), rhs.to_free_qf()),
+            LraNormNNF::Unit { .. } => unreachable!("to_free_qf called on Unit node"),
+        }
+    }
+
+    fn collect_conj_spine(self, out: &mut Vec<LraNormNNF>) {
+        match self {
+            LraNormNNF::Conj { lhs, rhs, .. } => {
+                lhs.collect_conj_spine(out);
+                rhs.collect_conj_spine(out);
+            }
+            other => out.push(other),
+        }
+    }
+
+    /// Collect deduplicated `(exact, after)` lower-obstacle virtual terms separately by tag.
+    fn collect_candidates(
+        &self,
+        exact_out: &mut Vec<ConstAffineExpr>,
+        after_out: &mut Vec<ConstAffineExpr>,
+    ) {
+        match self {
+            LraNormNNF::Const(_) | LraNormNNF::Free(_) => {}
+            LraNormNNF::Unit { op, bound } => match op {
+                CmpOp::Eq | CmpOp::Ge => {
+                    if !exact_out.contains(bound) {
+                        exact_out.push(bound.clone());
+                    }
+                }
+                CmpOp::Gt | CmpOp::Ne => {
+                    if !after_out.contains(bound) {
+                        after_out.push(bound.clone());
+                    }
+                }
+                CmpOp::Lt | CmpOp::Le => {}
+            },
+            LraNormNNF::Conj { lhs, rhs, .. } | LraNormNNF::Disj { lhs, rhs, .. } => {
+                lhs.collect_candidates(exact_out, after_out);
+                rhs.collect_candidates(exact_out, after_out);
+            }
+        }
+    }
+
+    fn vsubst_neg_inf(&self) -> QFLinearFormula {
+        match self {
+            LraNormNNF::Const(b) => QFLinearFormula::from_bool(*b),
+            LraNormNNF::Free(a) => QFLinearFormula::Atom(a.clone()),
+            LraNormNNF::Unit { op, .. } => match op {
+                CmpOp::Lt | CmpOp::Le | CmpOp::Ne => QFLinearFormula::verum(),
+                CmpOp::Gt | CmpOp::Ge | CmpOp::Eq => QFLinearFormula::falsum(),
+            },
+            LraNormNNF::Conj { lhs, rhs, .. } => {
+                let lp = lhs.vsubst_neg_inf();
+                if lp.as_const_bool() == Some(false) {
+                    QFLinearFormula::falsum()
+                } else {
+                    qf_conj(lp, rhs.vsubst_neg_inf())
+                }
+            }
+            LraNormNNF::Disj { lhs, rhs, .. } => {
+                let lp = lhs.vsubst_neg_inf();
+                if lp.as_const_bool() == Some(true) {
+                    QFLinearFormula::verum()
+                } else {
+                    qf_disj(lp, rhs.vsubst_neg_inf())
+                }
+            }
+        }
+    }
+
+    fn vsubst_exact(&self, b: &ConstAffineExpr) -> QFLinearFormula {
+        match self {
+            LraNormNNF::Const(v) => QFLinearFormula::from_bool(*v),
+            LraNormNNF::Free(a) => QFLinearFormula::Atom(a.clone()),
+            LraNormNNF::Unit { op, bound } => {
+                let a = ConstAffineAtom {
+                    op: *op,
+                    lhs: b.clone(),
+                    rhs: bound.clone(),
+                };
+                if let Some(res) = a.try_eval_const() {
+                    QFLinearFormula::from_bool(res)
+                } else {
+                    QFLinearFormula::Atom(a)
+                }
+            }
+            LraNormNNF::Conj { lhs, rhs, .. } => {
+                let lp = lhs.vsubst_exact(b);
+                if lp.as_const_bool() == Some(false) {
+                    QFLinearFormula::falsum()
+                } else {
+                    qf_conj(lp, rhs.vsubst_exact(b))
+                }
+            }
+            LraNormNNF::Disj { lhs, rhs, .. } => {
+                let lp = lhs.vsubst_exact(b);
+                if lp.as_const_bool() == Some(true) {
+                    QFLinearFormula::verum()
+                } else {
+                    qf_disj(lp, rhs.vsubst_exact(b))
+                }
+            }
+        }
+    }
+
+    fn vsubst_after(&self, b: &ConstAffineExpr) -> QFLinearFormula {
+        match self {
+            LraNormNNF::Const(v) => QFLinearFormula::from_bool(*v),
+            LraNormNNF::Free(a) => QFLinearFormula::Atom(a.clone()),
+            LraNormNNF::Unit { op, bound } => match op {
+                CmpOp::Eq => QFLinearFormula::falsum(),
+                CmpOp::Ne => QFLinearFormula::verum(),
+                CmpOp::Lt | CmpOp::Le => {
+                    let a = ConstAffineAtom {
+                        op: CmpOp::Lt,
+                        lhs: b.clone(),
+                        rhs: bound.clone(),
+                    };
+                    if let Some(res) = a.try_eval_const() {
+                        QFLinearFormula::from_bool(res)
+                    } else {
+                        QFLinearFormula::Atom(a)
+                    }
+                }
+                CmpOp::Gt | CmpOp::Ge => {
+                    let a = ConstAffineAtom {
+                        op: CmpOp::Ge,
+                        lhs: b.clone(),
+                        rhs: bound.clone(),
+                    };
+                    if let Some(res) = a.try_eval_const() {
+                        QFLinearFormula::from_bool(res)
+                    } else {
+                        QFLinearFormula::Atom(a)
+                    }
+                }
+            },
+            LraNormNNF::Conj { lhs, rhs, .. } => {
+                let lp = lhs.vsubst_after(b);
+                if lp.as_const_bool() == Some(false) {
+                    QFLinearFormula::falsum()
+                } else {
+                    qf_conj(lp, rhs.vsubst_after(b))
+                }
+            }
+            LraNormNNF::Disj { lhs, rhs, .. } => {
+                let lp = lhs.vsubst_after(b);
+                if lp.as_const_bool() == Some(true) {
+                    QFLinearFormula::verum()
+                } else {
+                    qf_disj(lp, rhs.vsubst_after(b))
+                }
+            }
+        }
+    }
+}
+
+fn elim_lra_core(core: &LraNormNNF) -> QFLinearFormula {
+    if !core.has_unit() {
+        return core.to_free_qf();
+    }
+    let mut exact_terms = Vec::new();
+    let mut after_terms = Vec::new();
+    core.collect_candidates(&mut exact_terms, &mut after_terms);
+
+    let mut disjuncts = Vec::with_capacity(1 + exact_terms.len() + after_terms.len());
+    let neg_inf_res = core.vsubst_neg_inf();
+    match neg_inf_res.as_const_bool() {
+        Some(true) => return QFLinearFormula::verum(),
+        Some(false) => {}
+        None => disjuncts.push(neg_inf_res),
+    }
+    for t in &exact_terms {
+        let sub = core.vsubst_exact(t);
+        match sub.as_const_bool() {
+            Some(true) => return QFLinearFormula::verum(),
+            Some(false) => {}
+            None => disjuncts.push(sub),
+        }
+    }
+    for t in &after_terms {
+        let sub = core.vsubst_after(t);
+        match sub.as_const_bool() {
+            Some(true) => return QFLinearFormula::verum(),
+            Some(false) => {}
+            None => disjuncts.push(sub),
+        }
+    }
+    or_all(disjuncts)
+}
+
+fn elim_lra_norm(node: LraNormNNF) -> QFLinearFormula {
+    match node {
+        LraNormNNF::Const(b) => QFLinearFormula::from_bool(b),
+        LraNormNNF::Free(a) => QFLinearFormula::Atom(a),
+        LraNormNNF::Disj { lhs, rhs, .. } => {
+            let ep = elim_lra_norm(*lhs);
+            if ep.as_const_bool() == Some(true) {
+                return QFLinearFormula::verum();
+            }
+            qf_disj(ep, elim_lra_norm(*rhs))
+        }
+        LraNormNNF::Conj { .. } => {
+            let mut factors = Vec::new();
+            node.collect_conj_spine(&mut factors);
+            let mut free_qfs = Vec::new();
+            let mut dep_factors = Vec::new();
+            for f in factors {
+                if !f.has_unit() {
+                    let qf = f.to_free_qf();
+                    match qf.as_const_bool() {
+                        Some(false) => return QFLinearFormula::falsum(),
+                        Some(true) => {}
+                        None => free_qfs.push(qf),
+                    }
+                } else {
+                    dep_factors.push(f);
+                }
+            }
+            let free_guard = and_all(free_qfs);
+            if free_guard.as_const_bool() == Some(false) {
+                return QFLinearFormula::falsum();
+            }
+            if dep_factors.is_empty() {
+                return free_guard;
+            }
+            let dep_elim = if dep_factors.len() == 1 {
+                let only = dep_factors.pop().unwrap();
+                match only {
+                    d @ LraNormNNF::Disj { .. } => elim_lra_norm(d),
+                    other => elim_lra_core(&other),
+                }
+            } else {
+                let core = reduce_balanced(dep_factors, LraNormNNF::conj);
+                elim_lra_core(&core)
+            };
+            qf_conj(free_guard, dep_elim)
+        }
+        unit @ LraNormNNF::Unit { .. } => elim_lra_core(&unit),
+    }
+}
+
 impl QFLinearFormula {
     pub fn verum() -> Self {
         QFLinearFormula::Atom(ConstAffineAtom {
@@ -186,6 +661,37 @@ impl QFLinearFormula {
         })
     }
 
+    fn from_bool(b: bool) -> Self {
+        if b {
+            Self::verum()
+        } else {
+            Self::falsum()
+        }
+    }
+
+    pub fn as_const_bool(&self) -> Option<bool> {
+        match self {
+            QFLinearFormula::Atom(a) => a.try_eval_const(),
+            QFLinearFormula::Neg(p) => Some(!p.as_const_bool()?),
+            QFLinearFormula::Conj(p, q) => match p.as_const_bool() {
+                Some(false) => Some(false),
+                Some(true) => q.as_const_bool(),
+                None => match q.as_const_bool() {
+                    Some(false) => Some(false),
+                    _ => None,
+                },
+            },
+            QFLinearFormula::Disj(p, q) => match p.as_const_bool() {
+                Some(true) => Some(true),
+                Some(false) => q.as_const_bool(),
+                None => match q.as_const_bool() {
+                    Some(true) => Some(true),
+                    _ => None,
+                },
+            },
+        }
+    }
+
     pub fn eval_rat(&self, env: &[ExactRat]) -> bool {
         match self {
             QFLinearFormula::Atom(a) => a.eval_rat(env),
@@ -197,16 +703,31 @@ impl QFLinearFormula {
 
     pub fn subst_zero(&self, z: &ConstAffineExpr) -> Self {
         match self {
-            QFLinearFormula::Atom(a) => QFLinearFormula::Atom(a.subst_zero(z)),
-            QFLinearFormula::Neg(p) => QFLinearFormula::Neg(Box::new(p.subst_zero(z))),
-            QFLinearFormula::Conj(p, q) => QFLinearFormula::Conj(
-                Box::new(p.subst_zero(z)),
-                Box::new(q.subst_zero(z)),
-            ),
-            QFLinearFormula::Disj(p, q) => QFLinearFormula::Disj(
-                Box::new(p.subst_zero(z)),
-                Box::new(q.subst_zero(z)),
-            ),
+            QFLinearFormula::Atom(a) => {
+                let s = a.subst_zero(z);
+                if let Some(b) = s.try_eval_const() {
+                    QFLinearFormula::from_bool(b)
+                } else {
+                    QFLinearFormula::Atom(s)
+                }
+            }
+            QFLinearFormula::Neg(p) => qf_neg(p.subst_zero(z)),
+            QFLinearFormula::Conj(p, q) => {
+                let ps = p.subst_zero(z);
+                if ps.as_const_bool() == Some(false) {
+                    QFLinearFormula::falsum()
+                } else {
+                    qf_conj(ps, q.subst_zero(z))
+                }
+            }
+            QFLinearFormula::Disj(p, q) => {
+                let ps = p.subst_zero(z);
+                if ps.as_const_bool() == Some(true) {
+                    QFLinearFormula::verum()
+                } else {
+                    qf_disj(ps, q.subst_zero(z))
+                }
+            }
         }
     }
 
@@ -233,32 +754,11 @@ impl QFLinearFormula {
         }
     }
 
-    /// Symbolic quantifier elimination of variable `0` (`CRV.QFLinearFormula.symbolicElim1`).
+    /// Symbolic quantifier elimination of variable `0` (`CRV.QFLinearFormula.symbolicElim1`)
+    /// using One-Sided NNF Loos–Weispfenning Virtual Substitution (`-∞`, `exact(b)`, `after(b)`),
+    /// current-binder conjunction spine factoring, and balanced boolean reduction (zero midpoints).
     pub fn symbolic_elim_1(&self) -> Self {
-        let bs = self.boundaries();
-        if bs.is_empty() {
-            return self.subst_zero(&ConstAffineExpr::Const(ExactRat::zero()));
-        }
-        let one = ConstAffineExpr::Const(ExactRat::one());
-        let half = ExactRat::new(1, 2);
-        let mut sample_exprs: Vec<ConstAffineExpr> = Vec::new();
-        for r in &bs {
-            sample_exprs.push(r.clone());
-            sample_exprs.push(ConstAffineExpr::Sub(Box::new(r.clone()), Box::new(one.clone())));
-            sample_exprs.push(ConstAffineExpr::Add(Box::new(r.clone()), Box::new(one.clone())));
-        }
-        for i in 0..bs.len() {
-            for j in (i + 1)..bs.len() {
-                sample_exprs.push(ConstAffineExpr::Smul(
-                    half.clone(),
-                    Box::new(ConstAffineExpr::Add(
-                        Box::new(bs[i].clone()),
-                        Box::new(bs[j].clone()),
-                    )),
-                ));
-            }
-        }
-        or_all(sample_exprs.into_iter().map(|s| self.subst_zero(&s)))
+        elim_lra_norm(LraNormNNF::from_qf(self, true))
     }
 
     /// Eliminate `n` nested real existential quantifiers (`CRV.QFLinearFormula.symbolicElimMany`).
@@ -287,25 +787,35 @@ impl QFLinearFormula {
 }
 
 pub fn or_all<I: IntoIterator<Item = QFLinearFormula>>(it: I) -> QFLinearFormula {
-    let mut acc: Option<QFLinearFormula> = None;
+    let mut items = Vec::new();
     for f in it {
-        acc = Some(match acc {
-            None => f,
-            Some(prev) => QFLinearFormula::Disj(Box::new(prev), Box::new(f)),
-        });
+        match f.as_const_bool() {
+            Some(true) => return QFLinearFormula::verum(),
+            Some(false) => {}
+            None => items.push(f),
+        }
     }
-    acc.unwrap_or_else(QFLinearFormula::falsum)
+    if items.is_empty() {
+        QFLinearFormula::falsum()
+    } else {
+        reduce_balanced(items, qf_disj)
+    }
 }
 
 pub fn and_all<I: IntoIterator<Item = QFLinearFormula>>(it: I) -> QFLinearFormula {
-    let mut acc: Option<QFLinearFormula> = None;
+    let mut items = Vec::new();
     for f in it {
-        acc = Some(match acc {
-            None => f,
-            Some(prev) => QFLinearFormula::Conj(Box::new(prev), Box::new(f)),
-        });
+        match f.as_const_bool() {
+            Some(false) => return QFLinearFormula::falsum(),
+            Some(true) => {}
+            None => items.push(f),
+        }
     }
-    acc.unwrap_or_else(QFLinearFormula::verum)
+    if items.is_empty() {
+        QFLinearFormula::verum()
+    } else {
+        reduce_balanced(items, qf_conj)
+    }
 }
 
 /// Parametric atom linear in variable `0` after outer variables are instantiated (`ParametricAtom`).

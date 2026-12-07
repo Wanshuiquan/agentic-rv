@@ -4,10 +4,13 @@ use std::time::Instant;
 use crv_core::{ExactRat, Interval};
 use crv_cuda::{
     AdaptiveDispatcher, CpuSimBackend, ExecutionTarget, GpuBoundsMode, GpuTemporalBackend,
-    eval_helly_queries_exact, marshal_helly_batch, marshal_partitioned_trace, marshal_single_trace,
+    HellyEventInput, HellyWindowQuery, eval_helly_queries_exact, marshal_helly_batch,
+    marshal_partitioned_trace, marshal_single_trace,
 };
+use crv_cuda_ffi::{CudaHardwareBackend, cuda_device_name, cuda_hardware_available};
 use crv_parallel::{
-    ScanMode, parallel_partitioned_temporal, parallel_since_with_mode, parallel_until_with_mode,
+    PartitionedTrace, ScanMode, parallel_partitioned_temporal, parallel_since_with_mode,
+    parallel_until_with_mode,
 };
 use serde::Serialize;
 
@@ -111,6 +114,142 @@ fn target_strings(target: ExecutionTarget) -> (&'static str, bool, String) {
         ExecutionTarget::CudaHardware => ("CudaHardware", false, "none".to_string()),
         ExecutionTarget::CpuFallback(r) => ("CpuFallback", true, format!("{r:?}")),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_cuda_partitioned_backend<B: GpuTemporalBackend>(
+    name: &str,
+    execution_target: &str,
+    backend: &B,
+    ptrace: &PartitionedTrace,
+    iv: &Interval,
+    ref_part: &[bool],
+    part_n: usize,
+    k: usize,
+    skew_label: &str,
+    warmup: usize,
+    timed: usize,
+) -> Result<PartitionedCsrRow, String> {
+    for _ in 0..warmup {
+        let (b, ig) = marshal_partitioned_trace(
+            &ptrace.keys,
+            &ptrace.ts,
+            &ptrace.theta,
+            &ptrace.eta,
+            iv,
+        )
+        .map_err(|e| format!("marshal part: {e:?}"))?;
+        let _ = backend.launch_segmented_since(&b, ig);
+    }
+    let mut m_ns = Vec::with_capacity(timed);
+    let mut k_ns = Vec::with_capacity(timed);
+    let mut tot_ns = Vec::with_capacity(timed);
+    let mut last_out = None;
+    for _ in 0..timed {
+        let t0 = Instant::now();
+        let (b, ig) = marshal_partitioned_trace(
+            &ptrace.keys,
+            &ptrace.ts,
+            &ptrace.theta,
+            &ptrace.eta,
+            iv,
+        )
+        .map_err(|e| format!("marshal part: {e:?}"))?;
+        let t1 = Instant::now();
+        let verdicts = backend
+            .launch_segmented_since(&b, ig)
+            .map_err(|e| format!("launch part ({name}): {e:?}"))?;
+        let t2 = Instant::now();
+        m_ns.push((t1 - t0).as_nanos());
+        k_ns.push((t2 - t1).as_nanos());
+        tot_ns.push((t2 - t0).as_nanos());
+        last_out = Some(verdicts);
+    }
+    let tot_s = compute_timing_stats(warmup, &tot_ns);
+    let m_s = compute_timing_stats(warmup, &m_ns);
+    let k_s = compute_timing_stats(warmup, &k_ns);
+    let meps = if tot_s.median_ms > 0.0 {
+        (part_n as f64) / (tot_s.median_ms * 1_000.0)
+    } else {
+        0.0
+    };
+    Ok(PartitionedCsrRow {
+        n: part_n,
+        k_partitions: k,
+        skew: skew_label.to_string(),
+        backend: name.to_string(),
+        execution_target: execution_target.to_string(),
+        timing: tot_s,
+        marshal_median_ms: m_s.median_ms,
+        h2d_ms: None,
+        kernel_median_ms: k_s.median_ms,
+        d2h_ms: None,
+        fallback_triggered: false,
+        fallback_reason: "none".to_string(),
+        throughput_meps: meps,
+        parity_ok: last_out.unwrap() == ref_part,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_cuda_helly_backend<B: GpuTemporalBackend>(
+    execution_target: &str,
+    backend: &B,
+    seg_offsets: &[usize],
+    events: &[HellyEventInput],
+    queries: &[HellyWindowQuery],
+    exact_out: &[(bool, bool)],
+    exact_stats: &TimingStats,
+    closed_cnt: usize,
+    hn: usize,
+    hk: usize,
+    warmup: usize,
+    timed: usize,
+) -> Result<HellyBatchRow, String> {
+    for _ in 0..warmup {
+        let b = marshal_helly_batch(seg_offsets, events, queries)
+            .map_err(|e| format!("marshal helly warmup: {e:?}"))?;
+        let _ = backend
+            .launch_helly_queries(&b)
+            .map_err(|e| format!("launch helly warmup ({execution_target}): {e:?}"))?;
+    }
+    let mut m_ns = Vec::with_capacity(timed);
+    let mut k_ns = Vec::with_capacity(timed);
+    let mut tot_ns = Vec::with_capacity(timed);
+    let mut last_out = None;
+    for _ in 0..timed {
+        let t0 = Instant::now();
+        let b = marshal_helly_batch(seg_offsets, events, queries)
+            .map_err(|e| format!("marshal helly: {e:?}"))?;
+        let t1 = Instant::now();
+        let out = backend
+            .launch_helly_queries(&b)
+            .map_err(|e| format!("launch helly ({execution_target}): {e:?}"))?;
+        let t2 = Instant::now();
+        m_ns.push((t1 - t0).as_nanos());
+        k_ns.push((t2 - t1).as_nanos());
+        tot_ns.push((t2 - t0).as_nanos());
+        last_out = Some(out);
+    }
+    let out = last_out.unwrap();
+    let parity_ok = exact_out == out.as_slice();
+    let tot_s = compute_timing_stats(warmup, &tot_ns);
+    let m_s = compute_timing_stats(warmup, &m_ns);
+    let k_s = compute_timing_stats(warmup, &k_ns);
+    Ok(HellyBatchRow {
+        n: hn,
+        k_partitions: hk,
+        window_events: 16,
+        closed_singleton_count: closed_cnt,
+        closed_singleton_rate: (closed_cnt as f64) / (queries.len().max(1) as f64),
+        exact_timing: exact_stats.clone(),
+        cuda_sim_timing: tot_s,
+        marshal_median_ms: m_s.median_ms,
+        kernel_median_ms: k_s.median_ms,
+        execution_target: execution_target.to_string(),
+        fallback_triggered: false,
+        parity_ok,
+    })
 }
 
 pub fn run_claim3(
@@ -388,70 +527,53 @@ pub fn run_claim3(
                 ("cuda_sim_merge", GpuBoundsMode::MergePath),
             ] {
                 let backend = CpuSimBackend::new(256, gmode);
-                for _ in 0..warmup {
-                    let (b, ig) = marshal_partitioned_trace(
-                        &ptrace.keys,
-                        &ptrace.ts,
-                        &ptrace.theta,
-                        &ptrace.eta,
-                        &iv,
-                    )
-                    .map_err(|e| format!("marshal part: {e:?}"))?;
-                    let _ = backend.launch_segmented_since(&b, ig);
-                }
-                let mut m_ns = Vec::with_capacity(timed);
-                let mut k_ns = Vec::with_capacity(timed);
-                let mut tot_ns = Vec::with_capacity(timed);
-                let mut last_out = None;
-                for _ in 0..timed {
-                    let t0 = Instant::now();
-                    let (b, ig) = marshal_partitioned_trace(
-                        &ptrace.keys,
-                        &ptrace.ts,
-                        &ptrace.theta,
-                        &ptrace.eta,
-                        &iv,
-                    )
-                    .map_err(|e| format!("marshal part: {e:?}"))?;
-                    let t1 = Instant::now();
-                    let verdicts = backend
-                        .launch_segmented_since(&b, ig)
-                        .map_err(|e| format!("launch part: {e:?}"))?;
-                    let t2 = Instant::now();
-                    m_ns.push((t1 - t0).as_nanos());
-                    k_ns.push((t2 - t1).as_nanos());
-                    tot_ns.push((t2 - t0).as_nanos());
-                    last_out = Some(verdicts);
-                }
-                let tot_s = compute_timing_stats(warmup, &tot_ns);
-                let m_s = compute_timing_stats(warmup, &m_ns);
-                let k_s = compute_timing_stats(warmup, &k_ns);
-                let meps = if tot_s.median_ms > 0.0 {
-                    (part_n as f64) / (tot_s.median_ms * 1_000.0)
-                } else {
-                    0.0
+                let mut row = measure_cuda_partitioned_backend(
+                    name,
+                    "CpuSim",
+                    &backend,
+                    &ptrace,
+                    &iv,
+                    &ref_part,
+                    part_n,
+                    k,
+                    skew.label(),
+                    warmup,
+                    timed,
+                )?;
+                row.h2d_ms = Some(0.0);
+                row.d2h_ms = Some(0.0);
+                part_rows.push(row);
+            }
+
+            if cuda_hardware_available() {
+                let hw_label = match cuda_device_name() {
+                    Some(dev) => format!("CudaHardware({dev})"),
+                    None => "CudaHardware".to_string(),
                 };
-                part_rows.push(PartitionedCsrRow {
-                    n: part_n,
-                    k_partitions: k,
-                    skew: skew.label().to_string(),
-                    backend: name.to_string(),
-                    execution_target: "CpuSim".to_string(),
-                    timing: tot_s,
-                    marshal_median_ms: m_s.median_ms,
-                    h2d_ms: Some(0.0),
-                    kernel_median_ms: k_s.median_ms,
-                    d2h_ms: Some(0.0),
-                    fallback_triggered: false,
-                    fallback_reason: "none".to_string(),
-                    throughput_meps: meps,
-                    parity_ok: last_out.unwrap() == ref_part,
-                });
+                for (name, gmode) in [
+                    ("cuda_hw_bsearch", GpuBoundsMode::BinarySearch),
+                    ("cuda_hw_merge", GpuBoundsMode::MergePath),
+                ] {
+                    let backend = CudaHardwareBackend::new(gmode);
+                    part_rows.push(measure_cuda_partitioned_backend(
+                        name,
+                        &hw_label,
+                        &backend,
+                        &ptrace,
+                        &iv,
+                        &ref_part,
+                        part_n,
+                        k,
+                        skew.label(),
+                        warmup,
+                        timed,
+                    )?);
+                }
             }
         }
     }
 
-    // 4. Multi-window Helly evaluation & CpuSim segment-tree parity
+    // 4. Multi-window Helly evaluation, CpuSim & optional CudaHardware segment-tree parity
     let helly_ns: Vec<usize> = if is_full { vec![1_000, 10_000, 100_000] } else { vec![1_000, 10_000] };
     let mut helly_rows = Vec::new();
     for &hn in &helly_ns {
@@ -461,46 +583,44 @@ pub fn run_claim3(
             let (exact_out, exact_stats) = measure_fn(warmup, timed, || {
                 eval_helly_queries_exact(&seg_offsets, &events, &queries).unwrap()
             });
-            let backend = CpuSimBackend::new(256, GpuBoundsMode::BinarySearch);
-            for _ in 0..warmup {
-                let b = marshal_helly_batch(&seg_offsets, &events, &queries).unwrap();
-                let _ = backend.launch_helly_queries(&b).unwrap();
-            }
-            let mut m_ns = Vec::with_capacity(timed);
-            let mut k_ns = Vec::with_capacity(timed);
-            let mut tot_ns = Vec::with_capacity(timed);
-            let mut last_sim = None;
-            for _ in 0..timed {
-                let t0 = Instant::now();
-                let b = marshal_helly_batch(&seg_offsets, &events, &queries).unwrap();
-                let t1 = Instant::now();
-                let out = backend.launch_helly_queries(&b).unwrap();
-                let t2 = Instant::now();
-                m_ns.push((t1 - t0).as_nanos());
-                k_ns.push((t2 - t1).as_nanos());
-                tot_ns.push((t2 - t0).as_nanos());
-                last_sim = Some(out);
-            }
-            let sim_out = last_sim.unwrap();
-            let parity_ok = exact_out == sim_out;
             let closed_cnt = exact_out.iter().filter(|&&(_, sc)| sc).count();
-            let tot_s = compute_timing_stats(warmup, &tot_ns);
-            let m_s = compute_timing_stats(warmup, &m_ns);
-            let k_s = compute_timing_stats(warmup, &k_ns);
-            helly_rows.push(HellyBatchRow {
-                n: hn,
-                k_partitions: hk,
-                window_events: 16,
-                closed_singleton_count: closed_cnt,
-                closed_singleton_rate: (closed_cnt as f64) / (queries.len().max(1) as f64),
-                exact_timing: exact_stats,
-                cuda_sim_timing: tot_s,
-                marshal_median_ms: m_s.median_ms,
-                kernel_median_ms: k_s.median_ms,
-                execution_target: "CpuSim".to_string(),
-                fallback_triggered: false,
-                parity_ok,
-            });
+            let sim_backend = CpuSimBackend::new(256, GpuBoundsMode::BinarySearch);
+            helly_rows.push(measure_cuda_helly_backend(
+                "CpuSim",
+                &sim_backend,
+                &seg_offsets,
+                &events,
+                &queries,
+                &exact_out,
+                &exact_stats,
+                closed_cnt,
+                hn,
+                hk,
+                warmup,
+                timed,
+            )?);
+
+            if cuda_hardware_available() {
+                let hw_label = match cuda_device_name() {
+                    Some(dev) => format!("CudaHardware({dev})"),
+                    None => "CudaHardware".to_string(),
+                };
+                let hw_backend = CudaHardwareBackend::new(GpuBoundsMode::BinarySearch);
+                helly_rows.push(measure_cuda_helly_backend(
+                    &hw_label,
+                    &hw_backend,
+                    &seg_offsets,
+                    &events,
+                    &queries,
+                    &exact_out,
+                    &exact_stats,
+                    closed_cnt,
+                    hn,
+                    hk,
+                    warmup,
+                    timed,
+                )?);
+            }
         }
     }
 

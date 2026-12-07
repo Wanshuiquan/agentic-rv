@@ -10,7 +10,8 @@ use std::fs;
 use std::path::Path;
 
 use crv_core::{CompileError, ExactRat, compile_lra, eval_plan};
-use crv_cuda::{AdaptiveDispatcher, CpuSimBackend, GpuBoundsMode};
+use crv_cuda::{AdaptiveDispatcher, CpuSimBackend, GpuBoundsMode, GpuTemporalBackend};
+use crv_cuda_ffi::CudaHardwareBackend;
 use crv_dogwood::{
     AdapterRejection, TemporalAdapter, certify_safe_fragment, eval_bool, eval_rows,
 };
@@ -64,6 +65,8 @@ pub enum TemporalMode {
     SingleAnchor,
     CudaSimBsearch,
     CudaSimMerge,
+    CudaHwBsearch,
+    CudaHwMerge,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -192,6 +195,20 @@ pub fn eval_core_files(
     })
 }
 
+fn eval_gpu_temporal<B: GpuTemporalBackend>(
+    backend: B,
+    ts: &[ExactRat],
+    theta: &[bool],
+    eta: &[bool],
+    interval: &crv_core::Interval,
+    op: TemporalOp,
+) -> Result<Vec<bool>, String> {
+    let disp = AdaptiveDispatcher::new(backend, 1);
+    disp.eval_single_temporal(ts, theta, eta, interval, op == TemporalOp::Until)
+        .map(|(verdicts, _)| verdicts)
+        .map_err(|e| format!("CUDA backend input error: {e:?}"))
+}
+
 pub fn eval_temporal_file(
     trace_path: &Path,
     op: TemporalOp,
@@ -239,30 +256,38 @@ pub fn eval_temporal_file(
         (TemporalOp::Until, TemporalMode::SinceQueue | TemporalMode::SingleAnchor) => {
             return Err("online queue modes only support `--op since`".to_string());
         }
-        (TemporalOp::Since, TemporalMode::CudaSimBsearch) => {
-            let disp = AdaptiveDispatcher::new(CpuSimBackend::new(256, GpuBoundsMode::BinarySearch), 1);
-            disp.eval_single_temporal(&ts, &theta, &eta, &interval, false)
-                .map_err(|e| format!("CUDA simulator input error: {e:?}"))?
-                .0
-        }
-        (TemporalOp::Until, TemporalMode::CudaSimBsearch) => {
-            let disp = AdaptiveDispatcher::new(CpuSimBackend::new(256, GpuBoundsMode::BinarySearch), 1);
-            disp.eval_single_temporal(&ts, &theta, &eta, &interval, true)
-                .map_err(|e| format!("CUDA simulator input error: {e:?}"))?
-                .0
-        }
-        (TemporalOp::Since, TemporalMode::CudaSimMerge) => {
-            let disp = AdaptiveDispatcher::new(CpuSimBackend::new(256, GpuBoundsMode::MergePath), 1);
-            disp.eval_single_temporal(&ts, &theta, &eta, &interval, false)
-                .map_err(|e| format!("CUDA simulator input error: {e:?}"))?
-                .0
-        }
-        (TemporalOp::Until, TemporalMode::CudaSimMerge) => {
-            let disp = AdaptiveDispatcher::new(CpuSimBackend::new(256, GpuBoundsMode::MergePath), 1);
-            disp.eval_single_temporal(&ts, &theta, &eta, &interval, true)
-                .map_err(|e| format!("CUDA simulator input error: {e:?}"))?
-                .0
-        }
+        (_, TemporalMode::CudaSimBsearch) => eval_gpu_temporal(
+            CpuSimBackend::new(256, GpuBoundsMode::BinarySearch),
+            &ts,
+            &theta,
+            &eta,
+            &interval,
+            op,
+        )?,
+        (_, TemporalMode::CudaSimMerge) => eval_gpu_temporal(
+            CpuSimBackend::new(256, GpuBoundsMode::MergePath),
+            &ts,
+            &theta,
+            &eta,
+            &interval,
+            op,
+        )?,
+        (_, TemporalMode::CudaHwBsearch) => eval_gpu_temporal(
+            CudaHardwareBackend::new(GpuBoundsMode::BinarySearch),
+            &ts,
+            &theta,
+            &eta,
+            &interval,
+            op,
+        )?,
+        (_, TemporalMode::CudaHwMerge) => eval_gpu_temporal(
+            CudaHardwareBackend::new(GpuBoundsMode::MergePath),
+            &ts,
+            &theta,
+            &eta,
+            &interval,
+            op,
+        )?,
     };
 
     let true_count = verdicts.iter().filter(|&&b| b).count();
@@ -279,6 +304,8 @@ pub fn eval_temporal_file(
             TemporalMode::SingleAnchor => "single-anchor".to_string(),
             TemporalMode::CudaSimBsearch => "cuda-sim-bsearch".to_string(),
             TemporalMode::CudaSimMerge => "cuda-sim-merge".to_string(),
+            TemporalMode::CudaHwBsearch => "cuda-hw-bsearch".to_string(),
+            TemporalMode::CudaHwMerge => "cuda-hw-merge".to_string(),
         },
         verdicts,
         true_count,

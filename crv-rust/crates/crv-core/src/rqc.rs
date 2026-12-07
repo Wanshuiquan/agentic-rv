@@ -858,21 +858,27 @@ impl BoolLRA {
         }
     }
 
-    pub fn flatten_conj(&self) -> Option<ConjBounds> {
+    pub fn collect_conj(&self, acc: &mut ConjBounds) -> bool {
         match self {
             BoolLRA::Atom(a) => {
-                let mut cb = ConjBounds::empty_true();
-                cb.push_sign_split(sign_split_bound(&a.a, &a.b, a.op));
-                Some(cb)
+                acc.push_sign_split(sign_split_bound(&a.a, &a.b, a.op));
+                true
             }
-            BoolLRA::Guard(b) => Some(ConjBounds {
-                guards: *b,
-                lowers: Vec::new(),
-                uppers: Vec::new(),
-                excluded: Vec::new(),
-            }),
-            BoolLRA::Conj(p, q) => Some(p.flatten_conj()?.combine(q.flatten_conj()?)),
-            BoolLRA::Neg(_) | BoolLRA::Disj(_, _) => None,
+            BoolLRA::Guard(b) => {
+                acc.guards = acc.guards && *b;
+                true
+            }
+            BoolLRA::Conj(p, q) => p.collect_conj(acc) && q.collect_conj(acc),
+            BoolLRA::Neg(_) | BoolLRA::Disj(_, _) => false,
+        }
+    }
+
+    pub fn flatten_conj(&self) -> Option<ConjBounds> {
+        let mut acc = ConjBounds::empty_true();
+        if self.collect_conj(&mut acc) {
+            Some(acc)
+        } else {
+            None
         }
     }
 }

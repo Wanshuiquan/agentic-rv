@@ -15,6 +15,7 @@ verify = false
 crv-core = { path = "../crv-core" }
 crv-parallel = { path = "../crv-parallel" }
 crv-cuda = { path = "../crv-cuda" }
+crv-cuda-ffi = { path = "../crv-cuda-ffi" }
 crv-dogwood = { path = "../crv-dogwood" }
 num-bigint.workspace = true
 num-rational.workspace = true

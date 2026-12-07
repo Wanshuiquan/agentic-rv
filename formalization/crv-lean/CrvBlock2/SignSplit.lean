@@ -42,6 +42,22 @@ def rev : CmpOp → CmpOp
   · exact ne_comm
   all_goals rfl
 
+def neg : CmpOp → CmpOp
+  | .eq => .ne
+  | .ne => .eq
+  | .lt => .ge
+  | .le => .gt
+  | .gt => .le
+  | .ge => .lt
+
+@[simp] theorem neg_neg (op : CmpOp) : op.neg.neg = op := by
+  cases op <;> rfl
+
+@[simp] theorem eval_neg {α : Type*} [LinearOrder α]
+    (op : CmpOp) (x y : α) :
+    (op.neg).eval x y ↔ ¬ op.eval x y := by
+  cases op <;> simp [neg, eval, not_lt, not_le]
+
 instance {α : Type*} [LT α] [LE α] [DecidableEq α]
     [DecidableRel (α := α) (· < ·)] [DecidableRel (α := α) (· ≤ ·)]
     (op : CmpOp) (x y : α) : Decidable (op.eval x y) := by

@@ -198,7 +198,16 @@ fn cli_eval_temporal_mode_parity_and_dogwood() {
 
     let iv = "{\"left\": 0, \"right\": \"5/2\", \"left_open\": false, \"right_open\": false}";
     let mut outputs = Vec::new();
-    for mode in ["merge", "bsearch", "since-queue", "single-anchor"] {
+    for mode in [
+        "merge",
+        "bsearch",
+        "since-queue",
+        "single-anchor",
+        "cuda-sim-bsearch",
+        "cuda-sim-merge",
+        "cuda-hw-bsearch",
+        "cuda-hw-merge",
+    ] {
         let out = Command::new(bin_path())
             .args([
                 "eval-temporal",

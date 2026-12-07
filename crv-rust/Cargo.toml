@@ -6,6 +6,7 @@ members = [
     "crates/crv-dogwood",
     "crates/crv-cli",
     "crates/crv-cuda",
+    "crates/crv-cuda-ffi",
     "crates/crv-bench",
 ]
 

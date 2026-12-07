@@ -20,6 +20,7 @@ dogwood-local = ["dogwood-upstream", "dep:dogwood-local-engine"]
 crv-cli = { path = "../crv-cli" }
 crv-core = { path = "../crv-core" }
 crv-cuda = { path = "../crv-cuda" }
+crv-cuda-ffi = { path = "../crv-cuda-ffi" }
 crv-dogwood = { path = "../crv-dogwood" }
 crv-parallel = { path = "../crv-parallel" }
 dogwood-language = { path = "../../../dogwood/dogwood-language", optional = true }

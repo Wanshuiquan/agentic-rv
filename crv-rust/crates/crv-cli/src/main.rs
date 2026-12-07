@@ -15,7 +15,7 @@ fn usage() -> &'static str {
 USAGE:
   crv check-policy --policy <path> [--json]
   crv eval-core --policy <path> --trace <path> [--trace <path>...] [--env <json>] [--json]
-  crv eval-temporal --trace <path> --op <since|until> --interval <json> --mode <merge|bsearch|since-queue|single-anchor|cuda-sim-bsearch|cuda-sim-merge> [--json]
+  crv eval-temporal --trace <path> --op <since|until> --interval <json> --mode <merge|bsearch|since-queue|single-anchor|cuda-sim-bsearch|cuda-sim-merge|cuda-hw-bsearch|cuda-hw-merge> [--json]
   crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] [--json]"
 }
 
@@ -134,6 +134,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                             "single-anchor" => TemporalMode::SingleAnchor,
                             "cuda-sim-bsearch" => TemporalMode::CudaSimBsearch,
                             "cuda-sim-merge" => TemporalMode::CudaSimMerge,
+                            "cuda-hw-bsearch" => TemporalMode::CudaHwBsearch,
+                            "cuda-hw-merge" => TemporalMode::CudaHwMerge,
                             _ => return Err(format!("unsupported `--mode` `{raw}`")),
                         };
                     }

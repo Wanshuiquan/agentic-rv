@@ -350,6 +350,7 @@ dependencies = [
  "crv-cli",
  "crv-core",
  "crv-cuda",
+ "crv-cuda-ffi",
  "crv-dogwood",
  "crv-parallel",
  "dogwood-language",
@@ -367,6 +368,7 @@ version = "0.1.0"
 dependencies = [
  "crv-core",
  "crv-cuda",
+ "crv-cuda-ffi",
  "crv-dogwood",
  "crv-parallel",
  "num-bigint",
@@ -394,6 +396,15 @@ dependencies = [
  "num-bigint",
  "num-rational",
  "num-traits",
+]
+
+[[package]]
+name = "crv-cuda-ffi"
+version = "0.1.0"
+dependencies = [
+ "crv-core",
+ "crv-cuda",
+ "crv-parallel",
 ]
 
 [[package]]

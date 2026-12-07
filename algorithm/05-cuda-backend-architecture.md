@@ -7,7 +7,7 @@
 
 ## 1. 设计目标、安全隔离与精确性契约
 
-在保持全工作区 5 个 crate（[`crv-core`](../crv-rust/crates/crv-core)、[`crv-parallel`](../crv-rust/crates/crv-parallel)、[`crv-dogwood`](../crv-rust/crates/crv-dogwood)、[`crv-cli`](../crv-rust/crates/crv-cli)、[`crv-cuda`](../crv-rust/crates/crv-cuda)）均启用**无条件 `#![forbid(unsafe_code)]`**（`[M-10]`）的前提下，将 GPU 并行内核的精确数据结构、编码校验、多块模拟器与 C/CUDA 核函数定稿在同一套 ABI 契约上：
+在保持核心与编排工作区 6 个 crate（[`crv-core`](../crv-rust/crates/crv-core)、[`crv-parallel`](../crv-rust/crates/crv-parallel)、[`crv-dogwood`](../crv-rust/crates/crv-dogwood)、[`crv-cuda`](../crv-rust/crates/crv-cuda)、[`crv-cli`](../crv-rust/crates/crv-cli)、[`crv-bench`](../crv-rust/crates/crv-bench)）继续启用**无条件 `#![forbid(unsafe_code)]`** 的前提下，额外豁免单一极薄 C ABI 胶水 crate [`crv-cuda-ffi`](../crv-rust/crates/crv-cuda-ffi) 实现同进程直调（仅含 4 个 `extern "C"` 声明与边界调用，禁止业务逻辑），从而将 GPU 并行内核、精确编码校验、多块模拟器与真机 FFI 统一在同一套 ABI 契约上：
 
 1. **卸载范围**：
    - 离线批量双单调扫描（`Since` / 前向 `Until`）与多分区 `PartitionedTrace` 的单次核函数合并启动（Segmented CSR）；
@@ -15,8 +15,8 @@
 2. **输入验证与精确回退严格分离（`[M-1]`）**：
    - **前置输入校验（`Result<_, CudaInputError>`）**：调度器在任何空输入短路、阈值判断、设备检测或回退前，必须用精确有理序先行检验列长匹配、`Interval::is_well_formed()`、各分段内部单调性以及 `CsrTraceBatch` 一致性。畸形或段内乱序输入一律显式返回 `Err(CudaInputError)`，严禁吞错送往要求有序输入的并行 CPU 回退。
    - **可表达/资源回退（`CudaFallbackReason`）**：仅对通过校验的合法输入，在出现 `NonSmallRational`、`CommonDenominatorOverflow`、`ScaledValueOverflow`、`IndexExceedsU32`、`BelowGpuThreshold` 或 `HardwareUnavailable` 时无缝回落至 `crv-parallel` / `crv-core` 精确 CPU 路径，确保 **逐比特一致（Bitwise Verdict Parity）**，严禁使用浮点替代。
-3. **无本地 GPU 环境的 C ABI 与分级校验策略**：
-   - Rust 侧保持 100% Safe Rust；独立 C11/CUDA 头文件 [`crv_cuda_abi.h`](../crv-rust/crates/crv-cuda/cuda/crv_cuda_abi.h) 与核源码 [`crv_kernels.cu`](../crv-rust/crates/crv-cuda/cuda/crv_kernels.cu) 锁定全部结构体尺寸、对齐和字段偏移（经 Rust `offset_of!` 与 `gcc -std=c11` / `g++ -std=c++17` 双侧 `static_assert` 强制一致）；未来接驳真实 GPU 运行器只需通过独立的 C ABI 外部链接层或独立驱动进程实现。
+3. **同进程 C ABI 与分级校验策略**：
+   - 编排与核生成层 Rust 保持 100% Safe Rust；独立 C11/CUDA 头文件 [`crv_cuda_abi.h`](../crv-rust/crates/crv-cuda/cuda/crv_cuda_abi.h) 与核源码 [`crv_kernels.cu`](../crv-rust/crates/crv-cuda/cuda/crv_kernels.cu) 锁定全部结构体尺寸、对齐和字段偏移（经 Rust `offset_of!` 与 `gcc -std=c11` / `g++ -std=c++17` 双侧 `static_assert` 强制一致）；薄胶水 crate [`crv-cuda-ffi`](../crv-rust/crates/crv-cuda-ffi/src/lib.rs) 通过双模式 `build.rs` 在有 `nvcc` 时静态编译 CUDA 核并链接 `libcudart` 暴露 `CudaHardwareBackend`，在无本地 GPU 环境时编译 C++17 宿主机桩代码（返回 `HardwareUnavailable`）以便无缝回退验证。
    - `CpuSimBackend { block_dim, bounds_mode }` 以可调线程块尺寸 `block_dim`（测试 `3`、`7`、`32` 等跨块边界）逐阶段输出 `StageBuffers { lo_bounds, stop_bounds, scan_bad, scan_good, verdicts }`，同时区分遥测 `ExecutionTarget::{CpuSim, CudaHardware, CpuFallback(reason)}` 与 `num_segments: Option<usize>`（`[M-12]`）。
 
 ---

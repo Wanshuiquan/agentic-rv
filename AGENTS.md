@@ -10,7 +10,7 @@ This repository contains the algorithm specification, Lean 4 formalization, and 
 | `formalization/formalization-final/` | Yes (`.lake/` ignored) | Baseline theoretical Lean 4 formalization (`v4.36.0`) including `EventSequence.lean`, `Logic.lean`, `Proof.lean`, `Extensions/`, `FinalAudit.lean`, `SOURCE-MANIFEST.sha256`, `verify_sources.sh`, and `validation/*.log`. |
 | `formalization/crv-lean/` | Yes (`.lake/` ignored) | Complete Phase 2 Lean 4 formalization (`CrvBase`, `CrvBlock1`–`CrvBlock4`, `CrvAudit`) proving soundness and work/span/amortized complexity bounds across 4,952 declarations (`[propext, Classical.choice, Quot.sound]` only). |
 | `formalization/formalization-try/` | Yes (`.lake/` ignored) | Archived earlier formalization iterations retained read-only for provenance. |
-| `crv-rust/` | Yes (`target/` ignored) | Decoupled 3-crate Rust prototype (`crv-core`, `crv-parallel`, `crv-dogwood`) with Verus contracts (`vstd`), `#![forbid(unsafe_code)]`, Z3 differential tests, `LEAN_CONTRACT_MAP.md`, and `TRUSTED.md`. |
+| `crv-rust/` | Yes (`target/` ignored) | Workspace of 7 Rust crates (`crv-core`, `crv-parallel`, `crv-dogwood`, `crv-cuda`, `crv-cli`, `crv-bench`, plus exempted FFI crate `crv-cuda-ffi`) with Verus contracts (`vstd`), `#![forbid(unsafe_code)]` across all non-FFI crates, Z3 differential tests, `LEAN_CONTRACT_MAP.md`, and `TRUSTED.md`. |
 | `plan/`, `reference/`, `task/` | Yes | Original project roadmap notes, reference papers (`ara-proposal.pdf`, `fmt.pdf`), and task prompt. |
 | `dependency/` | **No** (`.gitignore`) | Local Verus binary toolchain downloads (`verus-0.2026.09.20-x86-linux`, archives). |
 | `dogwood/` | **No** (`.gitignore`) | Independent upstream Dogwood reference clone (`7da064a89a2812ba229665f0440c2a16d9f5050c`, `dogwood/.git`). Used optionally via `crv-dogwood --features dogwood-upstream`. |
@@ -27,7 +27,7 @@ This repository contains the algorithm specification, Lean 4 formalization, and 
    - All three Lake projects share one precompiled package cache at `formalization/.lake/packages`, referenced via relative symlinks `../../.lake/packages` inside each project's `.lake/packages`. Do not duplicate `mathlib` across subprojects or modify shared `.lake/packages`.
 3. **Rust + Verus Single-Body Rule (`[M-16]`)**:
    - Do **not** fork `exec` logic behind `#[cfg(verus_keep_ghost)]`; `cargo test` and `cargo verus verify` must execute the exact same `exec` implementation.
-   - Keep `#![forbid(unsafe_code)]` enabled across all crates in `crv-rust/`.
+   - Keep `#![forbid(unsafe_code)]` enabled across all non-FFI crates in `crv-rust/` (`crv-core`, `crv-parallel`, `crv-dogwood`, `crv-cuda`, `crv-cli`, `crv-bench`); only the thin `crv-cuda-ffi` C ABI bridge crate is exempted (with `#![deny(unsafe_op_in_unsafe_fn)]`) and must contain no business logic.
    - Document every `#[verifier::external_body]` and `#[verifier::external_type_specification]` in `crv-rust/TRUSTED.md` (avoid `assume_specification`, which expands to `unsafe` under `#![forbid(unsafe_code)]`).
 4. **Validation Logs Policy**:
    - Do **not** add a blanket `*.log` rule to `.gitignore`: `formalization/formalization-final/validation/*.log` are audited evidence files referenced by `formalization/formalization-final/VALIDATION.md`.

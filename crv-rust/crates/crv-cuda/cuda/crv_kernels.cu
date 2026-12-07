@@ -14,6 +14,9 @@
 
 #include "crv_cuda_abi.h"
 
+#include <stdlib.h>
+#include <string.h>
+
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
 #define CRV_HD __host__ __device__ __forceinline__
@@ -47,7 +50,7 @@ CRV_HD crv_u128_gpu crv_u128_diff_nonneg(crv_i128_gpu hi_ts, crv_i128_gpu lo_ts)
     uint64_t lo_u = (uint64_t)lo_ts.hi;
     asm("sub.cc.u64 %0, %2, %3;\n\t"
         "subc.u64   %1, %4, %5;"
-        : "=l"(out.lo), "=l"(out.hi)
+        : "=&l"(out.lo), "=l"(out.hi)
         : "l"(hi_ts.lo), "l"(lo_ts.lo), "l"(hi_u), "l"(lo_u));
 #else
     uint64_t borrow = (hi_ts.lo < lo_ts.lo) ? 1ULL : 0ULL;
@@ -172,6 +175,41 @@ CRV_HD bool crv_mp_pred(int kind, crv_i128_gpu a_ts, crv_i128_gpu b_ts, crv_inte
     }
 }
 
+CRV_HD void crv_diag_cut(
+    uint64_t d,
+    uint32_t s_start,
+    uint32_t m,
+    const uint64_t* ts_lo,
+    const int64_t* ts_hi,
+    crv_interval_gpu iv,
+    int kind,
+    uint32_t* out_a,
+    uint32_t* out_b)
+{
+    uint64_t a_min = (d > m) ? (d - m) : 0ULL;
+    uint64_t a_max = (d < m) ? d : (uint64_t)m;
+    uint64_t lo = a_min, hi = a_max;
+    while (lo <= hi) {
+        uint64_t a = lo + (hi - lo) / 2;
+        uint64_t b = d - a;
+        if (a < m && b > 0 && crv_mp_pred(kind,
+            crv_load_ts(ts_lo, ts_hi, s_start + (uint32_t)a),
+            crv_load_ts(ts_lo, ts_hi, s_start + (uint32_t)(b - 1)), iv)) {
+            lo = a + 1;
+        } else if (a > 0 && b < m && !crv_mp_pred(kind,
+            crv_load_ts(ts_lo, ts_hi, s_start + (uint32_t)(a - 1)),
+            crv_load_ts(ts_lo, ts_hi, s_start + (uint32_t)b), iv)) {
+            hi = a - 1;
+        } else {
+            *out_a = (uint32_t)a;
+            *out_b = (uint32_t)b;
+            return;
+        }
+    }
+    *out_a = (uint32_t)lo;
+    *out_b = (uint32_t)(d - lo);
+}
+
 /* Kernel 1C: Per-segment tile MergePath launched one thread-block per diagonal tile. */
 CRV_GLOBAL void k_bounds_merge_path_seg(
     uint32_t s_start,
@@ -195,34 +233,9 @@ CRV_GLOBAL void k_bounds_merge_path_seg(
 
     if (threadIdx.x != 0) return; /* Reference single-leader per diagonal tile for parity clarity. */
 
-    auto diag_cut = [&](uint64_t d, uint32_t* out_a, uint32_t* out_b) {
-        uint64_t a_min = (d > m) ? (d - m) : 0ULL;
-        uint64_t a_max = (d < m) ? d : (uint64_t)m;
-        uint64_t lo = a_min, hi = a_max;
-        while (lo <= hi) {
-            uint64_t a = lo + (hi - lo) / 2;
-            uint64_t b = d - a;
-            if (a < m && b > 0 && crv_mp_pred(kind,
-                crv_load_ts(ts_lo, ts_hi, s_start + (uint32_t)a),
-                crv_load_ts(ts_lo, ts_hi, s_start + (uint32_t)(b - 1)), iv)) {
-                lo = a + 1;
-            } else if (a > 0 && b < m && !crv_mp_pred(kind,
-                crv_load_ts(ts_lo, ts_hi, s_start + (uint32_t)(a - 1)),
-                crv_load_ts(ts_lo, ts_hi, s_start + (uint32_t)b), iv)) {
-                hi = a - 1;
-            } else {
-                *out_a = (uint32_t)a;
-                *out_b = (uint32_t)b;
-                return;
-            }
-        }
-        *out_a = (uint32_t)lo;
-        *out_b = (uint32_t)(d - lo);
-    };
-
     uint32_t a0, b0, a1, b1;
-    diag_cut(d0, &a0, &b0);
-    diag_cut(d1, &a1, &b1);
+    crv_diag_cut(d0, s_start, m, ts_lo, ts_hi, iv, kind, &a0, &b0);
+    crv_diag_cut(d1, s_start, m, ts_lo, ts_hi, iv, kind, &a1, &b1);
 
     uint32_t a = a0, b = b0;
     while (a < a1 && b < b1) {
@@ -580,6 +593,34 @@ CRV_GLOBAL void k_eval_helly_queries(
 #ifdef __CUDACC__
 #define CRV_CUDA_CHECK(expr) do { if ((expr) != cudaSuccess) { status = CRV_CUDA_ERR_RUNTIME; goto cleanup; } } while (0)
 
+int crv_cuda_is_available(void) {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return 1;
+}
+
+crv_cuda_status_t crv_cuda_device_name(char* out_buf, size_t buf_cap) {
+    if (!out_buf || buf_cap == 0) return CRV_CUDA_ERR_INVALID_ARG;
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        (void)cudaGetLastError();
+        return CRV_CUDA_ERR_NO_DEVICE;
+    }
+    cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return CRV_CUDA_ERR_RUNTIME;
+    }
+    size_t name_len = strlen(prop.name);
+    size_t copy_len = (name_len < (buf_cap - 1)) ? name_len : (buf_cap - 1);
+    memcpy(out_buf, prop.name, copy_len);
+    out_buf[copy_len] = '\0';
+    return CRV_CUDA_OK;
+}
+
 crv_cuda_status_t crv_cuda_eval_temporal_csr(
     uint64_t n, uint64_t num_segments,
     const uint64_t* h_ts_lo, const int64_t* h_ts_hi, const uint8_t* h_flags,
@@ -675,6 +716,7 @@ cleanup:
     cudaFree(d_seg_ids); cudaFree(d_orig); cudaFree(d_b_lo); cudaFree(d_b_stop);
     cudaFree(d_bad); cudaFree(d_good); cudaFree(d_spine); cudaFree(d_out);
     if (stream) cudaStreamDestroy(stream);
+    (void)cudaGetLastError();
     return status;
 }
 
@@ -686,8 +728,12 @@ crv_cuda_status_t crv_cuda_eval_helly_csr(
 {
     if (num_queries == 0) return CRV_CUDA_OK;
     if (!h_seg_offsets || !h_queries || !h_out_sat || !h_out_scanned) return CRV_CUDA_ERR_INVALID_ARG;
+    if ((num_events > 0 && !h_event_monoids) || (num_excl > 0 && !h_excluded_sorted)) return CRV_CUDA_ERR_INVALID_ARG;
     int dev_count = 0;
-    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) return CRV_CUDA_ERR_NO_DEVICE;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        (void)cudaGetLastError();
+        return CRV_CUDA_ERR_NO_DEVICE;
+    }
 
     crv_cuda_status_t status = CRV_CUDA_OK;
     cudaStream_t stream = NULL;
@@ -708,6 +754,7 @@ crv_cuda_status_t crv_cuda_eval_helly_csr(
         uint32_t len = h_seg_offsets[s + 1] - s_start;
         uint64_t base = h_tree_off[s];
         h_tree_off[s + 1] = base + 2ULL * (uint64_t)len;
+        if (len > 0) h_tree[base] = crv_helly_identity();
         for (uint32_t i = 0; i < len; ++i) h_tree[base + len + i] = h_event_monoids[s_start + i];
         for (uint32_t i = len; i > 1; --i) {
             uint32_t idx = i - 1;
@@ -746,9 +793,20 @@ cleanup:
     cudaFree(d_seg_off); cudaFree(d_tree_off); cudaFree(d_tree);
     cudaFree(d_excl); cudaFree(d_q); cudaFree(d_sat); cudaFree(d_scan);
     if (stream) cudaStreamDestroy(stream);
+    (void)cudaGetLastError();
     return status;
 }
 #else
+int crv_cuda_is_available(void) {
+    return 0;
+}
+
+crv_cuda_status_t crv_cuda_device_name(char* out_buf, size_t buf_cap) {
+    (void)out_buf;
+    (void)buf_cap;
+    return CRV_CUDA_ERR_NO_DEVICE;
+}
+
 crv_cuda_status_t crv_cuda_eval_temporal_csr(
     uint64_t, uint64_t, const uint64_t*, const int64_t*, const uint8_t*,
     const uint32_t*, const uint32_t*, const uint32_t*,

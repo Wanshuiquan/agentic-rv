@@ -118,6 +118,10 @@ typedef enum crv_cuda_status_t {
 } crv_cuda_status_t;
 
 /* Host-callable C ABI entrypoints (implemented in crv_kernels.cu). */
+int crv_cuda_is_available(void);
+
+crv_cuda_status_t crv_cuda_device_name(char* out_buf, size_t buf_cap);
+
 crv_cuda_status_t crv_cuda_eval_temporal_csr(
     uint64_t n,
     uint64_t num_segments,

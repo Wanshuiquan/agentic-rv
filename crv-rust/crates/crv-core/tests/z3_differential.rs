@@ -2,7 +2,8 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use crv_core::compiler::{
-    ConstAffineAtom, ConstAffineExpr, QFLinearFormula, compile_lra, eval_plan,
+    ConstAffineAtom, ConstAffineExpr, ExecutableQuery, QFLinearFormula, QueryPlan, and_all,
+    compile_lra, eval_plan, or_all,
 };
 use crv_core::formula::{ArithAtom, CoreFormula, Poly};
 use crv_core::interval::{Interval, RightBound};
@@ -543,4 +544,626 @@ fn two_sided_temporal_slice_tp_and_compile_errors() {
         Poly::constant(ExactRat::one()),
     ));
     assert_eq!(compile_lra(&non_affine), Err(CompileError::NonAffineProduct));
+}
+
+fn assert_z3_lra_equiv_batch(queries: &[(Vec<String>, String, String)]) {
+    let mut script = String::from("(set-logic LRA)\n");
+    for (free_decls, lhs_smt, rhs_smt) in queries {
+        script.push_str("(push 1)\n");
+        for decl in free_decls {
+            script.push_str(&format!("(declare-const {decl} Real)\n"));
+        }
+        script.push_str(&format!(
+            "(assert (xor {lhs_smt} {rhs_smt}))\n(check-sat-using (then qe smt))\n(pop 1)\n"
+        ));
+    }
+    let mut child = Command::new("/usr/bin/z3")
+        .arg("-in")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn /usr/bin/z3");
+    {
+        let stdin = child.stdin.as_mut().expect("z3 stdin");
+        stdin.write_all(script.as_bytes()).expect("write to z3");
+    }
+    let output = child.wait_with_output().expect("wait on z3");
+    assert!(
+        output.status.success(),
+        "z3 exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let results: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        results.len(),
+        queries.len(),
+        "expected {} z3 answers, got {}: {:?}",
+        queries.len(),
+        results.len(),
+        results
+    );
+    for (idx, res) in results.iter().enumerate() {
+        assert_eq!(
+            *res, "unsat",
+            "query {idx} failed equivalence check (got {res}): lhs={}, rhs={}",
+            queries[idx].1, queries[idx].2
+        );
+    }
+}
+
+fn qf_node_count(f: &QFLinearFormula) -> usize {
+    match f {
+        QFLinearFormula::Atom(_) => 1,
+        QFLinearFormula::Neg(inner) => 1 + qf_node_count(inner),
+        QFLinearFormula::Conj(lhs, rhs) | QFLinearFormula::Disj(lhs, rhs) => {
+            1 + qf_node_count(lhs) + qf_node_count(rhs)
+        }
+    }
+}
+
+fn qf_atom(op: CmpOp, lhs: ConstAffineExpr, rhs: ConstAffineExpr) -> QFLinearFormula {
+    QFLinearFormula::Atom(ConstAffineAtom { op, lhs, rhs })
+}
+
+fn gen_small_rat(rng: &mut Lcg) -> ExactRat {
+    let num = rng.gen_range(-3, 3) as i128;
+    let dens = [1i128, 2, 3];
+    let den = dens[(rng.next_u32() as usize) % dens.len()];
+    ExactRat::new(num, den)
+}
+
+fn gen_free_affine_expr(rng: &mut Lcg, start_var: usize, total_vars: usize) -> ConstAffineExpr {
+    let mut acc = ConstAffineExpr::Const(gen_small_rat(rng));
+    for v in start_var..total_vars {
+        if rng.gen_range(0, 1) == 1 || v == start_var {
+            let c = gen_small_rat(rng);
+            if !c.is_zero() {
+                acc = ConstAffineExpr::Add(
+                    Box::new(acc),
+                    Box::new(ConstAffineExpr::Smul(c, Box::new(ConstAffineExpr::Var(v)))),
+                );
+            }
+        }
+    }
+    acc
+}
+
+fn gen_random_lra_atom(rng: &mut Lcg, total_vars: usize) -> QFLinearFormula {
+    let ops = [
+        CmpOp::Eq,
+        CmpOp::Ne,
+        CmpOp::Lt,
+        CmpOp::Le,
+        CmpOp::Gt,
+        CmpOp::Ge,
+    ];
+    let op = ops[(rng.next_u32() as usize) % ops.len()];
+    let kind = rng.gen_range(0, 4);
+    let rest_l = gen_free_affine_expr(rng, 1, total_vars);
+    let rest_r = gen_free_affine_expr(rng, 1, total_vars);
+    match kind {
+        // Effective k = 0 with explicit Var(0) cancellation on both sides
+        0 => qf_atom(
+            op,
+            ConstAffineExpr::Add(Box::new(ConstAffineExpr::Var(0)), Box::new(rest_l)),
+            ConstAffineExpr::Add(Box::new(ConstAffineExpr::Var(0)), Box::new(rest_r)),
+        ),
+        // Independent of Var(0)
+        1 => qf_atom(op, rest_l, rest_r),
+        // Positive or negative coefficient on Var(0)
+        _ => {
+            let mut k = gen_small_rat(rng);
+            if k.is_zero() {
+                k = ExactRat::from_i64(if kind % 2 == 0 { 1 } else { -2 });
+            }
+            let lhs = ConstAffineExpr::Add(
+                Box::new(ConstAffineExpr::Smul(k, Box::new(ConstAffineExpr::Var(0)))),
+                Box::new(rest_l),
+            );
+            qf_atom(op, lhs, rest_r)
+        }
+    }
+}
+
+fn gen_random_lra_matrix(rng: &mut Lcg, binders: usize, free_vars: usize) -> QFLinearFormula {
+    let total_vars = binders + free_vars;
+    let num_clauses = rng.gen_range(2, 4) as usize;
+    let mut clauses = Vec::with_capacity(num_clauses);
+    for _ in 0..num_clauses {
+        let width = rng.gen_range(1, 3) as usize;
+        let mut lits = Vec::with_capacity(width);
+        for _ in 0..width {
+            let atom = gen_random_lra_atom(rng, total_vars);
+            if rng.gen_range(0, 3) == 0 {
+                lits.push(QFLinearFormula::Neg(Box::new(atom)));
+            } else {
+                lits.push(atom);
+            }
+        }
+        let clause = if width == 1 {
+            lits.pop().unwrap()
+        } else {
+            or_all(lits)
+        };
+        clauses.push(clause);
+    }
+    and_all(clauses)
+}
+
+#[test]
+fn z3_lra_vsubst_open_param_xor_and_cnf_guard() {
+    let mut queries: Vec<(Vec<String>, String, String)> = Vec::new();
+
+    // 1. Tag-collision regression: ∃z. z >= a ∧ ((u = 0 ∧ z <= a) ∨ (u != 0 ∧ z != a))
+    // Bindings: Var(0)=z, Var(1)=a, Var(2)=u
+    let tag_matrix = QFLinearFormula::Conj(
+        Box::new(qf_atom(
+            CmpOp::Ge,
+            ConstAffineExpr::Var(0),
+            ConstAffineExpr::Var(1),
+        )),
+        Box::new(or_all(vec![
+            and_all(vec![
+                qf_atom(
+                    CmpOp::Eq,
+                    ConstAffineExpr::Var(2),
+                    ConstAffineExpr::Const(ExactRat::zero()),
+                ),
+                qf_atom(
+                    CmpOp::Le,
+                    ConstAffineExpr::Var(0),
+                    ConstAffineExpr::Var(1),
+                ),
+            ]),
+            and_all(vec![
+                qf_atom(
+                    CmpOp::Ne,
+                    ConstAffineExpr::Var(2),
+                    ConstAffineExpr::Const(ExactRat::zero()),
+                ),
+                qf_atom(
+                    CmpOp::Ne,
+                    ConstAffineExpr::Var(0),
+                    ConstAffineExpr::Var(1),
+                ),
+            ]),
+        ])),
+    );
+    let tag_elim = tag_matrix.symbolic_elim_1();
+    let tag_quant = format!(
+        "(exists ((z Real)) {})",
+        qf_lra_smt(&tag_matrix, &["z", "a", "u"])
+    );
+    let tag_elim_smt = qf_lra_smt(&tag_elim, &["a", "u"]);
+    queries.push((
+        vec!["a".to_string(), "u".to_string()],
+        tag_quant,
+        tag_elim_smt.clone(),
+    ));
+    queries.push((
+        vec!["a".to_string(), "u".to_string()],
+        tag_elim_smt,
+        "true".to_string(),
+    ));
+
+    // 2. gpt-6.2-astra 2-binder regression:
+    // ∃x ∃z. 2x = u ∧ z >= x ∧ z != x ∧ z <= v  <->  u < 2v
+    // Bindings: Var(0)=z, Var(1)=x, Var(2)=u, Var(3)=v
+    let two_binder = and_all(vec![
+        qf_atom(
+            CmpOp::Eq,
+            ConstAffineExpr::Smul(ExactRat::from_i64(2), Box::new(ConstAffineExpr::Var(1))),
+            ConstAffineExpr::Var(2),
+        ),
+        qf_atom(
+            CmpOp::Ge,
+            ConstAffineExpr::Var(0),
+            ConstAffineExpr::Var(1),
+        ),
+        qf_atom(
+            CmpOp::Ne,
+            ConstAffineExpr::Var(0),
+            ConstAffineExpr::Var(1),
+        ),
+        qf_atom(
+            CmpOp::Le,
+            ConstAffineExpr::Var(0),
+            ConstAffineExpr::Var(3),
+        ),
+    ]);
+    let elim2 = two_binder.symbolic_elim_many(2);
+    let two_quant = format!(
+        "(exists ((x Real) (z Real)) {})",
+        qf_lra_smt(&two_binder, &["z", "x", "u", "v"])
+    );
+    let elim2_smt = qf_lra_smt(&elim2, &["u", "v"]);
+    queries.push((
+        vec!["u".to_string(), "v".to_string()],
+        two_quant,
+        elim2_smt.clone(),
+    ));
+    queries.push((
+        vec!["u".to_string(), "v".to_string()],
+        elim2_smt,
+        "(< u (* 2.0 v))".to_string(),
+    ));
+
+    // 3. gpt-6.2-astra 3-binder regression:
+    // ∃x ∃y ∃z. 2x = u ∧ 3y = x ∧ z + y = z + v ∧ -2z < -2y ∧ z < w  <->  u = 6v ∧ v < w
+    // Bindings: Var(0)=z, Var(1)=y, Var(2)=x, Var(3)=u, Var(4)=v, Var(5)=w
+    let three_binder = and_all(vec![
+        qf_atom(
+            CmpOp::Eq,
+            ConstAffineExpr::Smul(ExactRat::from_i64(2), Box::new(ConstAffineExpr::Var(2))),
+            ConstAffineExpr::Var(3),
+        ),
+        qf_atom(
+            CmpOp::Eq,
+            ConstAffineExpr::Smul(ExactRat::from_i64(3), Box::new(ConstAffineExpr::Var(1))),
+            ConstAffineExpr::Var(2),
+        ),
+        qf_atom(
+            CmpOp::Eq,
+            ConstAffineExpr::Add(
+                Box::new(ConstAffineExpr::Var(0)),
+                Box::new(ConstAffineExpr::Var(1)),
+            ),
+            ConstAffineExpr::Add(
+                Box::new(ConstAffineExpr::Var(0)),
+                Box::new(ConstAffineExpr::Var(4)),
+            ),
+        ),
+        qf_atom(
+            CmpOp::Lt,
+            ConstAffineExpr::Smul(ExactRat::from_i64(-2), Box::new(ConstAffineExpr::Var(0))),
+            ConstAffineExpr::Smul(ExactRat::from_i64(-2), Box::new(ConstAffineExpr::Var(1))),
+        ),
+        qf_atom(
+            CmpOp::Lt,
+            ConstAffineExpr::Var(0),
+            ConstAffineExpr::Var(5),
+        ),
+    ]);
+    let elim3 = three_binder.symbolic_elim_many(3);
+    let three_quant = format!(
+        "(exists ((x Real) (y Real) (z Real)) {})",
+        qf_lra_smt(&three_binder, &["z", "y", "x", "u", "v", "w"])
+    );
+    let elim3_smt = qf_lra_smt(&elim3, &["u", "v", "w"]);
+    queries.push((
+        vec!["u".to_string(), "v".to_string(), "w".to_string()],
+        three_quant,
+        elim3_smt.clone(),
+    ));
+    queries.push((
+        vec!["u".to_string(), "v".to_string(), "w".to_string()],
+        elim3_smt,
+        "(and (= u (* 6.0 v)) (< v w))".to_string(),
+    ));
+
+    // 4. 10-clause CNF blowup guard: must stay polynomial (< 500 nodes) and exact.
+    // Bindings: Var(0)=z, Var(1)=u, Var(2)=v
+    let mut cnf_factors = vec![qf_atom(
+        CmpOp::Le,
+        ConstAffineExpr::Var(1),
+        ConstAffineExpr::Add(
+            Box::new(ConstAffineExpr::Var(2)),
+            Box::new(ConstAffineExpr::Const(ExactRat::from_i64(5))),
+        ),
+    )];
+    for k in 0..10i64 {
+        let left_branch = qf_atom(
+            CmpOp::Le,
+            ConstAffineExpr::Smul(
+                ExactRat::from_i64(k + 1),
+                Box::new(ConstAffineExpr::Var(0)),
+            ),
+            ConstAffineExpr::Add(
+                Box::new(ConstAffineExpr::Const(ExactRat::from_i64(k))),
+                Box::new(ConstAffineExpr::Var(1)),
+            ),
+        );
+        let right_branch = qf_atom(
+            CmpOp::Le,
+            ConstAffineExpr::Smul(ExactRat::from_i64(-2), Box::new(ConstAffineExpr::Var(0))),
+            ConstAffineExpr::Sub(
+                Box::new(ConstAffineExpr::Const(ExactRat::from_i64(3 * k))),
+                Box::new(ConstAffineExpr::Var(2)),
+            ),
+        );
+        cnf_factors.push(or_all(vec![left_branch, right_branch]));
+    }
+    let cnf = and_all(cnf_factors);
+    let cnf_elim = cnf.symbolic_elim_1();
+    assert!(
+        qf_node_count(&cnf_elim) < 500,
+        "10-clause CNF elimination blew up to {} nodes",
+        qf_node_count(&cnf_elim)
+    );
+    queries.push((
+        vec!["u".to_string(), "v".to_string()],
+        format!("(exists ((z Real)) {})", qf_lra_smt(&cnf, &["z", "u", "v"])),
+        qf_lra_smt(&cnf_elim, &["u", "v"]),
+    ));
+
+    // 5. 45 randomized open-parameter 2-binder (25) and 3-binder (20) LRA formulas
+    let mut rng = Lcg(0x9E37_79B9_7F4A_7C15);
+    for _ in 0..25 {
+        let matrix = gen_random_lra_matrix(&mut rng, 2, 2);
+        let elim = matrix.symbolic_elim_many(2);
+        queries.push((
+            vec!["u".to_string(), "v".to_string()],
+            format!(
+                "(exists ((x Real) (z Real)) {})",
+                qf_lra_smt(&matrix, &["z", "x", "u", "v"])
+            ),
+            qf_lra_smt(&elim, &["u", "v"]),
+        ));
+    }
+    for _ in 0..20 {
+        let matrix = gen_random_lra_matrix(&mut rng, 3, 2);
+        let elim = matrix.symbolic_elim_many(3);
+        queries.push((
+            vec!["u".to_string(), "v".to_string()],
+            format!(
+                "(exists ((x Real) (y Real) (z Real)) {})",
+                qf_lra_smt(&matrix, &["z", "y", "x", "u", "v"])
+            ),
+            qf_lra_smt(&elim, &["u", "v"]),
+        ));
+    }
+
+    assert_z3_lra_equiv_batch(&queries);
+}
+
+#[test]
+fn balanced_and_all_2048_helly_tier2_flatten() {
+    // 1. Wide open/satisfiable 2048-atom balanced conjunction -> Tier 2 Helly skips E
+    let mut atoms = Vec::with_capacity(2048);
+    for i in 0..1024i64 {
+        atoms.push(qf_atom(
+            CmpOp::Ge,
+            ConstAffineExpr::Var(0),
+            ConstAffineExpr::Const(ExactRat::new(i as i128, 4)),
+        ));
+    }
+    for i in 0..1023i64 {
+        atoms.push(qf_atom(
+            CmpOp::Le,
+            ConstAffineExpr::Var(0),
+            ConstAffineExpr::Const(ExactRat::from_i64(300 + i)),
+        ));
+    }
+    atoms.push(qf_atom(
+        CmpOp::Ne,
+        ConstAffineExpr::Var(0),
+        ConstAffineExpr::Const(ExactRat::from_i64(280)),
+    ));
+    let conj_qf = and_all(atoms);
+    let lra = conj_qf.linearize(&[]);
+    let bounds = lra.flatten_conj().expect("pure conj must flatten");
+    assert_eq!(bounds.lowers.len(), 1024);
+    assert_eq!(bounds.uppers.len(), 1023);
+    assert_eq!(bounds.excluded.len(), 1);
+    assert_eq!(
+        tiered_decide_1(&lra),
+        (
+            true,
+            RqcTierUsed::Helly {
+                scanned_excl: false,
+            }
+        )
+    );
+
+    // 2. Closed singleton [280, 280] \ {280} -> Tier 2 Helly scans E -> false
+    let mut singleton_atoms = Vec::with_capacity(2048);
+    for i in 0..1024i64 {
+        // Max lower is i=1023 -> 280
+        let val = ExactRat::from_i64(280 - (1023 - i));
+        singleton_atoms.push(qf_atom(
+            CmpOp::Ge,
+            ConstAffineExpr::Var(0),
+            ConstAffineExpr::Const(val),
+        ));
+    }
+    for i in 0..1023i64 {
+        // Min upper is i=0 -> 280
+        let val = ExactRat::from_i64(280 + i);
+        singleton_atoms.push(qf_atom(
+            CmpOp::Le,
+            ConstAffineExpr::Var(0),
+            ConstAffineExpr::Const(val),
+        ));
+    }
+    singleton_atoms.push(qf_atom(
+        CmpOp::Ne,
+        ConstAffineExpr::Var(0),
+        ConstAffineExpr::Const(ExactRat::from_i64(280)),
+    ));
+    let singleton_lra = and_all(singleton_atoms).linearize(&[]);
+    let singleton_bounds = singleton_lra.flatten_conj().expect("singleton must flatten");
+    assert_eq!(singleton_bounds.lowers.len(), 1024);
+    assert_eq!(singleton_bounds.uppers.len(), 1023);
+    assert_eq!(singleton_bounds.excluded.len(), 1);
+    assert_eq!(
+        tiered_decide_1(&singleton_lra),
+        (
+            false,
+            RqcTierUsed::Helly {
+                scanned_excl: true,
+            }
+        )
+    );
+}
+
+#[test]
+fn coupled_two_sided_temporal_nested_project_hand_oracle() {
+    let mut s0 = Snapshot::new();
+    s0.insert("L", vec![vec![ExactRat::from_i64(1)]]);
+    s0.insert("Flag", vec![vec![]]);
+
+    let mut s1 = Snapshot::new();
+    s1.insert("L", vec![vec![ExactRat::from_i64(4)]]);
+    s1.insert("U", vec![vec![ExactRat::from_i64(4)]]);
+
+    let mut s2 = Snapshot::new();
+    s2.insert("Flag", vec![vec![]]);
+    s2.insert("U", vec![vec![ExactRat::from_i64(3)]]);
+
+    let mut s3 = Snapshot::new();
+    s3.insert("L", vec![vec![ExactRat::from_i64(2)]]);
+    s3.insert("Flag", vec![vec![]]);
+
+    let mut s4 = Snapshot::new();
+    s4.insert(
+        "U",
+        vec![vec![ExactRat::from_i64(2)], vec![ExactRat::from_i64(6)]],
+    );
+
+    let trace = IndexedTrace::from_parts(
+        vec![
+            ExactRat::from_i64(0),
+            ExactRat::from_i64(2),
+            ExactRat::from_i64(2),
+            ExactRat::from_i64(5),
+            ExactRat::from_i64(8),
+        ],
+        vec![s0, s1, s2, s3, s4],
+        50,
+    )
+    .unwrap();
+
+    // Inner context: z=Var(0), x=Var(1), w=Var(2)
+    let past_arm = CoreFormula::Once(
+        Interval::closed(ExactRat::zero(), ExactRat::from_i64(2)),
+        Box::new(CoreFormula::Conj(
+            Box::new(CoreFormula::Rel {
+                rel: "L".to_string(),
+                args: vec![1],
+            }),
+            Box::new(CoreFormula::Conj(
+                Box::new(CoreFormula::Rel {
+                    rel: "Flag".to_string(),
+                    args: vec![],
+                }),
+                Box::new(CoreFormula::Conj(
+                    Box::new(CoreFormula::Neg(Box::new(CoreFormula::Rel {
+                        rel: "Empty".to_string(),
+                        args: vec![0],
+                    }))),
+                    Box::new(CoreFormula::Conj(
+                        Box::new(CoreFormula::Atom(ArithAtom::new(
+                            CmpOp::Ge,
+                            Poly::var(0),
+                            Poly::var(1),
+                        ))),
+                        Box::new(CoreFormula::Atom(ArithAtom::new(
+                            CmpOp::Ne,
+                            Poly::var(0),
+                            Poly::var(1),
+                        ))),
+                    )),
+                )),
+            )),
+        )),
+    );
+
+    // FutureArm binder u=Var(0), z=Var(1), x=Var(2), w=Var(3)
+    let future_arm = CoreFormula::Eventually(
+        Interval::closed(ExactRat::zero(), ExactRat::from_i64(3)),
+        Box::new(CoreFormula::ExR(Box::new(CoreFormula::Conj(
+            Box::new(CoreFormula::Rel {
+                rel: "U".to_string(),
+                args: vec![0],
+            }),
+            Box::new(CoreFormula::Conj(
+                Box::new(CoreFormula::Atom(ArithAtom::new(
+                    CmpOp::Le,
+                    Poly::var(1),
+                    Poly::var(0),
+                ))),
+                Box::new(CoreFormula::Atom(ArithAtom::new(
+                    CmpOp::Le,
+                    Poly::var(0).add(Poly::var(2)),
+                    Poly::var(3),
+                ))),
+            )),
+        )))),
+    );
+
+    // AnchorTpArm binder g=Var(0), z=Var(1), x=Var(2), w=Var(3)
+    let anchor_tp_arm = CoreFormula::ExR(Box::new(CoreFormula::Conj(
+        Box::new(CoreFormula::Tp(0)),
+        Box::new(CoreFormula::Atom(ArithAtom::new(
+            CmpOp::Le,
+            Poly::var(0).add(Poly::var(1)),
+            Poly::var(3).add(Poly::constant(ExactRat::from_i64(53))),
+        ))),
+    )));
+
+    let formula = CoreFormula::ExR(Box::new(CoreFormula::ExR(Box::new(CoreFormula::Conj(
+        Box::new(past_arm),
+        Box::new(CoreFormula::Conj(
+            Box::new(future_arm),
+            Box::new(anchor_tp_arm),
+        )),
+    )))));
+
+    let plan = compile_lra(&formula).expect("compile coupled nested temporal ExR");
+    assert!(
+        matches!(
+            &plan.body,
+            ExecutableQuery::Affine(QueryPlan::Project(inner))
+                if matches!(inner.as_ref(), QueryPlan::Project(_))
+        ),
+        "expected nested QueryPlan::Project, got {:?}",
+        plan.body
+    );
+
+    let hand_oracle = |i: usize, w: &ExactRat| -> bool {
+        let (xs, us): (&[i64], &[i64]) = match i {
+            0 => (&[1], &[4, 3]),
+            1 => (&[1], &[4, 3]),
+            2 => (&[1], &[3]),
+            3 => (&[2], &[2, 6]),
+            4 => (&[], &[2, 6]),
+            _ => unreachable!(),
+        };
+        xs.iter().any(|&x| {
+            us.iter().any(|&u| {
+                ExactRat::from_i64(u + x).le_rat(w)
+                    && x < u
+                    && ExactRat::from_i64(x).lt_rat(&w.add(&ExactRat::from_i64(3 - i as i64)))
+            })
+        })
+    };
+
+    let w_values = [
+        ExactRat::from_i64(-2),
+        ExactRat::from_i64(0),
+        ExactRat::from_i64(3),
+        ExactRat::new(7, 2),
+        ExactRat::from_i64(4),
+        ExactRat::new(9, 2),
+        ExactRat::from_i64(5),
+        ExactRat::from_i64(8),
+        ExactRat::from_i64(12),
+    ];
+
+    assert!(!eval_plan(&plan, &trace, 3, &[ExactRat::from_i64(4)]));
+    assert!(eval_plan(&plan, &trace, 3, &[ExactRat::from_i64(8)]));
+
+    for i in 0..5 {
+        for w in &w_values {
+            let expected = hand_oracle(i, w);
+            let actual = eval_plan(&plan, &trace, i, &[w.clone()]);
+            assert_eq!(actual, expected, "mismatch at anchor i={i}, w={w:?}");
+        }
+    }
 }

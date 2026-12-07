@@ -26,6 +26,7 @@ pub enum CudaFallbackReason {
     IndexExceedsU32,
     BelowGpuThreshold,
     HardwareUnavailable,
+    DeviceRuntimeFailure,
 }
 
 /// Two-limb exact signed 128-bit integer (`value = hi * 2^64 + lo`), 8-byte aligned.

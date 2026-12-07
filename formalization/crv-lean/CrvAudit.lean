@@ -3,6 +3,7 @@ import CrvBlock1
 import CrvBlock2
 import CrvBlock3
 import CrvBlock4
+import CrvBlock5
 import Lean.Util.CollectAxioms
 
 /-!
@@ -51,6 +52,7 @@ section HeadlineChecks
 #check @CRV.sorted_cell_sign_invariant
 #check @CRV.sorted_cell_rqc_complete_Q_to_R
 #check @CRV.QFLinearFormula.symbolicElim1_sound
+#check @CRV.QFLinearFormula.vsubstCandidates_length_le
 #check @CRV.QFLinearFormula.symbolicElimMany_sound
 #check @CRV.nested_example_m1
 #check @CRV.instantiateRel_sound
@@ -77,13 +79,27 @@ section HeadlineChecks
 #check @CrvBlock4.hellyDeque_amortized_bound
 #check @CrvBlock4.HellyDeque.exclCounts_work_le
 
+-- Block 5: Efficient Discrete Integer (LIA) RQC & Symbolic/Temporal Compiler
+#check @CRV.liaSignSplit_sound
+#check @CRV.liaHellyDecide_iff_exists
+#check @CRV.liaHelly_skips_E_when_wide
+#check @CRV.buildLiaSamples_nonempty
+#check @CRV.buildLiaSamples_length_le
+#check @CRV.buildLiaSamples_length_le_unit
+#check @CRV.buildLiaSamples_strictMono
+#check @CRV.mem_buildLiaSamples_of_mem
+#check @CRV.lia_rqc_complete
+#check @CRV.tieredLiaDecide1_sound
+#check @CRV.QFIntFormula.symbolicElimLia1_sound
+#check @CRV.compileLIA_sound
+
 end HeadlineChecks
 
 open Lean Elab Command in
 run_cmd do
   let env ← getEnv
   let allowed : Array Name := #[`propext, `Classical.choice, `Quot.sound]
-  let roots : Array Name := #[`EventSequence, `Logic, `CrvBase, `CrvBlock1, `CrvBlock2, `CrvBlock3, `CrvBlock4]
+  let roots : Array Name := #[`EventSequence, `Logic, `CrvBase, `CrvBlock1, `CrvBlock2, `CrvBlock3, `CrvBlock4, `CrvBlock5]
   let mut count : Nat := 0
   for (name, info) in env.constants.toList do
     if let some mod := env.getModuleIdxFor? name |>.bind (env.header.modules[·]?) then
