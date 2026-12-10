@@ -1,0 +1,50 @@
+# provenance: {"timestamp_utc":"2026-12-10T08:44:29Z","git_commit":"f73f73ce67fd897fee4fe167c7a2e434a2396e46","git_dirty":true,"source_tree_sha256":"d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471","source_file_count":111,"rustc_version":"rustc 1.100.1 (20ddd0171 2026-11-25)","verus_version":"not-found","lean_toolchain":"unknown","z3_version":"Z3 version 4.8.12 - 64 bit","cpu_model":"Intel(R) Xeon(R) CPU @ 2.00GHz","cpu_logical_cores":2,"host_ram_kib":13286924,"gpu_device":"Tesla T4, 580.82.07","rayon_num_threads_env":"unset (per-run pool)","prng_seed":20261205,"profile":"pilot","cli_invocations":["crv check-policy --policy <path> --json","crv eval-core --policy <path> --trace <path> [--trace <path>...] --json","crv eval-temporal --trace <path> --op <since|until> --interval <json> --mode <merge|bsearch|since-queue|single-anchor|cuda-sim-bsearch|cuda-sim-merge> --json","crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] --json","/content/work/crv-rust/target/release/crv-bench claim3 --repo-root /content/work --profile pilot --out-dir /content/results/claim3_pilot"]}
+n,k_partitions,skew,backend,execution_target,median_ms,iqr_ms,marshal_median_ms,dispatch_median_ms,h2d_ms,kernel_median_ms,d2h_ms,fallback_triggered,fallback_reason,throughput_meps,parity_ok
+50000,1,uniform,cpu_rayon16_merge,CPU-Rayon-16T,60.496302,8.898281,0.000000,0.000000,null,null,null,false,none,0.8265,true
+50000,1,uniform,cpu_rayon16_bsearch,CPU-Rayon-16T,59.108614,1.347779,0.000000,0.000000,null,null,null,false,none,0.8459,true
+50000,1,uniform,cuda_sim_bsearch,CpuSim,11.659669,0.646399,4.036509,5.942525,null,null,null,false,none,4.2883,true
+50000,1,uniform,cuda_sim_merge,CpuSim,8.389712,0.092039,3.988691,2.771288,null,null,null,false,none,5.9597,true
+50000,1,uniform,cuda_hw_bsearch,CudaHardware(Tesla T4),6.790442,0.230839,4.187100,1.174390,0.281248,0.145920,0.026144,false,none,7.3633,true
+50000,1,uniform,cuda_hw_merge,CudaHardware(Tesla T4),7.301583,0.225223,4.056724,1.637272,0.292608,0.611488,0.028432,false,none,6.8478,true
+50000,1,heavy_ties,cpu_rayon16_merge,CPU-Rayon-16T,54.861634,1.591619,0.000000,0.000000,null,null,null,false,none,0.9114,true
+50000,1,heavy_ties,cpu_rayon16_bsearch,CPU-Rayon-16T,58.996219,0.342988,0.000000,0.000000,null,null,null,false,none,0.8475,true
+50000,1,heavy_ties,cuda_sim_bsearch,CpuSim,11.294739,0.315330,3.694236,6.336415,null,null,null,false,none,4.4268,true
+50000,1,heavy_ties,cuda_sim_merge,CpuSim,7.414093,0.313796,3.765387,2.406474,null,null,null,false,none,6.7439,true
+50000,1,heavy_ties,cuda_hw_bsearch,CudaHardware(Tesla T4),6.268912,0.150713,3.814806,1.249795,0.286160,0.192352,0.028704,false,none,7.9759,true
+50000,1,heavy_ties,cuda_hw_merge,CudaHardware(Tesla T4),7.107708,0.099837,3.830793,1.862934,0.305408,0.799216,0.027440,false,none,7.0346,true
+50000,16,uniform,cpu_rayon16_merge,CPU-Rayon-16T,57.965206,2.073963,0.000000,0.000000,null,null,null,false,none,0.8626,true
+50000,16,uniform,cpu_rayon16_bsearch,CPU-Rayon-16T,46.082562,1.192558,0.000000,0.000000,null,null,null,false,none,1.0850,true
+50000,16,uniform,cuda_sim_bsearch,CpuSim,17.180329,0.379862,7.779363,5.037999,null,null,null,false,none,2.9103,true
+50000,16,uniform,cuda_sim_merge,CpuSim,14.955409,0.318002,7.564555,2.721972,null,null,null,false,none,3.3433,true
+50000,16,uniform,cuda_hw_bsearch,CudaHardware(Tesla T4),13.727151,5.197526,7.797902,1.270808,0.309552,0.182640,0.028368,false,none,3.6424,true
+50000,16,uniform,cuda_hw_merge,CudaHardware(Tesla T4),24.731778,1.996134,10.942026,6.565653,0.315648,5.145120,0.039520,false,none,2.0217,true
+50000,16,heavy_ties,cpu_rayon16_merge,CPU-Rayon-16T,100.685575,1.225734,0.000000,0.000000,null,null,null,false,none,0.4966,true
+50000,16,heavy_ties,cpu_rayon16_bsearch,CPU-Rayon-16T,88.179283,11.783592,0.000000,0.000000,null,null,null,false,none,0.5670,true
+50000,16,heavy_ties,cuda_sim_bsearch,CpuSim,14.287822,0.191073,5.659546,5.692337,null,null,null,false,none,3.4995,true
+50000,16,heavy_ties,cuda_sim_merge,CpuSim,11.191809,0.271576,5.714668,2.433151,null,null,null,false,none,4.4676,true
+50000,16,heavy_ties,cuda_hw_bsearch,CudaHardware(Tesla T4),10.086657,0.231559,5.900275,1.255287,0.287760,0.184000,0.026320,false,none,4.9570,true
+50000,16,heavy_ties,cuda_hw_merge,CudaHardware(Tesla T4),15.095781,0.197112,5.894559,6.285622,0.296480,5.242160,0.032384,false,none,3.3122,true
+50000,256,uniform,cpu_rayon16_merge,CPU-Rayon-16T,59.177346,1.593444,0.000000,0.000000,null,null,null,false,none,0.8449,true
+50000,256,uniform,cpu_rayon16_bsearch,CPU-Rayon-16T,35.138241,1.478994,0.000000,0.000000,null,null,null,false,none,1.4230,true
+50000,256,uniform,cuda_sim_bsearch,CpuSim,23.106795,1.258810,11.833319,3.767195,null,null,null,false,none,2.1639,true
+50000,256,uniform,cuda_sim_merge,CpuSim,21.716234,0.249517,11.067090,2.700276,null,null,null,false,none,2.3024,true
+50000,256,uniform,cuda_hw_bsearch,CudaHardware(Tesla T4),20.592511,0.558072,11.283248,1.242722,0.291536,0.180112,0.028960,false,none,2.4281,true
+50000,256,uniform,cuda_hw_merge,CudaHardware(Tesla T4),48.588380,1.718709,11.564573,28.992264,0.297472,27.844160,0.032032,false,none,1.0291,true
+50000,256,heavy_ties,cpu_rayon16_merge,CPU-Rayon-16T,54.887338,3.110509,0.000000,0.000000,null,null,null,false,none,0.9110,true
+50000,256,heavy_ties,cpu_rayon16_bsearch,CPU-Rayon-16T,40.327759,1.424800,0.000000,0.000000,null,null,null,false,none,1.2398,true
+50000,256,heavy_ties,cuda_sim_bsearch,CpuSim,20.429589,0.972774,9.613315,4.497041,null,null,null,false,none,2.4474,true
+50000,256,heavy_ties,cuda_sim_merge,CpuSim,17.987570,0.179647,9.535219,2.277172,null,null,null,false,none,2.7797,true
+50000,256,heavy_ties,cuda_hw_bsearch,CudaHardware(Tesla T4),17.669878,0.942456,9.848347,1.260284,0.301456,0.180256,0.029728,false,none,2.8297,true
+50000,256,heavy_ties,cuda_hw_merge,CudaHardware(Tesla T4),30.449603,6.703725,9.761363,17.258983,0.287296,13.242288,0.031888,false,none,1.6421,true
+50000,1024,uniform,cpu_rayon16_merge,CPU-Rayon-16T,65.961028,2.049207,0.000000,0.000000,null,null,null,false,none,0.7580,true
+50000,1024,uniform,cpu_rayon16_bsearch,CPU-Rayon-16T,37.872300,1.470208,0.000000,0.000000,null,null,null,false,none,1.3202,true
+50000,1024,uniform,cuda_sim_bsearch,CpuSim,40.578327,14.791391,19.654623,3.763143,null,null,null,false,none,1.2322,true
+50000,1024,uniform,cuda_sim_merge,CpuSim,41.658311,0.643219,21.088650,4.526219,null,null,null,false,none,1.2002,true
+50000,1024,uniform,cuda_hw_bsearch,CudaHardware(Tesla T4),39.036103,1.017059,20.888866,1.668840,0.308864,0.175744,0.027408,false,none,1.2809,true
+50000,1024,uniform,cuda_hw_merge,CudaHardware(Tesla T4),71.806957,16.775470,15.655215,43.442982,0.306224,42.270832,0.034400,false,none,0.6963,true
+50000,1024,heavy_ties,cpu_rayon16_merge,CPU-Rayon-16T,64.052903,6.288862,0.000000,0.000000,null,null,null,false,none,0.7806,true
+50000,1024,heavy_ties,cpu_rayon16_bsearch,CPU-Rayon-16T,37.790415,5.215100,0.000000,0.000000,null,null,null,false,none,1.3231,true
+50000,1024,heavy_ties,cuda_sim_bsearch,CpuSim,25.357734,0.801270,12.457118,3.749874,null,null,null,false,none,1.9718,true
+50000,1024,heavy_ties,cuda_sim_merge,CpuSim,24.398301,0.801844,12.716691,2.431093,null,null,null,false,none,2.0493,true
+50000,1024,heavy_ties,cuda_hw_bsearch,CudaHardware(Tesla T4),23.283884,1.000378,12.508311,1.243972,0.288800,0.175616,0.028864,false,none,2.1474,true
+50000,1024,heavy_ties,cuda_hw_merge,CudaHardware(Tesla T4),47.695108,2.095974,12.758631,25.774638,0.293792,24.685056,0.028288,false,none,1.0483,true

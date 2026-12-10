@@ -4,6 +4,7 @@ import CrvBlock2
 import CrvBlock3
 import CrvBlock4
 import CrvBlock5
+import CrvBlock6
 import Lean.Util.CollectAxioms
 
 /-!
@@ -93,13 +94,41 @@ section HeadlineChecks
 #check @CRV.QFIntFormula.symbolicElimLia1_sound
 #check @CRV.compileLIA_sound
 
+-- Block 1/4/5 Incremental: DogwoodIncremental, SharedSince, LiaHellyDeque
+#check @CRV.Dogwood.exactSumWindow_step_correct
+#check @CRV.Dogwood.internal_clamp_unsound_example
+#check @CRV.Dogwood.dedupWindow_step_correct
+#check @CrvBlock4.OneSidedSharedSinceDeque.oneSidedSharedSince_step_correct
+#check @CrvBlock4.OneSidedSharedSinceDeque.oneSidedSharedSince_step_correct_with_upper
+#check @CrvBlock4.OneSidedSharedSinceDeque.oneSidedSharedSince_amortized_bound
+#check @CrvBlock4.TwoSidedSharedSince.twoSidedSharedSince_step_correct
+#check @CRV.lia_helly_euclid_min_witness
+#check @CRV.lia_congr_count_pigeonhole
+#check @CRV.LiaHellyDeque.liaHellyDeque_step_correct
+#check @CRV.LiaHellyDeque.liaHellyDeque_pigeonhole_skips_excl
+
+-- Block 6: Nonlinear Real Arithmetic (NRA) QE & fmt.pdf RQC
+#check @CRV.sign_eval_signedPseudoRemQ_at_root
+#check @CRV.nraDecide1_sound
+#check @CRV.nra_sqrt2_example
+#check @CRV.QFPolyFormula.symbolicElimNra1_sound
+#check @CRV.QFPolyFormula.symbolicElimNraMany_sound
+#check @CRV.elimPureNRA_sound
+#check @CRV.fmt_rqc_sample_complete
+#check @CRV.rqcCollapseCore_noExR
+#check @CRV.rqcCollapseCore_sound
+#check @CRV.rqcCollapseCoreWith_sound_timesInAdom
+#check @CRV.compileNRA_sound
+#check @CRV.compileNRA_sound_rational
+#check @CRV.nra_compile_example
+
 end HeadlineChecks
 
 open Lean Elab Command in
 run_cmd do
   let env ← getEnv
   let allowed : Array Name := #[`propext, `Classical.choice, `Quot.sound]
-  let roots : Array Name := #[`EventSequence, `Logic, `CrvBase, `CrvBlock1, `CrvBlock2, `CrvBlock3, `CrvBlock4, `CrvBlock5]
+  let roots : Array Name := #[`EventSequence, `Logic, `CrvBase, `CrvBlock1, `CrvBlock2, `CrvBlock3, `CrvBlock4, `CrvBlock5, `CrvBlock6]
   let mut count : Nat := 0
   for (name, info) in env.constants.toList do
     if let some mod := env.getModuleIdxFor? name |>.bind (env.header.modules[·]?) then

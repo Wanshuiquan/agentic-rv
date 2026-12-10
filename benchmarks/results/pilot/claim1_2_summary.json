@@ -1,8 +1,10 @@
 {
   "provenance": {
-    "timestamp_utc": "2026-12-05T18:35:37Z",
-    "git_commit": "424b82d0dcd5a12f6d66a5b3fb81583f3ac1f722",
+    "timestamp_utc": "2026-12-10T08:22:23Z",
+    "git_commit": "f73f73ce67fd897fee4fe167c7a2e434a2396e46",
     "git_dirty": true,
+    "source_tree_sha256": "d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471",
+    "source_file_count": 111,
     "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
     "verus_version": "Verus Version: 0.2026.09.20.aef82ed",
     "lean_toolchain": "leanprover/lean4:v4.36.0",
@@ -36,20 +38,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00019500000000000002,
-        "iqr_ms": 9.999999999999999e-6,
-        "min_ms": 0.00018,
-        "max_ms": 0.00034
+        "median_ms": 0.000905,
+        "iqr_ms": 0.00024249999999999999,
+        "min_ms": 0.00082,
+        "max_ms": 0.00139
       },
       "eval_traces_count": 2,
       "eval_total_points": 3,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00085,
-        "iqr_ms": 0.000017499999999999937,
-        "min_ms": 0.00083,
-        "max_ms": 0.00111
+        "median_ms": 0.00347,
+        "iqr_ms": 0.00010500000000000049,
+        "min_ms": 0.0034,
+        "max_ms": 0.00374
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -74,20 +76,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00019500000000000002,
-        "iqr_ms": 9.999999999999999e-6,
-        "min_ms": 0.00018,
-        "max_ms": 0.0003
+        "median_ms": 0.000825,
+        "iqr_ms": 0.00006999999999999997,
+        "min_ms": 0.00077,
+        "max_ms": 0.00105
       },
       "eval_traces_count": 2,
       "eval_total_points": 3,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.000535,
-        "iqr_ms": 0.000010000000000000026,
-        "min_ms": 0.00053,
-        "max_ms": 0.00074
+        "median_ms": 0.0017699999999999999,
+        "iqr_ms": 0.00004500000000000012,
+        "min_ms": 0.00172,
+        "max_ms": 0.002
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -112,20 +114,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00019500000000000002,
-        "iqr_ms": 0.000024999999999999984,
-        "min_ms": 0.00018,
-        "max_ms": 0.00025
+        "median_ms": 0.00086,
+        "iqr_ms": 0.00003499999999999998,
+        "min_ms": 0.00082,
+        "max_ms": 0.00112
       },
       "eval_traces_count": 2,
       "eval_total_points": 3,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00084,
-        "iqr_ms": 0.00004749999999999991,
-        "min_ms": 0.00083,
-        "max_ms": 0.00116
+        "median_ms": 0.0032050000000000004,
+        "iqr_ms": 0.00010749999999999952,
+        "min_ms": 0.00315,
+        "max_ms": 0.00363
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -150,20 +152,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00026,
-        "iqr_ms": 0.0000425,
-        "min_ms": 0.00024,
-        "max_ms": 0.00047
+        "median_ms": 0.001175,
+        "iqr_ms": 0.00008000000000000021,
+        "min_ms": 0.00114,
+        "max_ms": 0.00149
       },
       "eval_traces_count": 1,
       "eval_total_points": 5,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00563,
-        "iqr_ms": 0.00017,
-        "min_ms": 0.00522,
-        "max_ms": 0.00748
+        "median_ms": 0.018515,
+        "iqr_ms": 0.000565000000000003,
+        "min_ms": 0.01807,
+        "max_ms": 0.01917
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -188,20 +190,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.000285,
-        "iqr_ms": 0.00006500000000000001,
-        "min_ms": 0.00027,
-        "max_ms": 0.00067
+        "median_ms": 0.001205,
+        "iqr_ms": 0.00005750000000000004,
+        "min_ms": 0.00116,
+        "max_ms": 0.00151
       },
       "eval_traces_count": 2,
       "eval_total_points": 8,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00836,
-        "iqr_ms": 0.00026000000000000155,
-        "min_ms": 0.00811,
-        "max_ms": 0.02058
+        "median_ms": 0.0315,
+        "iqr_ms": 0.001292499999999995,
+        "min_ms": 0.03116,
+        "max_ms": 0.03844
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -226,20 +228,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.001495,
-        "iqr_ms": 0.00027500000000000007,
-        "min_ms": 0.00133,
-        "max_ms": 0.00215
+        "median_ms": 0.00668,
+        "iqr_ms": 0.000704999999999999,
+        "min_ms": 0.00547,
+        "max_ms": 0.0075
       },
       "eval_traces_count": 2,
       "eval_total_points": 5,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.005509999999999999,
-        "iqr_ms": 0.00011249999999999975,
-        "min_ms": 0.00537,
-        "max_ms": 0.00576
+        "median_ms": 0.020205,
+        "iqr_ms": 0.00047749999999999876,
+        "min_ms": 0.01974,
+        "max_ms": 0.02117
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -264,20 +266,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.000435,
-        "iqr_ms": 0.0000625,
-        "min_ms": 0.00042,
-        "max_ms": 0.0007
+        "median_ms": 0.00313,
+        "iqr_ms": 0.0001299999999999999,
+        "min_ms": 0.00302,
+        "max_ms": 0.00341
       },
       "eval_traces_count": 1,
       "eval_total_points": 1,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.000545,
-        "iqr_ms": 0.00003249999999999998,
-        "min_ms": 0.00052,
-        "max_ms": 0.00067
+        "median_ms": 0.002265,
+        "iqr_ms": 0.00011500000000000008,
+        "min_ms": 0.00221,
+        "max_ms": 0.00244
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -302,20 +304,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.0022449999999999996,
-        "iqr_ms": 0.0005124999999999995,
-        "min_ms": 0.00215,
-        "max_ms": 0.00283
+        "median_ms": 0.00733,
+        "iqr_ms": 0.0023625000000000018,
+        "min_ms": 0.00648,
+        "max_ms": 0.01024
       },
       "eval_traces_count": 9,
       "eval_total_points": 39,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 16.432703,
-        "iqr_ms": 0.12121250000000217,
-        "min_ms": 16.336852,
-        "max_ms": 16.602732
+        "median_ms": 2.462495,
+        "iqr_ms": 0.036193000000000364,
+        "min_ms": 2.424199,
+        "max_ms": 2.48549
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -340,20 +342,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.0005549999999999999,
-        "iqr_ms": 0.0001225,
-        "min_ms": 0.00052,
-        "max_ms": 0.00083
+        "median_ms": 0.00379,
+        "iqr_ms": 0.00005250000000000003,
+        "min_ms": 0.00372,
+        "max_ms": 0.00403
       },
       "eval_traces_count": 1,
       "eval_total_points": 1,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.0007650000000000001,
-        "iqr_ms": 0.000027499999999999855,
-        "min_ms": 0.00074,
-        "max_ms": 0.00109
+        "median_ms": 0.00286,
+        "iqr_ms": 0.00007999999999999978,
+        "min_ms": 0.00279,
+        "max_ms": 0.00306
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -378,20 +380,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.000605,
-        "iqr_ms": 0.00015999999999999999,
-        "min_ms": 0.00058,
-        "max_ms": 0.00143
+        "median_ms": 0.00408,
+        "iqr_ms": 0.0002900000000000003,
+        "min_ms": 0.0039,
+        "max_ms": 0.00452
       },
       "eval_traces_count": 1,
       "eval_total_points": 1,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00075,
-        "iqr_ms": 0.00003500000000000009,
-        "min_ms": 0.00073,
-        "max_ms": 0.00084
+        "median_ms": 0.00311,
+        "iqr_ms": 0.00015999999999999999,
+        "min_ms": 0.00298,
+        "max_ms": 0.00339
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -416,20 +418,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.000615,
-        "iqr_ms": 0.00015250000000000007,
-        "min_ms": 0.00057,
-        "max_ms": 0.00131
+        "median_ms": 0.004005,
+        "iqr_ms": 0.00017250000000000078,
+        "min_ms": 0.00395,
+        "max_ms": 0.00456
       },
       "eval_traces_count": 1,
       "eval_total_points": 1,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.0008,
-        "iqr_ms": 0.0000425,
-        "min_ms": 0.00077,
-        "max_ms": 0.00088
+        "median_ms": 0.003065,
+        "iqr_ms": 0.00016250000000000032,
+        "min_ms": 0.00294,
+        "max_ms": 0.00329
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -454,20 +456,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.000335,
-        "iqr_ms": 0.000024999999999999957,
-        "min_ms": 0.00031,
-        "max_ms": 0.00057
+        "median_ms": 0.00249,
+        "iqr_ms": 0.00009999999999999983,
+        "min_ms": 0.00243,
+        "max_ms": 0.00266
       },
       "eval_traces_count": 1,
       "eval_total_points": 1,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00048,
-        "iqr_ms": 0.000027500000000000018,
-        "min_ms": 0.00047,
-        "max_ms": 0.00054
+        "median_ms": 0.002005,
+        "iqr_ms": 0.00005500000000000036,
+        "min_ms": 0.00197,
+        "max_ms": 0.0021
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -492,20 +494,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.001155,
-        "iqr_ms": 0.00017500000000000024,
-        "min_ms": 0.00107,
-        "max_ms": 0.00207
+        "median_ms": 0.00464,
+        "iqr_ms": 0.0006775000000000002,
+        "min_ms": 0.00445,
+        "max_ms": 0.00598
       },
       "eval_traces_count": 2,
       "eval_total_points": 5,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.0045000000000000005,
-        "iqr_ms": 0.0001774999999999997,
-        "min_ms": 0.00436,
-        "max_ms": 0.00473
+        "median_ms": 0.016980000000000002,
+        "iqr_ms": 0.00014749999999999833,
+        "min_ms": 0.01671,
+        "max_ms": 0.01745
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -530,20 +532,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00116,
-        "iqr_ms": 0.00030000000000000014,
-        "min_ms": 0.00108,
-        "max_ms": 0.00173
+        "median_ms": 0.00583,
+        "iqr_ms": 0.00041250000000000054,
+        "min_ms": 0.00544,
+        "max_ms": 0.00731
       },
       "eval_traces_count": 1,
       "eval_total_points": 1,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.006915,
-        "iqr_ms": 0.00013250000000000067,
-        "min_ms": 0.00676,
-        "max_ms": 0.00737
+        "median_ms": 0.009295,
+        "iqr_ms": 0.00004750000000000067,
+        "min_ms": 0.00914,
+        "max_ms": 0.00937
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -568,20 +570,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.000155,
-        "iqr_ms": 0.000020000000000000025,
-        "min_ms": 0.00014,
-        "max_ms": 0.00028
+        "median_ms": 0.00128,
+        "iqr_ms": 0.00007249999999999986,
+        "min_ms": 0.00121,
+        "max_ms": 0.00156
       },
       "eval_traces_count": 1,
       "eval_total_points": 1,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.000315,
-        "iqr_ms": 0.000010000000000000026,
-        "min_ms": 0.0003,
-        "max_ms": 0.00035
+        "median_ms": 0.00104,
+        "iqr_ms": 0.000027499999999999964,
+        "min_ms": 0.001,
+        "max_ms": 0.00122
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -606,20 +608,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.000605,
-        "iqr_ms": 0.00013499999999999992,
-        "min_ms": 0.00058,
-        "max_ms": 0.00109
+        "median_ms": 0.004365000000000001,
+        "iqr_ms": 0.00042500000000000003,
+        "min_ms": 0.00414,
+        "max_ms": 0.0056
       },
       "eval_traces_count": 1,
       "eval_total_points": 1,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.0115,
-        "iqr_ms": 0.00043249999999999886,
-        "min_ms": 0.0112,
-        "max_ms": 0.01263
+        "median_ms": 0.01475,
+        "iqr_ms": 0.00042000000000000023,
+        "min_ms": 0.01464,
+        "max_ms": 0.01623
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -644,20 +646,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00065,
-        "iqr_ms": 0.00005499999999999993,
-        "min_ms": 0.00064,
-        "max_ms": 0.00098
+        "median_ms": 0.004135,
+        "iqr_ms": 0.0002699999999999994,
+        "min_ms": 0.00397,
+        "max_ms": 0.00549
       },
       "eval_traces_count": 1,
       "eval_total_points": 1,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.01049,
-        "iqr_ms": 0.0004574999999999996,
-        "min_ms": 0.01029,
-        "max_ms": 0.01142
+        "median_ms": 0.014169999999999999,
+        "iqr_ms": 0.0004425000000000002,
+        "min_ms": 0.01369,
+        "max_ms": 0.01592
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -682,20 +684,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00079,
-        "iqr_ms": 0.00010999999999999996,
-        "min_ms": 0.000769,
-        "max_ms": 0.00109
+        "median_ms": 0.00341,
+        "iqr_ms": 0.00030750000000000005,
+        "min_ms": 0.0031,
+        "max_ms": 0.00406
       },
       "eval_traces_count": 2,
       "eval_total_points": 5,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.006835,
-        "iqr_ms": 0.00016000000000000042,
-        "min_ms": 0.00668,
-        "max_ms": 0.00739
+        "median_ms": 0.0162895,
+        "iqr_ms": 0.00028749999999999956,
+        "min_ms": 0.01614,
+        "max_ms": 0.01714
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -720,20 +722,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00017,
-        "iqr_ms": 0.000022499999999999978,
-        "min_ms": 0.00016,
-        "max_ms": 0.00027
+        "median_ms": 0.00096,
+        "iqr_ms": 0.00008000000000000021,
+        "min_ms": 0.0009,
+        "max_ms": 0.00119
       },
       "eval_traces_count": 2,
       "eval_total_points": 2,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.000625,
-        "iqr_ms": 0.000017500000000000046,
-        "min_ms": 0.00061,
-        "max_ms": 0.00105
+        "median_ms": 0.002395,
+        "iqr_ms": 0.00001749999999999972,
+        "min_ms": 0.00235,
+        "max_ms": 0.00292
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -758,20 +760,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00026,
-        "iqr_ms": 0.0001875,
-        "min_ms": 0.00023,
-        "max_ms": 0.00121
+        "median_ms": 0.001225,
+        "iqr_ms": 0.00019500000000000008,
+        "min_ms": 0.00116,
+        "max_ms": 0.00211
       },
       "eval_traces_count": 1,
       "eval_total_points": 1,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00052,
-        "iqr_ms": 0.000019999999999999944,
-        "min_ms": 0.0005,
-        "max_ms": 0.00059
+        "median_ms": 0.00185,
+        "iqr_ms": 0.00005499999999999993,
+        "min_ms": 0.00182,
+        "max_ms": 0.00198
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -796,20 +798,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00134,
-        "iqr_ms": 0.00022250000000000004,
-        "min_ms": 0.00121,
-        "max_ms": 0.00235
+        "median_ms": 0.00246,
+        "iqr_ms": 0.0003250000000000002,
+        "min_ms": 0.00237,
+        "max_ms": 0.00387
       },
       "eval_traces_count": 2,
       "eval_total_points": 2,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.00099,
-        "iqr_ms": 0.00003749999999999999,
-        "min_ms": 0.00096,
-        "max_ms": 0.00125
+        "median_ms": 0.00513,
+        "iqr_ms": 0.00010250000000000016,
+        "min_ms": 0.00504,
+        "max_ms": 0.00555
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -834,20 +836,20 @@
       "compile_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.0016450000000000002,
-        "iqr_ms": 0.0002474999999999999,
-        "min_ms": 0.00145,
-        "max_ms": 0.00812
+        "median_ms": 0.0054199999999999995,
+        "iqr_ms": 0.0005900000000000002,
+        "min_ms": 0.00515,
+        "max_ms": 0.00638
       },
       "eval_traces_count": 2,
       "eval_total_points": 4,
       "eval_stats": {
         "warmup_runs": 3,
         "timed_runs": 10,
-        "median_ms": 0.008764999999999998,
-        "iqr_ms": 0.0003024999999999972,
-        "min_ms": 0.00863,
-        "max_ms": 0.00968
+        "median_ms": 0.02611,
+        "iqr_ms": 0.00047249999999999723,
+        "min_ms": 0.02568,
+        "max_ms": 0.03193
       },
       "expected_verdict_mismatches": 0,
       "z3_summary": {
@@ -939,109 +941,109 @@
       "check_name": "eval-dogwood:P1.1:traces/micro/p1_1_pos_alice.jsonl:adapter",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_1_pinned_tool_ordering.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_1_pos_alice.jsonl --eval-mode adapter --json --partition",
       "passed": true,
-      "detail": "matched 2 leaves"
+      "detail": "matched 2 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.1:traces/micro/p1_1_pos_alice.jsonl:bool",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_1_pinned_tool_ordering.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_1_pos_alice.jsonl --eval-mode bool --json --partition",
       "passed": true,
-      "detail": "matched 2 leaves"
+      "detail": "matched 2 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.1:traces/micro/p1_1_pos_alice.jsonl:rows",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_1_pinned_tool_ordering.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_1_pos_alice.jsonl --eval-mode rows --json --partition",
       "passed": true,
-      "detail": "matched 2 leaves"
+      "detail": "matched 2 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.1:traces/micro/p1_1_cross_tenant_bob.jsonl:adapter",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_1_pinned_tool_ordering.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_1_cross_tenant_bob.jsonl --eval-mode adapter --json --partition",
       "passed": true,
-      "detail": "matched 2 leaves"
+      "detail": "matched 2 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.1:traces/micro/p1_1_cross_tenant_bob.jsonl:bool",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_1_pinned_tool_ordering.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_1_cross_tenant_bob.jsonl --eval-mode bool --json --partition",
       "passed": true,
-      "detail": "matched 2 leaves"
+      "detail": "matched 2 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.1:traces/micro/p1_1_cross_tenant_bob.jsonl:rows",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_1_pinned_tool_ordering.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_1_cross_tenant_bob.jsonl --eval-mode rows --json --partition",
       "passed": true,
-      "detail": "matched 2 leaves"
+      "detail": "matched 2 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.2:traces/micro/p1_2_dedup_and_i128_sum.jsonl:adapter",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_2_unpinned_spending_cap.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_2_dedup_and_i128_sum.jsonl --eval-mode adapter --json",
       "passed": true,
-      "detail": "matched 4 leaves"
+      "detail": "matched 4 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.2:traces/micro/p1_2_dedup_and_i128_sum.jsonl:bool",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_2_unpinned_spending_cap.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_2_dedup_and_i128_sum.jsonl --eval-mode bool --json",
       "passed": true,
-      "detail": "matched 4 leaves"
+      "detail": "matched 4 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.2:traces/micro/p1_2_dedup_and_i128_sum.jsonl:rows",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_2_unpinned_spending_cap.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_2_dedup_and_i128_sum.jsonl --eval-mode rows --json",
       "passed": true,
-      "detail": "matched 4 leaves"
+      "detail": "matched 4 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.3:traces/micro/p1_3_taubench_ok.jsonl:adapter",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_3_taubench_tool_safety.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_3_taubench_ok.jsonl --eval-mode adapter --json --partition",
       "passed": true,
-      "detail": "matched 3 leaves"
+      "detail": "matched 3 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.3:traces/micro/p1_3_taubench_ok.jsonl:bool",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_3_taubench_tool_safety.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_3_taubench_ok.jsonl --eval-mode bool --json --partition",
       "passed": true,
-      "detail": "matched 3 leaves"
+      "detail": "matched 3 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.3:traces/micro/p1_3_taubench_ok.jsonl:rows",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_3_taubench_tool_safety.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_3_taubench_ok.jsonl --eval-mode rows --json --partition",
       "passed": true,
-      "detail": "matched 3 leaves"
+      "detail": "matched 3 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.3:traces/micro/p1_3_taubench_null_unresolved.jsonl:adapter",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_3_taubench_tool_safety.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_3_taubench_null_unresolved.jsonl --eval-mode adapter --json --partition",
       "passed": true,
-      "detail": "matched 3 leaves"
+      "detail": "matched 3 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.3:traces/micro/p1_3_taubench_null_unresolved.jsonl:bool",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_3_taubench_tool_safety.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_3_taubench_null_unresolved.jsonl --eval-mode bool --json --partition",
       "passed": true,
-      "detail": "matched 3 leaves"
+      "detail": "matched 3 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.3:traces/micro/p1_3_taubench_null_unresolved.jsonl:rows",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_3_taubench_tool_safety.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_3_taubench_null_unresolved.jsonl --eval-mode rows --json --partition",
       "passed": true,
-      "detail": "matched 3 leaves"
+      "detail": "matched 3 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.4:traces/micro/p1_4_aba_isolation.jsonl:adapter",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_4_partitioned_multitenant.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_4_aba_isolation.jsonl --eval-mode adapter --json --partition",
       "passed": true,
-      "detail": "matched 2 leaves"
+      "detail": "matched 2 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.4:traces/micro/p1_4_aba_isolation.jsonl:bool",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_4_partitioned_multitenant.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_4_aba_isolation.jsonl --eval-mode bool --json --partition",
       "passed": true,
-      "detail": "matched 2 leaves"
+      "detail": "matched 2 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood:P1.4:traces/micro/p1_4_aba_isolation.jsonl:rows",
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-dogwood --policy /home/heyang-li/research/Rv/benchmarks/policies/p1_4_partitioned_multitenant.json --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p1_4_aba_isolation.jsonl --eval-mode rows --json --partition",
       "passed": true,
-      "detail": "matched 2 leaves"
+      "detail": "matched 2 leaves (manifest)"
     },
     {
       "check_name": "eval-dogwood-reject:P1.4",
@@ -1132,6 +1134,12 @@
       "command": "/home/heyang-li/research/Rv/crv-rust/target/release/crv eval-temporal --trace /home/heyang-li/research/Rv/benchmarks/traces/micro/p2_2_delayed_temporal.jsonl --op since --interval {\"left\":1,\"right\":4,\"left_open\":true,\"right_open\":false} --mode single-anchor",
       "passed": true,
       "detail": "rejected 0 not in I cleanly"
+    },
+    {
+      "check_name": "eval-temporal:P2.2:all-modes-vs-ref",
+      "command": "direct_since_ref & parallel_since_with_mode (P2.2)",
+      "passed": true,
+      "detail": "all 5 modes matched 5 reference verdicts"
     },
     {
       "check_name": "check-policy:P2.3",

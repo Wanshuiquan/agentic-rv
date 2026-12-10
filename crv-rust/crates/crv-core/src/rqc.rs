@@ -810,7 +810,6 @@ pub fn build_sample_points(roots: &[ExactRat]) -> (samples: Vec<ExactRat>)
 } // verus!
 
 /// 1-variable Boolean LRA combination compiled by `tiered_decide_1`.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoolLRA {
     Atom(LinearAtom1D),
     Guard(bool),
@@ -818,6 +817,169 @@ pub enum BoolLRA {
     Conj(Box<BoolLRA>, Box<BoolLRA>),
     Disj(Box<BoolLRA>, Box<BoolLRA>),
 }
+
+impl Drop for BoolLRA {
+    fn drop(&mut self) {
+        #[inline]
+        fn is_leaf(n: &BoolLRA) -> bool {
+            matches!(n, BoolLRA::Atom(_) | BoolLRA::Guard(_))
+        }
+        #[inline]
+        fn all_children_leaves(n: &BoolLRA) -> bool {
+            match n {
+                BoolLRA::Atom(_) | BoolLRA::Guard(_) => true,
+                BoolLRA::Neg(p) => is_leaf(p),
+                BoolLRA::Conj(p, q) | BoolLRA::Disj(p, q) => is_leaf(p) && is_leaf(q),
+            }
+        }
+        #[inline]
+        fn drain(n: &mut BoolLRA, stack: &mut Vec<BoolLRA>) {
+            match n {
+                BoolLRA::Atom(_) | BoolLRA::Guard(_) => {}
+                BoolLRA::Neg(p) => {
+                    if !is_leaf(p) {
+                        stack.push(std::mem::replace(p.as_mut(), BoolLRA::Guard(false)));
+                    }
+                }
+                BoolLRA::Conj(p, q) | BoolLRA::Disj(p, q) => {
+                    if !is_leaf(q) {
+                        stack.push(std::mem::replace(q.as_mut(), BoolLRA::Guard(false)));
+                    }
+                    if !is_leaf(p) {
+                        stack.push(std::mem::replace(p.as_mut(), BoolLRA::Guard(false)));
+                    }
+                }
+            }
+        }
+        if all_children_leaves(self) {
+            return;
+        }
+        let mut stack: Vec<BoolLRA> = Vec::new();
+        drain(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            drain(&mut node, &mut stack);
+        }
+    }
+}
+
+impl core::fmt::Debug for BoolLRA {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        enum Tok<'a> {
+            Enter(&'a BoolLRA),
+            Str(&'static str),
+        }
+        let mut stack = vec![Tok::Enter(self)];
+        while let Some(tok) = stack.pop() {
+            match tok {
+                Tok::Str(s) => f.write_str(s)?,
+                Tok::Enter(node) => match node {
+                    BoolLRA::Atom(a) => f.debug_tuple("Atom").field(a).finish()?,
+                    BoolLRA::Guard(b) => f.debug_tuple("Guard").field(b).finish()?,
+                    BoolLRA::Neg(p) => {
+                        f.write_str("Neg(")?;
+                        stack.push(Tok::Str(")"));
+                        stack.push(Tok::Enter(p));
+                    }
+                    BoolLRA::Conj(p, q) => {
+                        f.write_str("Conj(")?;
+                        stack.push(Tok::Str(")"));
+                        stack.push(Tok::Enter(q));
+                        stack.push(Tok::Str(", "));
+                        stack.push(Tok::Enter(p));
+                    }
+                    BoolLRA::Disj(p, q) => {
+                        f.write_str("Disj(")?;
+                        stack.push(Tok::Str(")"));
+                        stack.push(Tok::Enter(q));
+                        stack.push(Tok::Str(", "));
+                        stack.push(Tok::Enter(p));
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Clone for BoolLRA {
+    fn clone(&self) -> Self {
+        enum Op<'a> {
+            Enter(&'a BoolLRA),
+            ExitNeg,
+            ExitConj,
+            ExitDisj,
+        }
+        let mut ops = vec![Op::Enter(self)];
+        let mut vals: Vec<BoolLRA> = Vec::new();
+        while let Some(op) = ops.pop() {
+            match op {
+                Op::Enter(node) => match node {
+                    BoolLRA::Atom(a) => vals.push(BoolLRA::Atom(a.clone())),
+                    BoolLRA::Guard(b) => vals.push(BoolLRA::Guard(*b)),
+                    BoolLRA::Neg(p) => {
+                        ops.push(Op::ExitNeg);
+                        ops.push(Op::Enter(p));
+                    }
+                    BoolLRA::Conj(p, q) => {
+                        ops.push(Op::ExitConj);
+                        ops.push(Op::Enter(q));
+                        ops.push(Op::Enter(p));
+                    }
+                    BoolLRA::Disj(p, q) => {
+                        ops.push(Op::ExitDisj);
+                        ops.push(Op::Enter(q));
+                        ops.push(Op::Enter(p));
+                    }
+                },
+                Op::ExitNeg => {
+                    let p = vals.pop().unwrap();
+                    vals.push(BoolLRA::Neg(Box::new(p)));
+                }
+                Op::ExitConj => {
+                    let q = vals.pop().unwrap();
+                    let p = vals.pop().unwrap();
+                    vals.push(BoolLRA::Conj(Box::new(p), Box::new(q)));
+                }
+                Op::ExitDisj => {
+                    let q = vals.pop().unwrap();
+                    let p = vals.pop().unwrap();
+                    vals.push(BoolLRA::Disj(Box::new(p), Box::new(q)));
+                }
+            }
+        }
+        vals.pop().unwrap()
+    }
+}
+
+impl PartialEq for BoolLRA {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((lhs, rhs)) = stack.pop() {
+            match (lhs, rhs) {
+                (BoolLRA::Atom(a), BoolLRA::Atom(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (BoolLRA::Guard(a), BoolLRA::Guard(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (BoolLRA::Neg(p1), BoolLRA::Neg(p2)) => stack.push((p1, p2)),
+                (BoolLRA::Conj(p1, q1), BoolLRA::Conj(p2, q2))
+                | (BoolLRA::Disj(p1, q1), BoolLRA::Disj(p2, q2)) => {
+                    stack.push((q1, q2));
+                    stack.push((p1, p2));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Eq for BoolLRA {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RqcTierUsed {
@@ -827,13 +989,51 @@ pub enum RqcTierUsed {
 
 impl BoolLRA {
     pub fn eval_rat(&self, z: &ExactRat) -> bool {
-        match self {
-            BoolLRA::Atom(a) => a.eval_rat(z),
-            BoolLRA::Guard(b) => *b,
-            BoolLRA::Neg(p) => !p.eval_rat(z),
-            BoolLRA::Conj(p, q) => p.eval_rat(z) && q.eval_rat(z),
-            BoolLRA::Disj(p, q) => p.eval_rat(z) || q.eval_rat(z),
+        enum Op<'a> {
+            Enter(&'a BoolLRA),
+            ExitNeg,
+            AfterConjLeft(&'a BoolLRA),
+            AfterDisjLeft(&'a BoolLRA),
         }
+        let mut ops = vec![Op::Enter(self)];
+        let mut vals: Vec<bool> = Vec::new();
+        while let Some(op) = ops.pop() {
+            match op {
+                Op::Enter(node) => match node {
+                    BoolLRA::Atom(a) => vals.push(a.eval_rat(z)),
+                    BoolLRA::Guard(b) => vals.push(*b),
+                    BoolLRA::Neg(p) => {
+                        ops.push(Op::ExitNeg);
+                        ops.push(Op::Enter(p));
+                    }
+                    BoolLRA::Conj(p, q) => {
+                        ops.push(Op::AfterConjLeft(q));
+                        ops.push(Op::Enter(p));
+                    }
+                    BoolLRA::Disj(p, q) => {
+                        ops.push(Op::AfterDisjLeft(q));
+                        ops.push(Op::Enter(p));
+                    }
+                },
+                Op::ExitNeg => {
+                    let b = vals.pop().unwrap();
+                    vals.push(!b);
+                }
+                Op::AfterConjLeft(q) => {
+                    if *vals.last().unwrap() {
+                        vals.pop();
+                        ops.push(Op::Enter(q));
+                    }
+                }
+                Op::AfterDisjLeft(q) => {
+                    if !*vals.last().unwrap() {
+                        vals.pop();
+                        ops.push(Op::Enter(q));
+                    }
+                }
+            }
+        }
+        vals.pop().unwrap()
     }
 
     pub fn roots_of(&self) -> Vec<ExactRat> {
@@ -843,34 +1043,38 @@ impl BoolLRA {
     }
 
     fn collect_roots(&self, out: &mut Vec<ExactRat>) {
-        match self {
-            BoolLRA::Atom(a) => {
-                if let Some(r) = a.root() {
-                    out.push(r);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                BoolLRA::Atom(a) => {
+                    if let Some(r) = a.root() {
+                        out.push(r);
+                    }
                 }
-            }
-            BoolLRA::Guard(_) => {}
-            BoolLRA::Neg(p) => p.collect_roots(out),
-            BoolLRA::Conj(p, q) | BoolLRA::Disj(p, q) => {
-                p.collect_roots(out);
-                q.collect_roots(out);
+                BoolLRA::Guard(_) => {}
+                BoolLRA::Neg(p) => stack.push(p),
+                BoolLRA::Conj(p, q) | BoolLRA::Disj(p, q) => {
+                    stack.push(q);
+                    stack.push(p);
+                }
             }
         }
     }
 
     pub fn collect_conj(&self, acc: &mut ConjBounds) -> bool {
-        match self {
-            BoolLRA::Atom(a) => {
-                acc.push_sign_split(sign_split_bound(&a.a, &a.b, a.op));
-                true
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                BoolLRA::Atom(a) => acc.push_sign_split(sign_split_bound(&a.a, &a.b, a.op)),
+                BoolLRA::Guard(b) => acc.guards = acc.guards && *b,
+                BoolLRA::Conj(p, q) => {
+                    stack.push(q);
+                    stack.push(p);
+                }
+                BoolLRA::Neg(_) | BoolLRA::Disj(_, _) => return false,
             }
-            BoolLRA::Guard(b) => {
-                acc.guards = acc.guards && *b;
-                true
-            }
-            BoolLRA::Conj(p, q) => p.collect_conj(acc) && q.collect_conj(acc),
-            BoolLRA::Neg(_) | BoolLRA::Disj(_, _) => false,
         }
+        true
     }
 
     pub fn flatten_conj(&self) -> Option<ConjBounds> {

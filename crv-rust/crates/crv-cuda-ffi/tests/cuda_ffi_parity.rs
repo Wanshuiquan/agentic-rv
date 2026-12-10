@@ -7,7 +7,8 @@ use crv_cuda::{
     AdaptiveDispatcher, CpuSimBackend, CsrTraceBatch, CudaFallbackReason, CudaInputError,
     ExcludedEntryGpu, ExecutionTarget, FLAG_ETA, FLAG_THETA, GpuBoundsMode, GpuTemporalBackend,
     HellyBoundGpu, HellyEventInput, HellyMonoidGpu, HellyWindowQuery, HellyWindowQueryGpu, I128Gpu,
-    IntervalGpu, U128Gpu, eval_helly_queries_exact, marshal_helly_batch, marshal_single_trace,
+    IntervalGpu, MarshalError, MarshaledHellyBatch, U128Gpu, eval_helly_queries_exact,
+    marshal_helly_batch, marshal_partitioned_trace, marshal_single_trace,
 };
 use crv_cuda_ffi::{
     CudaHardwareBackend, cuda_device_name, cuda_hardware_available, is_nvcc_linked,
@@ -208,7 +209,15 @@ fn cuda_hardware_randomized_temporal_and_helly_parity() {
             Err(CudaFallbackReason::HardwareUnavailable)
         );
         assert_eq!(
+            b.launch_segmented_since_timed(&sample_batch, iv_zero),
+            Err(CudaFallbackReason::HardwareUnavailable)
+        );
+        assert_eq!(
             b.launch_segmented_until(&sample_batch, iv_zero),
+            Err(CudaFallbackReason::HardwareUnavailable)
+        );
+        assert_eq!(
+            b.launch_segmented_until_timed(&sample_batch, iv_zero),
             Err(CudaFallbackReason::HardwareUnavailable)
         );
         let h_batch = marshal_helly_batch(
@@ -234,6 +243,19 @@ fn cuda_hardware_randomized_temporal_and_helly_parity() {
             b.launch_helly_queries(&h_batch),
             Err(CudaFallbackReason::HardwareUnavailable)
         );
+        assert_eq!(
+            b.launch_helly_queries_timed(&h_batch),
+            Err(CudaFallbackReason::HardwareUnavailable)
+        );
+        let disp_hw_fallback = AdaptiveDispatcher::new(b, 0);
+        let (_, st_fb) = disp_hw_fallback
+            .eval_single_temporal(&[ExactRat::zero()], &[true], &[true], &Interval::closed(ExactRat::zero(), ExactRat::zero()), false)
+            .unwrap();
+        assert_eq!(
+            st_fb.target,
+            ExecutionTarget::CpuFallback(CudaFallbackReason::HardwareUnavailable)
+        );
+        assert_eq!(st_fb.phase_timings, None);
         return;
     }
 
@@ -272,7 +294,7 @@ fn cuda_hardware_randomized_temporal_and_helly_parity() {
             let (out_hw, st_hw) = disp_hw
                 .eval_single_temporal(&ts, &theta, &eta, &iv, is_until)
                 .unwrap();
-            let (out_sim, _) = disp_sim
+            let (out_sim, st_sim) = disp_sim
                 .eval_single_temporal(&ts, &theta, &eta, &iv, is_until)
                 .unwrap();
             assert_eq!(
@@ -280,6 +302,15 @@ fn cuda_hardware_randomized_temporal_and_helly_parity() {
                 ExecutionTarget::CudaHardware,
                 "single case {case} ({label})"
             );
+            assert_eq!(st_sim.phase_timings, None);
+            if n > 0 {
+                let pt = st_hw.phase_timings.expect("CUDA hardware phase timings present");
+                assert!(pt.h2d_ms.is_finite() && pt.h2d_ms >= 0.0);
+                assert!(pt.kernel_ms.is_finite() && pt.kernel_ms >= 0.0);
+                assert!(pt.d2h_ms.is_finite() && pt.d2h_ms >= 0.0);
+            } else {
+                assert_eq!(st_hw.phase_timings, None);
+            }
             assert_eq!(out_hw, out_sim, "single hw vs sim case {case} ({label})");
             assert_eq!(out_hw, cpu_ref, "single hw vs cpu case {case} ({label})");
         }
@@ -317,12 +348,19 @@ fn cuda_hardware_randomized_temporal_and_helly_parity() {
             let disp_hw = AdaptiveDispatcher::new(hw, 1);
             let disp_sim = AdaptiveDispatcher::new(sim, 1);
             let (out_hw, st_hw) = disp_hw.eval_partitioned(&ptrace, &iv, is_until).unwrap();
-            let (out_sim, _) = disp_sim.eval_partitioned(&ptrace, &iv, is_until).unwrap();
+            let (out_sim, st_sim) = disp_sim.eval_partitioned(&ptrace, &iv, is_until).unwrap();
             assert_eq!(
                 st_hw.target,
                 ExecutionTarget::CudaHardware,
                 "part case {case} ({label})"
             );
+            assert_eq!(st_sim.phase_timings, None);
+            if n > 0 {
+                let pt = st_hw.phase_timings.expect("CUDA partitioned phase timings present");
+                assert!(pt.h2d_ms.is_finite() && pt.h2d_ms >= 0.0);
+                assert!(pt.kernel_ms.is_finite() && pt.kernel_ms >= 0.0);
+                assert!(pt.d2h_ms.is_finite() && pt.d2h_ms >= 0.0);
+            }
             assert_eq!(out_hw, out_sim, "part hw vs sim case {case} ({label})");
             assert_eq!(out_hw, cpu_ref, "part hw vs cpu case {case} ({label})");
         }
@@ -480,11 +518,99 @@ fn cuda_hardware_randomized_temporal_and_helly_parity() {
         let (hw_out, hw_st) = disp_hw
             .eval_helly_windows(&seg_offsets, &events, &queries)
             .unwrap();
-        let (sim_out, _) = disp_sim
+        let (sim_out, sim_st) = disp_sim
             .eval_helly_windows(&seg_offsets, &events, &queries)
             .unwrap();
         assert_eq!(hw_st.target, ExecutionTarget::CudaHardware);
+        assert_eq!(sim_st.phase_timings, None);
+        if !queries.is_empty() {
+            let pt = hw_st.phase_timings.expect("CUDA Helly phase timings present");
+            assert!(pt.h2d_ms.is_finite() && pt.h2d_ms >= 0.0);
+            assert!(pt.kernel_ms.is_finite() && pt.kernel_ms >= 0.0);
+            assert!(pt.d2h_ms.is_finite() && pt.d2h_ms >= 0.0);
+        }
         assert_eq!(hw_out, sim_out, "helly hw vs sim case {case}");
         assert_eq!(hw_out, exact, "helly hw vs exact case {case}");
+    }
+}
+
+#[test]
+fn ffi_wave11_helly_validation_and_malformed_rationals() {
+    let m0 = HellyMonoidGpu::new(true, HellyBoundGpu::NONE, HellyBoundGpu::NONE);
+    let e0 = ExcludedEntryGpu::new(I128Gpu::from_i128(1), 0, 0);
+    let e1 = ExcludedEntryGpu::new(I128Gpu::from_i128(2), 0, 0);
+
+    // MarshaledHellyBatch::try_new enforces C1 layout invariants before any FFI call can accept it.
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(vec![0, 2, 1], vec![m0], vec![], vec![]),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(vec![0, 2], vec![m0], vec![], vec![]),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(vec![0, (u32::MAX / 2) + 1], vec![], vec![], vec![]),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(
+            vec![0, 1],
+            vec![m0],
+            vec![],
+            vec![HellyWindowQueryGpu::new(0, 0, 2, true)],
+        ),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(vec![0, 1], vec![m0], vec![e1, e0], vec![]),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+
+    // m6: malformed rationals 0/0, 1/0, 1/-2 are rejected as input errors (never silent CpuFallback).
+    let disp = AdaptiveDispatcher::new(CudaHardwareBackend::default(), 0);
+    let iv_ok = Interval::closed(ExactRat::zero(), ExactRat::from_i64(2));
+    for bad in [
+        ExactRat::Small { num: 0, den: 0 },
+        ExactRat::Small { num: 1, den: 0 },
+        ExactRat::Small { num: 1, den: -2 },
+    ] {
+        assert!(matches!(
+            disp.eval_single_temporal(&[bad.clone_rat()], &[true], &[true], &iv_ok, false),
+            Err(CudaInputError::MalformedRational(_))
+        ));
+        let ptrace = PartitionedTrace {
+            keys: vec![PartitionTuple(vec!["p".to_string()])],
+            ts: vec![bad.clone_rat()],
+            theta: vec![true],
+            eta: vec![true],
+        };
+        assert!(matches!(
+            disp.eval_partitioned(&ptrace, &iv_ok, false),
+            Err(CudaInputError::MalformedRational(_))
+        ));
+        assert!(matches!(
+            marshal_partitioned_trace(&ptrace.keys, &ptrace.ts, &ptrace.theta, &ptrace.eta, &iv_ok),
+            Err(MarshalError::Input(CudaInputError::MalformedRational(_)))
+        ));
+        let ev = HellyEventInput {
+            guard_ok: true,
+            lowers: vec![],
+            uppers: vec![],
+            excluded: vec![bad],
+        };
+        assert!(matches!(
+            disp.eval_helly_windows(
+                &[0, 1],
+                &[ev],
+                &[HellyWindowQuery {
+                    seg_id: 0,
+                    lo_idx: 0,
+                    stop_idx: 1,
+                    query_guard_ok: true,
+                }],
+            ),
+            Err(CudaInputError::MalformedRational(_))
+        ));
     }
 }

@@ -2,10 +2,12 @@ use crv_core::interval::{Interval, RightBound};
 use crv_core::num::ExactRat;
 use crv_core::rqc::{LowerBound, UpperBound, helly_decide};
 use crv_parallel::offline::{
-    ScanMode, parallel_since, parallel_since_with_mode, parallel_until, parallel_until_with_mode,
+    ScanMode, co_rank, merge_ranks, parallel_since, parallel_since_with_mode, parallel_until,
+    parallel_until_with_mode,
 };
 use crv_parallel::online::{HellyContribution, HellyDeque, SinceQueue, SingleAnchor, WindowBuffer};
 use crv_parallel::partition::{PartitionTuple, PartitionedTrace, parallel_partitioned_temporal};
+use crv_parallel::scan_tree::{prefix_max_scan, prefix_max_seq};
 
 struct Lcg(u64);
 
@@ -283,7 +285,7 @@ fn window_buffer_and_partition_runner() {
         &ExactRat::from_i64(10),
     );
     assert_eq!(dropped, 3); // 0, 2, 4 dropped; base_idx -> 3
-    assert_eq!(buf.base_idx, 3);
+    assert_eq!(buf.base_idx(), 3);
     assert_eq!(buf.len(), 7);
 
     // Partitioned trace evaluation across 3 interleaved keys
@@ -447,4 +449,114 @@ fn in_place_since_queue_and_helly_deque_parity() {
         assert_eq!(vi, vp, "random HellyDeque verdict mismatch at {step_idx}");
         assert_eq!(dq_inp, dq_pure, "random HellyDeque state mismatch at {step_idx}");
     }
+}
+
+#[test]
+fn wave8_co_rank_zst_parallel_until_and_scan_tree_parity() {
+    // 1. Finding #5: ZST `co_rank` at `usize::MAX` boundary without debug panic or release wrap.
+    let zst_max = vec![(); usize::MAX];
+    let zst_one = [()];
+    assert_eq!(co_rank(false, 1, &zst_max, &zst_one), (1, 0));
+    assert_eq!(co_rank(true, 1, &zst_max, &zst_one), (0, 1));
+    assert_eq!(
+        co_rank(false, usize::MAX, &zst_max, &zst_one),
+        (usize::MAX, 0)
+    );
+
+    // 2. Finding #2 (`scan_tree::scan_max_par`): Blelloch binary-tree parity vs `prefix_max_seq`.
+    let mut rng = Lcg(0x5CA1_7EEE_2026_0008);
+    for len in [0usize, 1, 256, 257, 512, 513, 1500, 4099] {
+        let codes: Vec<usize> = (0..len)
+            .map(|i| {
+                if rng.gen_bool(1, 7) {
+                    (rng.next_u32() as usize) % (len + 10)
+                } else {
+                    i % 37
+                }
+            })
+            .collect();
+        let got = prefix_max_scan(&codes);
+        let exp = prefix_max_seq(&codes);
+        assert_eq!(got, exp, "prefix_max_scan vs prefix_max_seq mismatch at len={len}");
+    }
+
+    // 3. Finding #2 (`parallel_until` & `compute_bounds_merge`): large trace + multi-window parity.
+    let n = 1600usize;
+    let mut ts = Vec::with_capacity(n);
+    let mut theta = Vec::with_capacity(n);
+    let mut eta = Vec::with_capacity(n);
+    let mut cur = ExactRat::zero();
+    for _ in 0..n {
+        if !rng.gen_bool(1, 5) {
+            cur = cur.add(&ExactRat::new(rng.gen_range(1, 5) as i128, 6));
+        }
+        ts.push(cur.clone());
+        theta.push(rng.gen_bool(4, 5));
+        eta.push(rng.gen_bool(1, 4));
+    }
+    let windows = vec![
+        Interval::closed(ExactRat::zero(), ExactRat::from_i64(3)),
+        Interval {
+            left: ExactRat::zero(),
+            right: RightBound::Finite(ExactRat::from_i64(4)),
+            left_open: true,
+            right_open: true,
+        },
+        Interval::closed(ExactRat::one(), ExactRat::from_i64(5)),
+        Interval::unbounded(ExactRat::zero(), false),
+    ];
+    for iv in &windows {
+        let out_merge = parallel_until(&ts, &theta, &eta, iv);
+        let out_bsearch = parallel_until_with_mode(&ts, &theta, &eta, iv, ScanMode::BinarySearch);
+        let out_ref = until_ref(&ts, &theta, &eta, iv);
+        assert_eq!(out_merge, out_ref, "parallel_until merge vs ref mismatch on {iv:?}");
+        assert_eq!(out_bsearch, out_ref, "parallel_until bsearch vs ref mismatch on {iv:?}");
+
+        let out_since_m = parallel_since(&ts, &theta, &eta, iv);
+        let out_since_r = since_ref(&ts, &theta, &eta, iv);
+        assert_eq!(out_since_m, out_since_r, "parallel_since mismatch on {iv:?}");
+    }
+}
+
+#[test]
+fn wave9_merge_ranks_zst_and_large_scan_tree_parity() {
+    let zst_max = vec![(); usize::MAX];
+    let zst_one = [()];
+    assert_eq!(merge_ranks(false, &zst_max, &zst_one), vec![usize::MAX]);
+    assert_eq!(merge_ranks(true, &zst_max, &zst_one), vec![0]);
+
+    // Check both co-ranked block merge (balanced) and binary-search fast path (skewed) vs reference.
+    let mut rng = Lcg(0x9009_1234_5678_0009);
+    let mut xs: Vec<i64> = (0..3000)
+        .map(|i| (i / 3) as i64 + rng.gen_range(0, 1))
+        .collect();
+    xs.sort();
+    let ys_bal: Vec<i64> = (0..2500).map(|i| (i / 2) as i64).collect();
+    let ys_skew: Vec<i64> = (0..7).map(|i| (i * 150) as i64).collect();
+    for right_first in [false, true] {
+        for ys in [&ys_bal[..], &ys_skew[..]] {
+            let got = merge_ranks(right_first, &xs, ys);
+            let exp: Vec<usize> = ys
+                .iter()
+                .map(|y| {
+                    xs.iter()
+                        .filter(|x| if right_first { *x < y } else { *x <= y })
+                        .count()
+                })
+                .collect();
+            assert_eq!(got, exp, "merge_ranks mismatch right_first={right_first}");
+        }
+    }
+
+    // Large scan_max_par parity (131,072 entries => 1023 ScanTree nodes dropped in parallel).
+    let large_codes: Vec<usize> = (0..131_072usize)
+        .map(|i| {
+            if rng.gen_bool(1, 11) {
+                (rng.next_u32() as usize) % 200_000
+            } else {
+                (i * 17) % 1021
+            }
+        })
+        .collect();
+    assert_eq!(prefix_max_scan(&large_codes), prefix_max_seq(&large_codes));
 }

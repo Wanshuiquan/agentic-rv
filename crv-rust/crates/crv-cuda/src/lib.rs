@@ -3,8 +3,11 @@
 //! Exact CUDA-ready flat SoA/CSR backend framework, multi-window Helly evaluator,
 //! and tiled host kernel simulator (`CpuSimBackend`).
 //!
-//! All Rust crates in the workspace enforce `#![forbid(unsafe_code)]`. Device kernels
-//! are specified in C/CUDA under `cuda/crv_cuda_abi.h` and `cuda/crv_kernels.cu`.
+//! All seven non-FFI workspace crates (`crv-core`, `crv-parallel`, `crv-dogwood`,
+//! `crv-cuda`, `crv-cli`, `crv-bench`, `crv-smt-baseline`) enforce `#![forbid(unsafe_code)]`,
+//! while the thin C ABI bridge crate `crv-cuda-ffi` uses the stipulated
+//! `#![deny(unsafe_op_in_unsafe_fn)]` exemption. Device kernels are specified in C/CUDA
+//! under `cuda/crv_cuda_abi.h` and `cuda/crv_kernels.cu`.
 
 pub mod backend;
 pub mod helly;
@@ -12,8 +15,9 @@ pub mod marshal;
 pub mod types;
 
 pub use backend::{
-    AdaptiveDispatcher, CpuSimBackend, DispatchStats, ExecutionTarget, GpuBoundsMode,
-    GpuTemporalBackend, StageBuffers,
+    AdaptiveDispatcher, CpuSimBackend, CudaPhaseTimings, DispatchStats, ExecutionTarget,
+    GpuBoundsMode, GpuTemporalBackend, HellyProfileBreakdown, PartitionedProfileBreakdown,
+    SingleTraceProfileBreakdown, StageBuffers,
 };
 pub use helly::{
     HellyEventInput, HellyWindowQuery, MarshaledHellyBatch, eval_helly_queries_exact,

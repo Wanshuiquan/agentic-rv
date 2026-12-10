@@ -13,8 +13,9 @@ use crv_cuda::helly::{
 };
 use crv_cuda::marshal::{MarshalError, marshal_partitioned_trace, marshal_single_trace};
 use crv_cuda::types::{
-    CsrTraceBatch, CudaFallbackReason, CudaInputError, FLAG_ETA, FLAG_THETA, I128Gpu, IntervalGpu,
-    U128Gpu, u128_diff_nonneg,
+    CsrTraceBatch, CudaFallbackReason, CudaInputError, ExcludedEntryGpu, FLAG_ETA, FLAG_THETA,
+    HellyBoundGpu, HellyMonoidGpu, HellyWindowQueryGpu, I128Gpu, IntervalGpu, U128Gpu,
+    u128_diff_nonneg,
 };
 use crv_parallel::{
     PartitionTuple, PartitionedTrace, ScanMode, parallel_partitioned_temporal,
@@ -554,6 +555,15 @@ fn validation_rejects_malformed_csr_and_inputs_before_fallback() {
         CsrTraceBatch::try_new(vec![0, 1], vec![0, 0], vec![0, 0], vec![0, 2, 1, 2], vec![0, 0], vec![0, 1], 2),
         Err(CudaInputError::InvalidCsrLayout(_))
     ));
+    // Non-monotone seg_offsets whose initial segment exceeds orig_len MUST return Err without panicking.
+    assert!(matches!(
+        CsrTraceBatch::try_new(vec![0], vec![0], vec![0], vec![0, 2, 1], vec![0], vec![0], 1),
+        Err(CudaInputError::InvalidCsrLayout(_))
+    ));
+    assert!(matches!(
+        CsrTraceBatch::try_new(vec![0], vec![0], vec![0], vec![0, 10, 1], vec![0], vec![0], 1),
+        Err(CudaInputError::InvalidCsrLayout(_))
+    ));
     assert!(matches!(
         CsrTraceBatch::try_new(vec![0, 1], vec![0, 0], vec![0, 0], vec![0, 1, 2], vec![0, 0], vec![0, 1], 2),
         Err(CudaInputError::InvalidCsrLayout(_))
@@ -934,10 +944,10 @@ fn multi_window_helly_differential_and_z3_oracle() {
     let marshaled = marshal_helly_batch(&targeted_seg_offsets, &targeted_events, &targeted_queries)
         .expect("targeted Helly batch should marshal cleanly");
     assert!(
-        marshaled.excluded_sorted.windows(2).all(|w| w[0] <= w[1]),
+        marshaled.excluded_sorted().windows(2).all(|w| w[0] <= w[1]),
         "marshaled excluded entries must be lexicographically sorted"
     );
-    assert_eq!(marshaled.queries.len(), targeted_queries.len());
+    assert_eq!(marshaled.queries().len(), targeted_queries.len());
     let big_rat = ExactRat::new(1, i128::MAX).mul(&ExactRat::new(1, 3));
     assert!(matches!(big_rat, ExactRat::Big(_)));
     let big_ev = vec![HellyEventInput {
@@ -1061,4 +1071,220 @@ fn multi_window_helly_differential_and_z3_oracle() {
     assert!(smt_assertions.len() >= 120);
     let z3_answers = run_z3_lra_batch(&smt_assertions);
     assert_eq!(z3_answers, expected_sat_flags, "Helly SMT-LIB2 Z3 LRA oracle mismatch");
+}
+
+#[test]
+fn wave11_helly_batch_encapsulation_and_malformed_rational_input_errors() {
+    let m0 = HellyMonoidGpu::new(
+        true,
+        HellyBoundGpu::finite(I128Gpu::from_i128(1), false),
+        HellyBoundGpu::NONE,
+    );
+    let m1 = HellyMonoidGpu::new(
+        true,
+        HellyBoundGpu::NONE,
+        HellyBoundGpu::finite(I128Gpu::from_i128(5), false),
+    );
+    let q_ok = HellyWindowQueryGpu::new(0, 0, 2, true);
+    let e0 = ExcludedEntryGpu::new(I128Gpu::from_i128(2), 0, 0);
+    let e1 = ExcludedEntryGpu::new(I128Gpu::from_i128(3), 0, 1);
+
+    // Valid batch construction succeeds and exposes expected getters.
+    let ok_batch = MarshaledHellyBatch::try_new(
+        vec![0, 2],
+        vec![m0, m1],
+        vec![e0, e1],
+        vec![q_ok],
+    )
+    .expect("valid MarshaledHellyBatch must pass validate()");
+    assert_eq!(ok_batch.seg_offsets(), &[0, 2]);
+    assert_eq!(ok_batch.event_monoids().len(), 2);
+    assert_eq!(ok_batch.excluded_sorted(), &[e0, e1]);
+    assert_eq!(ok_batch.queries(), &[q_ok]);
+    assert_eq!(q_ok.empty_window_sat(), 1);
+    assert!(HellyWindowQueryGpu::try_from_raw(0, 0, 1, 2).is_err());
+
+    // C1 rejections: seg_offsets reversed, bad tail, seg_len > u32::MAX / 2, OOB query/excluded, unsorted excluded.
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(vec![], vec![], vec![], vec![]),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(vec![0], vec![], vec![], vec![q_ok]),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(vec![1, 2], vec![m0], vec![], vec![]),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(vec![0, 2, 1, 2], vec![m0, m1], vec![], vec![]),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(vec![0, 3], vec![m0, m1], vec![], vec![]),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(vec![0, (u32::MAX / 2) + 1], vec![], vec![], vec![]),
+        Err(CudaInputError::InvalidHellyQuery(msg)) if msg.contains("u32::MAX / 2")
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(
+            vec![0, 2],
+            vec![m0, m1],
+            vec![],
+            vec![HellyWindowQueryGpu::new(1, 0, 1, true)],
+        ),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(
+            vec![0, 2],
+            vec![m0, m1],
+            vec![],
+            vec![HellyWindowQueryGpu::new(0, 2, 1, true)],
+        ),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(
+            vec![0, 2],
+            vec![m0, m1],
+            vec![],
+            vec![HellyWindowQueryGpu::new(0, 0, 3, true)],
+        ),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(
+            vec![0, 2],
+            vec![m0, m1],
+            vec![ExcludedEntryGpu::new(I128Gpu::from_i128(1), 1, 0)],
+            vec![],
+        ),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(
+            vec![0, 2],
+            vec![m0, m1],
+            vec![ExcludedEntryGpu::new(I128Gpu::from_i128(1), 0, 2)],
+            vec![],
+        ),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(
+            vec![0, 0, 2],
+            vec![m0, m1],
+            vec![ExcludedEntryGpu::new(I128Gpu::from_i128(1), 0, 0)],
+            vec![],
+        ),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+    assert!(matches!(
+        MarshaledHellyBatch::try_new(
+            vec![0, 2],
+            vec![m0, m1],
+            vec![e1, e0],
+            vec![],
+        ),
+        Err(CudaInputError::InvalidHellyQuery(_))
+    ));
+
+    // m6: malformed rationals 0/0, 1/0, 1/-2 must raise Input errors, never silent CpuFallback.
+    let bad_rats = [
+        ExactRat::Small { num: 0, den: 0 },
+        ExactRat::Small { num: 1, den: 0 },
+        ExactRat::Small { num: 1, den: -2 },
+    ];
+    let iv_ok = Interval::closed(ExactRat::zero(), ExactRat::from_i64(2));
+    for bad in &bad_rats {
+        for min_thresh in [0usize, 10_000usize] {
+            let disp = AdaptiveDispatcher::new(CpuSimBackend::default(), min_thresh);
+            assert!(matches!(
+                disp.eval_single_temporal(&[bad.clone_rat()], &[true], &[true], &iv_ok, false),
+                Err(CudaInputError::MalformedRational(_))
+            ));
+            let ptrace = PartitionedTrace {
+                keys: vec![PartitionTuple(vec!["k".to_string()])],
+                ts: vec![bad.clone_rat()],
+                theta: vec![true],
+                eta: vec![true],
+            };
+            assert!(matches!(
+                disp.eval_partitioned(&ptrace, &iv_ok, false),
+                Err(CudaInputError::MalformedRational(_))
+            ));
+
+            let bad_helly_events = [
+                HellyEventInput {
+                    guard_ok: true,
+                    lowers: vec![LowerBound::Finite {
+                        val: bad.clone_rat(),
+                        strict: false,
+                    }],
+                    uppers: vec![],
+                    excluded: vec![],
+                },
+                HellyEventInput {
+                    guard_ok: true,
+                    lowers: vec![],
+                    uppers: vec![UpperBound::Finite {
+                        val: bad.clone_rat(),
+                        strict: false,
+                    }],
+                    excluded: vec![],
+                },
+                HellyEventInput {
+                    guard_ok: true,
+                    lowers: vec![],
+                    uppers: vec![],
+                    excluded: vec![bad.clone_rat()],
+                },
+            ];
+            let queries = [HellyWindowQuery {
+                seg_id: 0,
+                lo_idx: 0,
+                stop_idx: 1,
+                query_guard_ok: true,
+            }];
+            for ev in bad_helly_events {
+                assert!(matches!(
+                    disp.eval_helly_windows(&[0, 1], &[ev.clone()], &queries),
+                    Err(CudaInputError::MalformedRational(_))
+                ));
+                assert!(matches!(
+                    marshal_helly_batch(&[0, 1], &[ev], &queries),
+                    Err(MarshalError::Input(CudaInputError::MalformedRational(_)))
+                ));
+            }
+        }
+
+        assert!(matches!(
+            marshal_single_trace(&[bad.clone_rat()], &[true], &[true], &iv_ok),
+            Err(MarshalError::Input(CudaInputError::MalformedRational(_)))
+        ));
+        let ptrace = PartitionedTrace {
+            keys: vec![PartitionTuple(vec!["k".to_string()])],
+            ts: vec![bad.clone_rat()],
+            theta: vec![true],
+            eta: vec![true],
+        };
+        assert!(matches!(
+            marshal_partitioned_trace(&ptrace.keys, &ptrace.ts, &ptrace.theta, &ptrace.eta, &iv_ok),
+            Err(MarshalError::Input(CudaInputError::MalformedRational(_)))
+        ));
+        let bad_iv = Interval {
+            left: bad.clone_rat(),
+            right: RightBound::Infinite,
+            left_open: false,
+            right_open: true,
+        };
+        assert!(matches!(
+            marshal_single_trace(&[ExactRat::zero()], &[true], &[true], &bad_iv),
+            Err(MarshalError::Input(CudaInputError::MalformedInterval))
+        ));
+    }
 }

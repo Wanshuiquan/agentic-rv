@@ -1,0 +1,8 @@
+# provenance: {"git_commit":"f73f73ce67fd897fee4fe167c7a2e434a2396e46","git_dirty":true,"source_tree_sha256":"d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471","source_file_count":111,"cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","gpu_device":"none (CpuSimBackend)"}
+engine,tenants,observed_tenants,events_per_tenant,process_peak_hwm_mib,baseline_rss_mib,post_rss_mib,hwm_delta_mib,rss_delta_mib,bytes_per_tenant_hwm_delta,verdict_parity,status
+agentic-rv-csr,100,100,10,6.145,5.863,6.145,0.281,0.281,2949.1,ok,ok
+z3-since,100,100,10,72.453,6.398,72.453,66.055,66.055,692633.6,ok,ok
+agentic-rv-csr,500,500,10,6.969,6.578,6.969,0.391,0.391,819.2,ok,ok
+z3-since,500,500,10,234.676,8.719,234.676,225.957,225.957,473866.2,ok,ok
+agentic-rv-csr,1000,1000,10,7.914,7.273,7.914,0.641,0.641,671.7,ok,ok
+z3-since,1000,1000,10,437.441,11.875,437.441,425.566,425.566,446238.7,ok,ok

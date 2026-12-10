@@ -1,11 +1,11 @@
-# provenance: {"timestamp_utc":"2026-12-05T22:46:38Z","git_commit":"424b82d0dcd5a12f6d66a5b3fb81583f3ac1f722","git_dirty":true,"rustc_version":"rustc 1.100.1 (20ddd0171 2026-11-25)","verus_version":"Verus Version: 0.2026.09.20.aef82ed","lean_toolchain":"leanprover/lean4:v4.36.0","z3_version":"Z3 version 4.17.0 - 64 bit","cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","cpu_logical_cores":32,"host_ram_kib":32760216,"gpu_device":"none (CpuSimBackend)","rayon_num_threads_env":"unset (per-run pool)","prng_seed":20261205,"profile":"dogwood_compare","cli_invocations":["/home/heyang-li/research/Rv/crv-rust/target/release/crv-bench dogwood-compare --repo-root /home/heyang-li/research/Rv --out-dir /home/heyang-li/research/Rv/benchmarks/results/dogwood_compare --seed 20261205"]}
+# provenance: {"timestamp_utc":"2026-12-10T08:23:14Z","git_commit":"f73f73ce67fd897fee4fe167c7a2e434a2396e46","git_dirty":true,"source_tree_sha256":"d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471","source_file_count":111,"rustc_version":"rustc 1.100.1 (20ddd0171 2026-11-25)","verus_version":"Verus Version: 0.2026.09.20.aef82ed","lean_toolchain":"leanprover/lean4:v4.36.0","z3_version":"Z3 version 4.17.0 - 64 bit","cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","cpu_logical_cores":32,"host_ram_kib":32760216,"gpu_device":"none (CpuSimBackend)","rayon_num_threads_env":"unset (per-run pool)","prng_seed":20261205,"profile":"dogwood_compare","cli_invocations":["/home/heyang-li/research/Rv/crv-rust/target/release/crv-bench dogwood-compare --repo-root /home/heyang-li/research/Rv --out-dir benchmarks/results/dogwood_compare --seed 20261205"]}
 workload,n,engine,durability_mode,median_ms,iqr_ms,events_per_sec,decision_count,true_count,p50_us,p99_us,max_us,parity_ok
-formerly_unpinned,200,durable_engine_every_event,EveryEvent(fsync),174.9654,2.7936,1143.1,190,127,797.369,2187.669,3045.894,true
-formerly_unpinned,200,durable_engine_periodic_100,Periodic(100),19.2444,0.4353,10392.7,190,127,63.109,1432.214,1701.516,true
-formerly_unpinned,200,local_authorizer_mem,InMemory,6.9466,0.0429,28791.0,190,127,35.905,43.328,43.820,true
-formerly_unpinned,200,in_memory_authorizer_mem,InMemory,7.2964,0.0146,27410.6,190,127,37.304,45.547,47.419,true
-formerly_unpinned,1000,durable_engine_periodic_100,Periodic(100),85.0377,0.7687,11759.5,950,603,64.380,1495.983,2004.975,true
-formerly_unpinned,1000,local_authorizer_mem,InMemory,35.2122,0.1186,28399.2,950,603,36.430,43.738,47.580,true
-formerly_unpinned,1000,in_memory_authorizer_mem,InMemory,36.7563,0.0931,27206.2,950,603,37.720,44.695,46.890,true
-formerly_unpinned,200,crv_single_anchor_on_events,InMemory(NoCedar),0.0100,0.0000,20080321.3,190,127,0.070,0.070,0.070,true
-formerly_unpinned,1000,crv_single_anchor_on_events,InMemory(NoCedar),0.0492,0.0004,20312817.4,950,603,0.070,0.080,0.110,true
+formerly_unpinned,200,durable_engine_every_event,EveryEvent(fsync),176.0020,5.5113,1136.4,190,127,797.055,3328.785,5543.479,true
+formerly_unpinned,200,durable_engine_periodic_100,Periodic(100),18.7490,0.4602,10667.2,190,127,62.275,1483.182,1727.810,true
+formerly_unpinned,200,local_authorizer_mem,InMemory,6.8845,0.0380,29050.8,190,127,35.485,42.536,43.300,true
+formerly_unpinned,200,in_memory_authorizer_mem,InMemory,7.2049,0.0115,27758.7,190,127,37.015,44.350,44.700,true
+formerly_unpinned,1000,durable_engine_periodic_100,Periodic(100),84.0163,1.7730,11902.5,950,603,62.330,1530.407,1677.740,true
+formerly_unpinned,1000,local_authorizer_mem,InMemory,34.7413,0.1227,28784.2,950,603,35.810,43.241,56.980,true
+formerly_unpinned,1000,in_memory_authorizer_mem,InMemory,36.2563,0.0605,27581.4,950,603,37.105,44.355,54.220,true
+formerly_unpinned,200,crv_single_anchor_on_events,InMemory(NoCedar),0.0096,0.0000,20876826.7,190,127,0.060,0.070,0.080,true
+formerly_unpinned,1000,crv_single_anchor_on_events,InMemory(NoCedar),0.0466,0.0000,21450021.5,950,603,0.060,0.070,0.090,true

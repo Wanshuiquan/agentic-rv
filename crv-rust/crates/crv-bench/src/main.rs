@@ -7,7 +7,7 @@ use crv_bench::claim12::run_claim12;
 use crv_bench::claim3::run_claim3;
 use crv_bench::claim4::{run_claim4, run_online_clone_worker, run_window_rss_worker};
 use crv_bench::dogwood_compare::{run_dogwood_compare, run_dogwood_rss_worker};
-use crv_bench::provenance::collect_provenance;
+use crv_bench::provenance::{collect_provenance, resolve_crv_bin, validate_profile};
 
 fn next_arg(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
     *i += 1;
@@ -54,6 +54,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 }
                 i += 1;
             }
+            if monitor.trim().is_empty() {
+                return Err("online-clone-worker requires non-empty `--monitor`".to_string());
+            }
+            if n == 0 {
+                return Err("online-clone-worker: `--n` must be > 0".to_string());
+            }
             let res = run_online_clone_worker(&monitor, n)?;
             println!("{}", serde_json::to_string(&res).unwrap());
             Ok(ExitCode::SUCCESS)
@@ -86,6 +92,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 }
                 i += 1;
             }
+            if n == 0 || window <= 0 || stride == 0 {
+                return Err(
+                    "window-rss-worker: `--n`, `--window`, and `--stride` must all be > 0"
+                        .to_string(),
+                );
+            }
             let res = run_window_rss_worker(n, window, evict, stride)?;
             println!("{}", serde_json::to_string(&res).unwrap());
             Ok(ExitCode::SUCCESS)
@@ -111,6 +123,12 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                     other => return Err(format!("unknown flag `{other}`")),
                 }
                 i += 1;
+            }
+            if engine.trim().is_empty() {
+                return Err("dogwood-rss-worker requires non-empty `--engine`".to_string());
+            }
+            if n == 0 || window <= 0 {
+                return Err("dogwood-rss-worker: `--n` and `--window` must be > 0".to_string());
             }
             let res = run_dogwood_rss_worker(&engine, n, window)?;
             println!("{}", serde_json::to_string(&res).unwrap());
@@ -203,9 +221,17 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 i += 1;
             }
 
+            validate_profile(&profile)?;
             let bdir = benchmarks_dir.unwrap_or_else(|| repo_root.join("benchmarks"));
             let odir = out_dir.unwrap_or_else(|| bdir.join("results").join(&profile));
-            let crv_path = crv_bin.unwrap_or_else(|| repo_root.join("crv-rust/target/release/crv"));
+            if let Some(ref explicit_crv) = crv_bin {
+                if !explicit_crv.is_file() {
+                    return Err(format!(
+                        "specified --crv-bin `{}` does not exist",
+                        explicit_crv.display()
+                    ));
+                }
+            }
 
             let invocations = vec![
                 "crv check-policy --policy <path> --json".to_string(),
@@ -218,6 +244,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
 
             let mut ok = true;
             if sub == "run-all" || sub == "claim1-2" {
+                let crv_path = resolve_crv_bin(crv_bin.as_deref(), &repo_root)?;
                 let r12 = run_claim12(&repo_root, &bdir, &odir, Path::new(&crv_path), &provenance, seed)?;
                 println!(
                     "[Claim 1-2] compile-once policies={}, eval_points={}, z3_matched={}/{}, upstream_matched={}/{}, cli_checks={}/{}, passed={}",

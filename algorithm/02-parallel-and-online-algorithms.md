@@ -88,7 +88,7 @@ $$\tau, i \models \theta\,\mathbf{S}_I\,\eta \iff L_i \le R_i \;\wedge\; \mathrm
 ## 3. 三轴并行执行模型与精确数值编码
 
 1. **键分片并行**：按外层关系共享键分片，但在核心连接前必须验证分片键为所有参与连接表及局部时序算子的共同等价键；非共享键连接时显式触发跨分片重分区（Re-partition / Broadcast），并单独计入通信与中间关系物化大小 $J$。
-2. **时间轴与胞腔并行**：离线采用双单调扫描（`O(n)` / `O(n log n)`）；三级 RQC 在排序时选用工作最优并行归并排序（$O(m \log m)$ work, $O(\log^2 m)$ span）或 Bitonic 排序（$O(m \log^2 m)$ work/span），并将 $2s+1$ 个采样点并行映射到实例化子公式树上求值。
+2. **时间轴与胞腔并行**：离线对全 4 算子 $\mathbf{P}_I, \mathbf{F}_I, \mathbf{S}_I, \mathbf{U}_I$ 在 C2 双单调扫描与归并求界下实现 $O(n)$ work / $O(\log n)$ span（C1 独立二分求界为 $O(n \log n)$ work / $O(\log n)$ span）；三级 RQC 在排序时选用工作最优并行归并排序（$O(m \log m)$ work, $O(\log^2 m)$ span）或 Bitonic 排序（$O(m \log^2 m)$ work, $O(\log^2 m)$ span），并将 $2s+1$ 个采样点并行映射到实例化子公式树上求值。
 3. **精确有理数双层编码（`ExactRat`）**：
    - 批内快路径采用归一化 `(num: i128, den: u64)`（`den > 0`），所有加减、乘、交叉相乘、中点均值（采用防中间和溢出公式，如 `a + (b - a) / 2` 或升阶检查）及时间差全部执行全路径 `checked_*` 溢出检测；
    - 一旦任意中间步骤存在溢出风险，**精确切入多字有理数 `BigRational` 路径**，数学语义与快路径完全同一（详见 `03` 契约）。
@@ -107,8 +107,8 @@ $$\tau, i \models \theta\,\mathbf{S}_I\,\eta \iff L_i \le R_i \;\wedge\; \mathrm
 | **$\mathbf{Y}_I, \mathbf{X}_I$（固定赋值）** | 离线批处理 | $O(n)$ | $O(1)$ | $O(n)$ |
 | **$\mathbf{P}_I, \mathbf{F}_I, \mathbf{S}_I, \mathbf{U}_I$（含 C2 归并求界）** | 离线批处理 | $O(n)$ | $O(\log n)$ | $O(n)$ |
 | **$\mathbf{P}_I, \mathbf{F}_I, \mathbf{S}_I, \mathbf{U}_I$（含 C1 独立二分求界）** | 离线批处理 | $O(n \log n)$ | $O(\log n)$ | $O(n)$ |
-| **`SinceQueue::step`（固定赋值，一般 $I$）** | 在线流式 | $n$ 步总工作量 $O(n)$（**均摊 $O(1)$**）；单步最坏 $\Theta(n)$ | 串行步进（非 $O(1)$ 最坏延迟） | 当前活跃锚点数 $\le |W_{\text{active}}|$（无界正下界时 $\le n$） |
-| **`SinceQueue::step`（$0 \in I$ 特例 `SingleAnchor`）** | 在线流式 | **最坏 $O(1)$ / 赋值步** | $O(1)$ / 赋值步 | **严格 $O(1)$** |
+| **`SinceQueue::step_in_place`（固定赋值，一般 $I$；持久化 `SinceQueue::step` 委托给全克隆 `step_pure`，单步克隆 $O(|W|)$、退化总工作 $\Theta(n^2)$）** | 在线流式 | $n$ 步总工作量 $O(n)$（**均摊 $O(1)$**）；单步最坏 $\Theta(n)$ | 串行步进（非 $O(1)$ 最坏延迟） | 当前活跃锚点数 $\le |W_{\text{active}}|$（无界正下界时 $\le n$） |
+| **`SingleAnchor::step`（$0 \in I$ 特例，对应验证原语 `step_pure`）** | 在线流式 | **最坏 $O(1)$ / 赋值步** | $O(1)$ / 赋值步 | **严格 $O(1)$** |
 | **一级 `SignSplit`（单赋值行、常数个原子）** | 离线 & 在线 | $O(M(b))$ / 行 | $O(M(b))$ 级算术深度 | $O(1)$ |
 | **二级 `Helly1DReduce`** | 离线批处理 | $O((|L| + |U| + |E| + |G_0|) \cdot M(b))$ | $O(\log(|L|+|U|+|E|+|G_0|+1))$（× 算术深度） | $O(|L|+|U|+|E|+|G_0|)$ |
 | **二级 `HellyDeque`（$I=[0,W]$，使用有序 `BTreeMap` 计数）** | 在线流式 | 队列均摊 $O(1)$ + `E` 映射每入/出队 **$O(\log |W|)$ 确定性**（HashMap 为期望 $O(1)$；均摊至单步均受窗口出队均摊限制，批量过期单步最坏 $O(|W| \log |W|)$） | 串行步进 | $O(|W|)$（区分活跃条目与容器峰值容量） |

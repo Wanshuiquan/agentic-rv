@@ -1,0 +1,22 @@
+# provenance: {"git_commit":"f73f73ce67fd897fee4fe167c7a2e434a2396e46","git_dirty":true,"source_tree_sha256":"d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471","source_file_count":111,"cpu_model":"Intel(R) Xeon(R) CPU @ 2.00GHz","gpu_device":"Tesla T4"}
+benchmark,backend,tenants,observed_tenants,total_events,elapsed_ms,kernel_ms,h2d_ms,d2h_ms,throughput_m_ev_s,kernel_throughput_m_ev_s,verdict_parity,gpu_device
+multitenant_since,cpu-1t,100,100,10000,1.457,NA,NA,NA,6.8613,NA,ok,cpu
+multitenant_since,cpu-rayon,100,100,10000,8.372,NA,NA,NA,1.1945,NA,ok,cpu-rayon
+multitenant_since,cuda-hw,100,100,10000,186.044,17.074,0.117,0.042,0.0538,0.5857,ok,Tesla T4
+multitenant_since,z3-rayon-pool,100,100,10000,856.802,NA,NA,NA,0.0117,NA,ok,cpu-rayon
+multitenant_since,cpu-1t,500,500,50000,8.491,NA,NA,NA,5.8889,NA,ok,cpu
+multitenant_since,cpu-rayon,500,500,50000,41.441,NA,NA,NA,1.2065,NA,ok,cpu-rayon
+multitenant_since,cuda-hw,500,500,50000,130.704,111.059,0.313,0.046,0.3825,0.4502,ok,Tesla T4
+multitenant_since,cpu-1t,1000,1000,100000,17.624,NA,NA,NA,5.6742,NA,ok,cpu
+multitenant_since,cpu-rayon,1000,1000,100000,86.979,NA,NA,NA,1.1497,NA,ok,cpu-rayon
+multitenant_since,cuda-hw,1000,1000,100000,206.148,160.214,0.660,0.046,0.4851,0.6242,ok,Tesla T4
+multitenant_since,cpu-1t,5000,5000,500000,98.469,NA,NA,NA,5.0777,NA,ok,cpu
+multitenant_since,cpu-rayon,5000,5000,500000,445.135,NA,NA,NA,1.1233,NA,ok,cpu-rayon
+multitenant_since,cuda-hw,5000,5000,500000,755.107,458.380,2.671,0.180,0.6622,1.0908,ok,Tesla T4
+multitenant_since,cpu-1t,10000,10000,1000000,346.329,NA,NA,NA,2.8874,NA,ok,cpu
+multitenant_since,cpu-rayon,10000,10000,1000000,1563.535,NA,NA,NA,0.6396,NA,ok,cpu-rayon
+multitenant_since,cuda-hw,10000,10000,1000000,1750.461,1025.060,5.320,0.323,0.5713,0.9756,ok,Tesla T4
+multitenant_since,cpu-1t,50000,50000,5000000,1302.462,NA,NA,NA,3.8389,NA,ok,cpu
+multitenant_since,cpu-rayon,50000,50000,5000000,6251.794,NA,NA,NA,0.7998,NA,ok,cpu-rayon
+multitenant_since,cuda-hw,50000,50000,5000000,7862.446,4435.143,27.740,1.292,0.6359,1.1274,ok,Tesla T4
+q_calib_long_stream,cpu-1t,1,1,10000000,4430.467,NA,NA,NA,2.2571,NA,ok,cpu

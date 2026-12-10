@@ -1,0 +1,5 @@
+# provenance: {"git_commit":"f73f73ce67fd897fee4fe167c7a2e434a2396e46","git_dirty":true,"source_tree_sha256":"d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471","source_file_count":111,"cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","gpu_device":"cpu"}
+variant,workload,events,elapsed_ms,ns_per_event,rel_overhead_vs_i64,silent_misjudgments
+i64_unsafe,mixed_primes_extreme,50000,0.135,2.71,1.000,24536
+i128_exact,mixed_primes_extreme,50000,0.405,8.10,2.995,0
+big_rational,mixed_primes_extreme,50000,2.256,45.13,16.676,0

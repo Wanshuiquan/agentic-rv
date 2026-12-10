@@ -1,3 +1,4 @@
+use crate::provenance::try_alloc_vec;
 use crv_core::rqc::{LowerBound, UpperBound};
 use crv_core::{ExactRat, IndexedTrace, Interval, Snapshot};
 use crv_cuda::{HellyEventInput, HellyWindowQuery};
@@ -104,16 +105,16 @@ fn gen_step_rat(rng: &mut SplitMix64, skew: SkewKind, bitwidth: BitWidthKind, id
     }
 }
 
-pub fn gen_temporal_trace(
+pub fn try_gen_temporal_trace(
     seed: u64,
     n: usize,
     skew: SkewKind,
     bitwidth: BitWidthKind,
-) -> (Vec<ExactRat>, Vec<bool>, Vec<bool>) {
+) -> Result<(Vec<ExactRat>, Vec<bool>, Vec<bool>), String> {
     let mut rng = SplitMix64(seed);
-    let mut ts = Vec::with_capacity(n);
-    let mut theta = Vec::with_capacity(n);
-    let mut eta = Vec::with_capacity(n);
+    let mut ts = try_alloc_vec(n, "gen_temporal_trace.ts")?;
+    let mut theta = try_alloc_vec(n, "gen_temporal_trace.theta")?;
+    let mut eta = try_alloc_vec(n, "gen_temporal_trace.eta")?;
     let mut cur = ExactRat::zero();
     for i in 0..n {
         let t = match bitwidth {
@@ -125,7 +126,6 @@ pub fn gen_temporal_trace(
                 cur.clone()
             }
             BitWidthKind::MixedPrimesLcmOverflow => {
-                // Keep every element ExactRat::Small with prime denominator <= 101 so only LCM overflows u128/i128.
                 let group = match skew {
                     SkewKind::HeavyTies => (i / 16) as i128,
                     SkewKind::Uniform => i as i128,
@@ -141,7 +141,8 @@ pub fn gen_temporal_trace(
                 if skew == SkewKind::HeavyTies && i > 0 && i % 16 != 0 {
                     ts.last().cloned().unwrap()
                 } else {
-                    let base_den = (BigInt::from(1u8) << 130) + BigInt::from(MIXED_PRIMES[i % MIXED_PRIMES.len()]);
+                    let base_den = (BigInt::from(1u8) << 130)
+                        + BigInt::from(MIXED_PRIMES[i % MIXED_PRIMES.len()]);
                     let whole = BigInt::from((i as u64) + 1);
                     let num = whole * &base_den + BigInt::from(rng.gen_range_i64(1, 5));
                     ExactRat::from_big_rational(BigRational::new(num, base_den))
@@ -152,28 +153,38 @@ pub fn gen_temporal_trace(
         theta.push(rng.gen_bool(4, 5));
         eta.push(rng.gen_bool(1, 4));
     }
-    (ts, theta, eta)
+    Ok((ts, theta, eta))
 }
 
-pub fn gen_partitioned_trace(
+pub fn gen_temporal_trace(
+    seed: u64,
+    n: usize,
+    skew: SkewKind,
+    bitwidth: BitWidthKind,
+) -> (Vec<ExactRat>, Vec<bool>, Vec<bool>) {
+    try_gen_temporal_trace(seed, n, skew, bitwidth)
+        .expect("gen_temporal_trace allocation within 2 GiB safety limit")
+}
+
+pub fn try_gen_partitioned_trace(
     seed: u64,
     n: usize,
     k_parts: usize,
     skew: SkewKind,
-) -> PartitionedTrace {
+) -> Result<PartitionedTrace, String> {
     let mut rng = SplitMix64(seed);
     let k = k_parts.max(1);
-    let mut cur_per_seg = vec![ExactRat::zero(); k];
-    let mut keys = Vec::with_capacity(n);
-    let mut ts = Vec::with_capacity(n);
-    let mut theta = Vec::with_capacity(n);
-    let mut eta = Vec::with_capacity(n);
+    let mut cur_per_seg = try_alloc_vec::<ExactRat>(k, "gen_partitioned_trace.cur_per_seg")?;
+    cur_per_seg.resize(k, ExactRat::zero());
+    let mut keys = try_alloc_vec(n, "gen_partitioned_trace.keys")?;
+    let mut ts = try_alloc_vec(n, "gen_partitioned_trace.ts")?;
+    let mut theta = try_alloc_vec(n, "gen_partitioned_trace.theta")?;
+    let mut eta = try_alloc_vec(n, "gen_partitioned_trace.eta")?;
 
     for i in 0..n {
         let seg = match skew {
             SkewKind::Uniform => rng.next_usize(k),
             SkewKind::HeavyTies => {
-                // Skewed zipf-like tenant frequency + timestamp ties.
                 if rng.gen_bool(7, 10) {
                     rng.next_usize((k / 8).max(1))
                 } else {
@@ -189,23 +200,36 @@ pub fn gen_partitioned_trace(
         eta.push(rng.gen_bool(1, 4));
     }
 
-    PartitionedTrace {
+    Ok(PartitionedTrace {
         keys,
         ts,
         theta,
         eta,
-    }
+    })
 }
 
-pub fn gen_helly_batch(
+pub fn gen_partitioned_trace(
+    seed: u64,
+    n: usize,
+    k_parts: usize,
+    skew: SkewKind,
+) -> PartitionedTrace {
+    try_gen_partitioned_trace(seed, n, k_parts, skew)
+        .expect("gen_partitioned_trace allocation within 2 GiB safety limit")
+}
+
+pub fn try_gen_helly_batch(
     seed: u64,
     n: usize,
     k_parts: usize,
     window_events: usize,
-) -> (Vec<usize>, Vec<HellyEventInput>, Vec<HellyWindowQuery>) {
+) -> Result<(Vec<usize>, Vec<HellyEventInput>, Vec<HellyWindowQuery>), String> {
     let mut rng = SplitMix64(seed);
     let k = k_parts.max(1);
-    let mut seg_offsets = Vec::with_capacity(k + 1);
+    let seg_offsets_len = k
+        .checked_add(1)
+        .ok_or_else(|| format!("try_gen_helly_batch: k_parts={k_parts} + 1 overflows usize"))?;
+    let mut seg_offsets = try_alloc_vec(seg_offsets_len, "gen_helly_batch.seg_offsets")?;
     seg_offsets.push(0usize);
     let base_len = n / k;
     let rem = n % k;
@@ -215,7 +239,7 @@ pub fn gen_helly_batch(
         seg_offsets.push(acc);
     }
 
-    let mut events = Vec::with_capacity(n);
+    let mut events = try_alloc_vec(n, "gen_helly_batch.events")?;
     for idx in 0..n {
         let singleton_mode = rng.gen_bool(1, 5);
         let guard_ok = rng.gen_bool(19, 20);
@@ -265,7 +289,7 @@ pub fn gen_helly_batch(
         let _ = idx;
     }
 
-    let mut queries = Vec::with_capacity(n);
+    let mut queries = try_alloc_vec(n, "gen_helly_batch.queries")?;
     let w = window_events.max(1);
     for seg_id in 0..k {
         let s0 = seg_offsets[seg_id];
@@ -280,7 +304,17 @@ pub fn gen_helly_batch(
             });
         }
     }
-    (seg_offsets, events, queries)
+    Ok((seg_offsets, events, queries))
+}
+
+pub fn gen_helly_batch(
+    seed: u64,
+    n: usize,
+    k_parts: usize,
+    window_events: usize,
+) -> (Vec<usize>, Vec<HellyEventInput>, Vec<HellyWindowQuery>) {
+    try_gen_helly_batch(seed, n, k_parts, window_events)
+        .expect("gen_helly_batch allocation within 2 GiB safety limit")
 }
 
 /// Generate a small unseen rational/decimal calibration trace for Claim 1/2 verification.

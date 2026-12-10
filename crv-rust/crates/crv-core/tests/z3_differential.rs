@@ -3,17 +3,19 @@ use std::process::{Command, Stdio};
 
 use crv_core::compiler::{
     ConstAffineAtom, ConstAffineExpr, ExecutableQuery, QFLinearFormula, QueryPlan, and_all,
-    compile_lra, eval_plan, or_all,
+    compile_lra, eval_plan, or_all, try_eval_plan,
 };
 use crv_core::formula::{ArithAtom, CoreFormula, Poly};
 use crv_core::interval::{Interval, RightBound};
-use crv_core::num::ExactRat;
+use crv_core::num::{BigRat, ExactRat};
 use crv_core::rqc::{
     BoolLRA, CmpOp, LinearAtom1D, LowerBound, RqcTierUsed, UpperBound, build_sample_points,
     helly_decide, helly_decide_bounds, sign_split_bound, tiered_decide_1,
 };
 use crv_core::trace::{IndexedTrace, Snapshot};
-use crv_core::CompileError;
+use crv_core::{CompileError, NraEvalError};
+use num_bigint::BigInt;
+use num_rational::BigRational;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OracleOutcome {
@@ -392,9 +394,9 @@ fn z3_nested_m1_and_relational_compilation() {
         })),
     );
     let elim1 = qf.symbolic_elim_1();
-    assert!(!elim1.eval_rat(&[ExactRat::from_i64(1)]));
-    assert!(elim1.eval_rat(&[ExactRat::from_i64(2)]));
-    assert!(qf.symbolic_elim_many(2).eval_rat(&[]));
+    assert_eq!(elim1.eval_rat(&[ExactRat::from_i64(1)]), Some(false));
+    assert_eq!(elim1.eval_rat(&[ExactRat::from_i64(2)]), Some(true));
+    assert_eq!(qf.symbolic_elim_many(2).eval_rat(&[]), Some(true));
 
     let smt = vec![
         format!("(exists ((x Real) (y Real)) {})", qf_lra_smt(&qf, &["y", "x"])),
@@ -946,7 +948,7 @@ fn balanced_and_all_2048_helly_tier2_flatten() {
         ConstAffineExpr::Const(ExactRat::from_i64(280)),
     ));
     let conj_qf = and_all(atoms);
-    let lra = conj_qf.linearize(&[]);
+    let lra = conj_qf.linearize(&[]).expect("well-formed linearize");
     let bounds = lra.flatten_conj().expect("pure conj must flatten");
     assert_eq!(bounds.lowers.len(), 1024);
     assert_eq!(bounds.uppers.len(), 1023);
@@ -986,7 +988,9 @@ fn balanced_and_all_2048_helly_tier2_flatten() {
         ConstAffineExpr::Var(0),
         ConstAffineExpr::Const(ExactRat::from_i64(280)),
     ));
-    let singleton_lra = and_all(singleton_atoms).linearize(&[]);
+    let singleton_lra = and_all(singleton_atoms)
+        .linearize(&[])
+        .expect("well-formed linearize");
     let singleton_bounds = singleton_lra.flatten_conj().expect("singleton must flatten");
     assert_eq!(singleton_bounds.lowers.len(), 1024);
     assert_eq!(singleton_bounds.uppers.len(), 1023);
@@ -1118,12 +1122,12 @@ fn coupled_two_sided_temporal_nested_project_hand_oracle() {
     let plan = compile_lra(&formula).expect("compile coupled nested temporal ExR");
     assert!(
         matches!(
-            &plan.body,
+            plan.body(),
             ExecutableQuery::Affine(QueryPlan::Project(inner))
                 if matches!(inner.as_ref(), QueryPlan::Project(_))
         ),
         "expected nested QueryPlan::Project, got {:?}",
-        plan.body
+        plan.body()
     );
 
     let hand_oracle = |i: usize, w: &ExactRat| -> bool {
@@ -1164,6 +1168,876 @@ fn coupled_two_sided_temporal_nested_project_hand_oracle() {
             let expected = hand_oracle(i, w);
             let actual = eval_plan(&plan, &trace, i, &[w.clone()]);
             assert_eq!(actual, expected, "mismatch at anchor i={i}, w={w:?}");
+            assert_eq!(try_eval_plan(&plan, &trace, i, &[w.clone()]), Ok(expected));
         }
+    }
+
+    // Round-4 Finding #3: compile_lra rejects non-wf constants and try_eval_plan rejects 1/0 env.
+    let bad_lit = CoreFormula::Atom(ArithAtom::new(
+        CmpOp::Eq,
+        Poly::var(0).add(Poly::constant(ExactRat::Small { num: 1, den: 0 })),
+        Poly::constant(ExactRat::zero()),
+    ));
+    assert_eq!(compile_lra(&bad_lit), Err(CompileError::MalformedInterval));
+
+    let x_plus_1 = CoreFormula::Atom(ArithAtom::new(
+        CmpOp::Eq,
+        Poly::var(0).add(Poly::constant(ExactRat::one())),
+        Poly::constant(ExactRat::zero()),
+    ));
+    let x_plan = compile_lra(&x_plus_1).unwrap();
+    let unit_tr = IndexedTrace::try_new(vec![ExactRat::zero()], vec![Snapshot::new()], 0).unwrap();
+    assert_eq!(
+        try_eval_plan(&x_plan, &unit_tr, 0, &[ExactRat::Small { num: 1, den: 0 }]),
+        Err(NraEvalError::MalformedEnv)
+    );
+    let big_raw_div0 = ExactRat::Big(BigRat(BigRational::new_raw(
+        BigInt::from(1),
+        BigInt::from(0),
+    )));
+    assert_eq!(
+        try_eval_plan(&x_plan, &unit_tr, 0, &[big_raw_div0]),
+        Err(NraEvalError::MalformedEnv)
+    );
+    assert_eq!(
+        try_eval_plan(&x_plan, &unit_tr, 1, &[ExactRat::from_i64(-1)]),
+        Err(NraEvalError::MalformedTrace)
+    );
+
+    // Round-5 Finding #5: Snapshot::insert("R", [[1/0]]) suppresses malformed values
+    let mut bad_snap = Snapshot::new();
+    bad_snap.insert("R", vec![vec![ExactRat::Small { num: 1, den: 0 }]]);
+    assert!(!bad_snap.holds("R", &[ExactRat::Small { num: 1, den: 0 }]));
+    assert!(bad_snap.active_domain_values().is_empty());
+    assert!(!ExactRat::Small { num: 0, den: 0 }.is_zero());
+}
+
+#[test]
+fn lra_option_eval_rat_and_instantiate_reject_malformed_rationals() {
+    use crv_core::compiler::{ParametricAtom, ParametricMatrix};
+
+    let bad_values = [
+        ExactRat::Small { num: 0, den: 0 },
+        ExactRat::Small { num: 1, den: 0 },
+        ExactRat::Small { num: 1, den: -2 },
+        ExactRat::Big(BigRat(BigRational::new_raw(BigInt::from(0), BigInt::from(0)))),
+        ExactRat::Big(BigRat(BigRational::new_raw(BigInt::from(1), BigInt::from(0)))),
+        ExactRat::Big(BigRat(BigRational::new_raw(
+            BigInt::from(1),
+            BigInt::from(-2),
+        ))),
+    ];
+    for bad in &bad_values {
+        let bad_expr = ConstAffineExpr::Const(bad.clone());
+        assert_eq!(bad_expr.try_eval_const(), None);
+        assert_eq!(bad_expr.eval_rat(&[]), None);
+
+        let wrapped_add = ConstAffineExpr::Add(
+            Box::new(ConstAffineExpr::Const(ExactRat::zero())),
+            Box::new(bad_expr.clone()),
+        );
+        assert_eq!(wrapped_add.try_eval_const(), None);
+        assert_eq!(wrapped_add.eval_rat(&[]), None);
+
+        let well_expr = ConstAffineExpr::Var(0);
+        assert_eq!(well_expr.eval_rat(std::slice::from_ref(bad)), None);
+
+        let bad_atom = ConstAffineAtom {
+            op: CmpOp::Eq,
+            lhs: bad_expr.clone(),
+            rhs: ConstAffineExpr::Const(ExactRat::zero()),
+        };
+        assert_eq!(bad_atom.eval_rat(&[]), None);
+        let well_atom = ConstAffineAtom {
+            op: CmpOp::Eq,
+            lhs: ConstAffineExpr::Var(0),
+            rhs: ConstAffineExpr::Var(0),
+        };
+        assert_eq!(well_atom.eval_rat(std::slice::from_ref(bad)), None);
+
+        let qf_bad = QFLinearFormula::Atom(bad_atom);
+        let qf_neg = QFLinearFormula::Neg(Box::new(qf_bad.clone()));
+        assert_eq!(qf_bad.eval_rat(&[]), None);
+        assert_eq!(qf_neg.eval_rat(&[]), None);
+
+        let qf_well = QFLinearFormula::Atom(well_atom);
+        assert_eq!(qf_well.eval_rat(std::slice::from_ref(bad)), None);
+
+        let pa = ParametricAtom {
+            slope: Some(Poly::Const(bad.clone())),
+            bound: Poly::Const(ExactRat::zero()),
+            op: CmpOp::Eq,
+        };
+        assert_eq!(pa.instantiate(&[]), None);
+        let pm = ParametricMatrix::Atom(ParametricAtom {
+            slope: Some(Poly::Var(0)),
+            bound: Poly::Const(ExactRat::zero()),
+            op: CmpOp::Eq,
+        });
+        assert_eq!(pm.instantiate(std::slice::from_ref(bad)), None);
+        let pm_bad = ParametricMatrix::Neg(Box::new(ParametricMatrix::Atom(pa)));
+        assert_eq!(pm_bad.instantiate(&[]), None);
+
+        // QFLinearFormula::as_const_bool and subst_zero must NOT short-circuit away malformed terms.
+        let false_atom = QFLinearFormula::Atom(ConstAffineAtom {
+            op: CmpOp::Eq,
+            lhs: ConstAffineExpr::Const(ExactRat::zero()),
+            rhs: ConstAffineExpr::Const(ExactRat::one()),
+        });
+        let true_atom = QFLinearFormula::Atom(ConstAffineAtom {
+            op: CmpOp::Eq,
+            lhs: ConstAffineExpr::Const(ExactRat::zero()),
+            rhs: ConstAffineExpr::Const(ExactRat::zero()),
+        });
+        let bad_atom_qf = QFLinearFormula::Atom(ConstAffineAtom {
+            op: CmpOp::Eq,
+            lhs: bad_expr.clone(),
+            rhs: ConstAffineExpr::Const(ExactRat::zero()),
+        });
+        let conj_false_bad = QFLinearFormula::Conj(
+            Box::new(false_atom.clone()),
+            Box::new(bad_atom_qf.clone()),
+        );
+        let disj_true_bad = QFLinearFormula::Disj(
+            Box::new(true_atom.clone()),
+            Box::new(bad_atom_qf.clone()),
+        );
+        assert_eq!(conj_false_bad.as_const_bool(), None);
+        assert_eq!(disj_true_bad.as_const_bool(), None);
+        assert!(!conj_false_bad.subst_zero(&ConstAffineExpr::Const(ExactRat::zero())).all_rats_wf());
+        assert!(!disj_true_bad.subst_zero(&ConstAffineExpr::Const(ExactRat::zero())).all_rats_wf());
+
+        let var0_eq_0 = QFLinearFormula::Atom(ConstAffineAtom {
+            op: CmpOp::Eq,
+            lhs: ConstAffineExpr::Var(0),
+            rhs: ConstAffineExpr::Const(ExactRat::zero()),
+        });
+        let conj_false_var0 = QFLinearFormula::Conj(Box::new(false_atom), Box::new(var0_eq_0.clone()));
+        let disj_true_var0 = QFLinearFormula::Disj(Box::new(true_atom), Box::new(var0_eq_0));
+        let sub_conj = conj_false_var0.subst_zero(&bad_expr);
+        let sub_disj = disj_true_var0.subst_zero(&bad_expr);
+        assert!(!sub_conj.all_rats_wf());
+        assert!(!sub_disj.all_rats_wf());
+        assert_eq!(sub_conj.as_const_bool(), None);
+        assert_eq!(sub_disj.as_const_bool(), None);
+        assert_eq!(sub_conj.eval_rat(&[]), None);
+        assert_eq!(sub_disj.eval_rat(&[]), None);
+
+        // Minor #4 & #5: ConstAffineExpr::split_zero, ConstAffineAtom::{boundary, try_linearize, linearize},
+        // QFLinearFormula::linearize, and QueryPlan::eval_local must return None on malformed inputs.
+        let bad_scaled_expr = ConstAffineExpr::Smul(bad.clone(), Box::new(ConstAffineExpr::Var(0)));
+        assert_eq!(bad_scaled_expr.split_zero(), None);
+        assert_eq!(
+            ConstAffineExpr::Add(Box::new(ConstAffineExpr::Var(0)), Box::new(bad_expr.clone())).split_zero(),
+            None
+        );
+        let bad_scaled_atom = ConstAffineAtom {
+            op: CmpOp::Eq,
+            lhs: bad_scaled_expr.clone(),
+            rhs: ConstAffineExpr::Const(ExactRat::zero()),
+        };
+        assert_eq!(bad_scaled_atom.boundary(), None);
+        assert_eq!(bad_scaled_atom.try_linearize(&[]), None);
+        assert_eq!(bad_scaled_atom.linearize(&[]), None);
+        let eq_bad_bad = ConstAffineAtom {
+            op: CmpOp::Eq,
+            lhs: bad_expr.clone(),
+            rhs: bad_expr.clone(),
+        };
+        assert_eq!(eq_bad_bad.boundary(), None);
+        assert_eq!(eq_bad_bad.try_linearize(&[]), None);
+        assert_eq!(eq_bad_bad.linearize(&[]), None);
+
+        let wf_var0_eq_0 = ConstAffineAtom {
+            op: CmpOp::Eq,
+            lhs: ConstAffineExpr::Var(0),
+            rhs: ConstAffineExpr::Const(ExactRat::zero()),
+        };
+        let wf_var1_eq_0 = ConstAffineAtom {
+            op: CmpOp::Eq,
+            lhs: ConstAffineExpr::Var(1),
+            rhs: ConstAffineExpr::Const(ExactRat::zero()),
+        };
+        assert_eq!(wf_var1_eq_0.try_linearize(std::slice::from_ref(bad)), None);
+        assert_eq!(wf_var1_eq_0.linearize(std::slice::from_ref(bad)), None);
+
+        assert_eq!(QFLinearFormula::Atom(bad_scaled_atom).linearize(&[]), None);
+        assert_eq!(QFLinearFormula::Atom(eq_bad_bad).linearize(&[]), None);
+        assert_eq!(conj_false_bad.linearize(&[]), None);
+        assert_eq!(disj_true_bad.linearize(&[]), None);
+        assert_eq!(
+            QFLinearFormula::Atom(wf_var1_eq_0).linearize(std::slice::from_ref(bad)),
+            None
+        );
+
+        let wf_trace = IndexedTrace::try_new(vec![ExactRat::zero()], vec![Snapshot::new()], 0).unwrap();
+        let mut bad_snap = Snapshot::new();
+        bad_snap.insert("R", vec![vec![bad.clone()]]);
+        assert!(!bad_snap.is_wf());
+        assert!(IndexedTrace::try_new(vec![ExactRat::zero()], vec![bad_snap.clone()], 0).is_none());
+        assert!(IndexedTrace::from_parts(vec![ExactRat::zero()], vec![bad_snap], 0).is_err());
+        let bad_plan = QueryPlan::Atom(ConstAffineAtom {
+            op: CmpOp::Eq,
+            lhs: bad_scaled_expr,
+            rhs: ConstAffineExpr::Const(ExactRat::zero()),
+        });
+        let wf_plan = QueryPlan::Atom(wf_var0_eq_0);
+        assert_eq!(bad_plan.eval_local(&wf_trace, 0, &[]), None);
+        assert_eq!(wf_plan.eval_local(&wf_trace, 1, &[]), None);
+        assert_eq!(wf_plan.eval_local(&wf_trace, 0, std::slice::from_ref(bad)), None);
+
+        // Blocking #2: dead-branch malformed QueryPlan at i = 0 (e.g. Prev at index 0) must return None.
+        let bad_iv = Interval {
+            left: bad.clone(),
+            left_open: false,
+            right: RightBound::Finite(ExactRat::zero()),
+            right_open: false,
+        };
+        let dead_bad_iv = QueryPlan::Prev(bad_iv.clone(), Box::new(wf_plan.clone()));
+        let dead_bad_child = QueryPlan::Prev(
+            Interval::closed(ExactRat::zero(), ExactRat::zero()),
+            Box::new(bad_plan.clone()),
+        );
+        let dead_bad_both = QueryPlan::Prev(bad_iv, Box::new(bad_plan));
+        assert!(!dead_bad_iv.is_wf());
+        assert!(!dead_bad_child.is_wf());
+        assert!(!dead_bad_both.is_wf());
+        assert_eq!(dead_bad_iv.eval_local(&wf_trace, 0, &[]), None);
+        assert_eq!(dead_bad_child.eval_local(&wf_trace, 0, &[]), None);
+        assert_eq!(dead_bad_both.eval_local(&wf_trace, 0, &[]), None);
+    }
+}
+
+#[test]
+fn lra_deep_ast_32768_on_2mib_stack() {
+    let handle = std::thread::Builder::new()
+        .name("lra_deep_32768".to_string())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            const DEPTH: usize = 32_768;
+            let trace = IndexedTrace::try_new(vec![ExactRat::zero()], vec![Snapshot::new()], 0).unwrap();
+
+            // 1. Direct QueryPlan
+            let mut qp = QueryPlan::Atom(ConstAffineAtom {
+                op: CmpOp::Eq,
+                lhs: ConstAffineExpr::Const(ExactRat::zero()),
+                rhs: ConstAffineExpr::Const(ExactRat::zero()),
+            });
+            for _ in 0..DEPTH {
+                qp = QueryPlan::Neg(Box::new(qp));
+            }
+            let qp_cloned = qp.clone();
+            assert!(qp_cloned.is_wf());
+            assert_eq!(qp_cloned.eval_local(&trace, 0, &[]).map(|x| x.0), Some(true));
+            drop(qp_cloned);
+            drop(qp);
+
+            // 2. Direct ExecutableQuery
+            let mut eq = ExecutableQuery::Affine(QueryPlan::Atom(ConstAffineAtom {
+                op: CmpOp::Eq,
+                lhs: ConstAffineExpr::Const(ExactRat::zero()),
+                rhs: ConstAffineExpr::Const(ExactRat::zero()),
+            }));
+            for _ in 0..DEPTH {
+                eq = ExecutableQuery::Neg(Box::new(eq));
+            }
+            let eq_cloned = eq.clone();
+            assert!(eq_cloned.is_wf());
+            drop(eq_cloned);
+            drop(eq);
+
+            // 3. Full CoreFormula -> compile_lra -> try_eval_plan -> drop
+            let mut cf = CoreFormula::Atom(ArithAtom::new(
+                CmpOp::Eq,
+                Poly::constant(ExactRat::zero()),
+                Poly::constant(ExactRat::zero()),
+            ));
+            for _ in 0..DEPTH {
+                cf = CoreFormula::Neg(Box::new(cf));
+            }
+            let cf_cloned = cf.clone();
+            let plan = compile_lra(&cf_cloned).expect("compile_lra 32768");
+            let plan_cloned = plan.clone();
+            assert!(plan_cloned.body().is_wf());
+            assert_eq!(try_eval_plan(&plan_cloned, &trace, 0, &[]), Ok(true));
+            assert_eq!(
+                crv_core::classify_lra_online(&cf_cloned),
+                crv_core::OnlineLraClass::PropSinceZeroIn
+            );
+
+            // Round-13 Minor #1: iterative `core::fmt::Debug` for LRA recursive ASTs on 2 MiB stack
+            // + shallow derived-format equivalence checks.
+            let mut deep_poly = Poly::Var(0);
+            for _ in 0..DEPTH {
+                deep_poly = Poly::Add(Box::new(Poly::Const(ExactRat::zero())), Box::new(deep_poly));
+            }
+            let s_deep_poly = format!("{deep_poly:?}");
+            assert!(s_deep_poly.starts_with("Add(Const("));
+            drop(deep_poly);
+
+            let zero_rat = ExactRat::zero();
+            let shallow_poly = Poly::Add(Box::new(Poly::Var(0)), Box::new(Poly::Const(zero_rat.clone())));
+            assert_eq!(format!("{shallow_poly:?}"), format!("Add(Var(0), Const({zero_rat:?}))"));
+
+            let shallow_atom = ArithAtom::new(CmpOp::Eq, Poly::Const(zero_rat.clone()), Poly::Const(zero_rat.clone()));
+            let zero_iv = Interval::closed(zero_rat.clone(), zero_rat.clone());
+            let shallow_cf = CoreFormula::Neg(Box::new(CoreFormula::Prev(
+                zero_iv.clone(),
+                Box::new(CoreFormula::Atom(shallow_atom.clone())),
+            )));
+            assert_eq!(
+                format!("{shallow_cf:?}"),
+                format!("Neg(Prev({zero_iv:?}, Atom({shallow_atom:?})))")
+            );
+            let s_deep_cf = format!("{cf_cloned:?}");
+            assert!(s_deep_cf.starts_with("Neg(Neg("));
+
+            let mut deep_qfl = QFLinearFormula::Atom(ConstAffineAtom {
+                op: CmpOp::Eq,
+                lhs: ConstAffineExpr::Const(zero_rat.clone()),
+                rhs: ConstAffineExpr::Const(zero_rat.clone()),
+            });
+            let shallow_qfl = QFLinearFormula::Disj(Box::new(deep_qfl.clone()), Box::new(QFLinearFormula::Neg(Box::new(deep_qfl.clone()))));
+            assert_eq!(
+                format!("{shallow_qfl:?}"),
+                format!("Disj({deep_qfl:?}, Neg({deep_qfl:?}))")
+            );
+            for _ in 0..DEPTH {
+                deep_qfl = QFLinearFormula::Neg(Box::new(deep_qfl));
+            }
+            let s_deep_qfl = format!("{deep_qfl:?}");
+            assert!(s_deep_qfl.starts_with("Neg(Neg("));
+            drop(deep_qfl);
+
+            let shallow_qp = QueryPlan::Prev(
+                zero_iv.clone(),
+                Box::new(QueryPlan::Atom(ConstAffineAtom {
+                    op: CmpOp::Eq,
+                    lhs: ConstAffineExpr::Const(zero_rat.clone()),
+                    rhs: ConstAffineExpr::Const(zero_rat.clone()),
+                })),
+            );
+            assert_eq!(
+                format!("{shallow_qp:?}"),
+                format!(
+                    "Prev({zero_iv:?}, Atom({:?}))",
+                    ConstAffineAtom {
+                        op: CmpOp::Eq,
+                        lhs: ConstAffineExpr::Const(zero_rat.clone()),
+                        rhs: ConstAffineExpr::Const(zero_rat.clone()),
+                    }
+                )
+            );
+            let s_deep_plan_body = format!("{:?}", plan_cloned.body());
+            assert!(s_deep_plan_body.contains("Neg("));
+
+            let mut deep_qp = QueryPlan::Atom(ConstAffineAtom {
+                op: CmpOp::Eq,
+                lhs: ConstAffineExpr::Const(zero_rat.clone()),
+                rhs: ConstAffineExpr::Const(zero_rat.clone()),
+            });
+            for _ in 0..DEPTH {
+                deep_qp = QueryPlan::Neg(Box::new(deep_qp));
+            }
+            let s_deep_qp = format!("{deep_qp:?}");
+            assert!(s_deep_qp.starts_with("Neg(Neg("));
+            drop(deep_qp);
+
+            let bool_lra_atom = LinearAtom1D {
+                a: ExactRat::one(),
+                b: ExactRat::zero(),
+                op: CmpOp::Eq,
+            };
+            let shallow_bl = BoolLRA::Conj(
+                Box::new(BoolLRA::Atom(bool_lra_atom.clone())),
+                Box::new(BoolLRA::Neg(Box::new(BoolLRA::Guard(true)))),
+            );
+            assert_eq!(
+                format!("{shallow_bl:?}"),
+                format!("Conj(Atom({bool_lra_atom:?}), Neg(Guard(true)))")
+            );
+            let mut deep_bl = BoolLRA::Atom(bool_lra_atom);
+            for _ in 0..DEPTH {
+                deep_bl = BoolLRA::Neg(Box::new(deep_bl));
+            }
+            let s_deep_bl = format!("{deep_bl:?}");
+            assert!(s_deep_bl.starts_with("Neg(Neg("));
+            drop(deep_bl);
+
+            drop(plan_cloned);
+            drop(plan);
+            drop(cf_cloned);
+            drop(cf);
+
+            let pm_shallow = crv_core::compiler::ParametricMatrix::Neg(Box::new(
+                crv_core::compiler::ParametricMatrix::Atom(
+                    crv_core::compiler::ParametricAtom {
+                        slope: None,
+                        bound: Poly::Const(zero_rat.clone()),
+                        op: CmpOp::Eq,
+                    },
+                ),
+            ));
+            let s_pm = format!("{pm_shallow:?}");
+            assert!(s_pm.starts_with("Neg(Atom(ParametricAtom"));
+            let mut deep_eq = ExecutableQuery::Affine(QueryPlan::Atom(ConstAffineAtom {
+                op: CmpOp::Eq,
+                lhs: ConstAffineExpr::Const(zero_rat.clone()),
+                rhs: ConstAffineExpr::Const(zero_rat),
+            }));
+            for _ in 0..DEPTH {
+                deep_eq = ExecutableQuery::Neg(Box::new(deep_eq));
+            }
+            let s_deep_eq = format!("{deep_eq:?}");
+            assert!(s_deep_eq.starts_with("Neg(Neg("));
+            drop(deep_eq);
+            // ... keep thread cleanup below:
+
+            // 4. Parametric non-affine fallback inside deep Neg^32768
+            let mut cf_param = CoreFormula::ExR(Box::new(CoreFormula::Atom(ArithAtom::new(
+                CmpOp::Eq,
+                Poly::var(0).mul(Poly::var(1)),
+                Poly::constant(ExactRat::zero()),
+            ))));
+            for _ in 0..DEPTH {
+                cf_param = CoreFormula::Neg(Box::new(cf_param));
+            }
+            let param_plan = compile_lra(&cf_param).expect("compile_lra parametric 32768");
+            assert_eq!(
+                try_eval_plan(&param_plan, &trace, 0, &[ExactRat::one()]),
+                Ok(true)
+            );
+            assert_eq!(
+                crv_core::classify_lra_online(&cf_param),
+                crv_core::OnlineLraClass::GeneralFallback
+            );
+            drop(param_plan);
+            drop(cf_param);
+
+            // 5. Blocking #1: 32768-deep ConstAffineExpr (Add / Sub / Smul) through
+            // LraEventWitnessTemplate::extract and extract_shared_since_template on 2 MiB stack.
+            let mut deep_expr_poly = Poly::var(1);
+            for step in 0..DEPTH {
+                match step % 3 {
+                    0 => {
+                        deep_expr_poly = Poly::Add(Box::new(Poly::var(1)), Box::new(deep_expr_poly));
+                    }
+                    1 => {
+                        deep_expr_poly = Poly::Sub(Box::new(deep_expr_poly), Box::new(Poly::var(1)));
+                    }
+                    _ => {
+                        deep_expr_poly = Poly::Mul(
+                            Box::new(Poly::constant(ExactRat::from_i64(-1))),
+                            Box::new(deep_expr_poly),
+                        );
+                    }
+                }
+            }
+            let rhs_deep = CoreFormula::Atom(ArithAtom::new(
+                CmpOp::Ge,
+                deep_expr_poly,
+                Poly::var(0),
+            ));
+            let lhs_true = CoreFormula::Atom(ArithAtom::new(
+                CmpOp::Eq,
+                Poly::constant(ExactRat::zero()),
+                Poly::constant(ExactRat::zero()),
+            ));
+            let ex_since_deep = CoreFormula::ExR(Box::new(CoreFormula::Since(
+                Interval::closed(ExactRat::zero(), ExactRat::zero()),
+                Box::new(lhs_true),
+                Box::new(rhs_deep.clone()),
+            )));
+            let tpl = crv_core::LraEventWitnessTemplate::extract(&rhs_deep)
+                .expect("LraEventWitnessTemplate::extract depth 32768");
+            assert_eq!(tpl.branches().len(), 1);
+            let shared = crv_core::extract_shared_since_template(&ex_since_deep)
+                .expect("extract_shared_since_template depth 32768");
+            assert_eq!(shared.rhs().branches().len(), 1);
+            drop(shared);
+            drop(tpl);
+            drop(ex_since_deep);
+            drop(rhs_deep);
+        })
+        .expect("spawn lra_deep_32768 thread");
+    handle.join().expect("lra_deep_32768 thread panicked");
+}
+
+#[test]
+fn lra_strict_env_bounds_reject_short_env_without_zero_ext() {
+    use crv_core::compiler::{ParametricAtom, ParametricMatrix};
+    use crv_core::{
+        ExAdomIntervalClause, LraHellyMonitorSpec, TemplateVar, TupleAtomConstraint,
+        extract_shared_since_template,
+    };
+
+    let zero = ExactRat::zero();
+    let one = ExactRat::one();
+    let mut snap = Snapshot::new();
+    snap.insert("R", vec![vec![zero.clone()]]);
+    let trace = IndexedTrace::try_new(vec![zero.clone()], vec![snap.clone()], 0).unwrap();
+
+    // 1. Direct Poly & ArithAtom (including 0 * Var(1))
+    let p_var1 = Poly::Var(1);
+    let p_zero_mul_v1 = Poly::Mul(Box::new(Poly::Const(zero.clone())), Box::new(Poly::Var(1)));
+    assert_eq!(p_var1.try_eval_rat(&[]), None);
+    assert_eq!(p_var1.eval_rat(&[]), None);
+    assert_eq!(p_var1.try_eval_rat(std::slice::from_ref(&zero)), None);
+    assert_eq!(p_var1.try_eval_rat(&[zero.clone(), one.clone()]), Some(one.clone()));
+    assert_eq!(p_zero_mul_v1.try_eval_rat(&[]), None);
+    assert_eq!(p_zero_mul_v1.try_eval_rat(std::slice::from_ref(&zero)), None);
+    assert_eq!(p_zero_mul_v1.eval_rat(&[zero.clone(), one.clone()]), Some(zero.clone()));
+
+    let atom_zero_v1 = ArithAtom::new(CmpOp::Eq, p_zero_mul_v1, Poly::Const(zero.clone()));
+    assert_eq!(atom_zero_v1.try_eval_rat(&[]), None);
+    assert_eq!(atom_zero_v1.eval_rat(&[zero.clone(), zero.clone()]), Some(true));
+
+    // 2. ConstAffineExpr, ConstAffineAtom, QFLinearFormula (including linearize Var(1) & dead branches)
+    let cae_v1 = ConstAffineExpr::Var(1);
+    let cae_zero_v1 = ConstAffineExpr::Smul(zero.clone(), Box::new(ConstAffineExpr::Var(1)));
+    assert_eq!(cae_v1.try_eval_rat(&[]), None);
+    assert_eq!(cae_v1.eval_rat(std::slice::from_ref(&zero)), None);
+    assert_eq!(cae_zero_v1.try_eval_rat(&[]), None);
+
+    let ca_v1 = ConstAffineAtom {
+        op: CmpOp::Eq,
+        lhs: cae_v1,
+        rhs: ConstAffineExpr::Const(zero.clone()),
+    };
+    let ca_zero_v1 = ConstAffineAtom {
+        op: CmpOp::Eq,
+        lhs: cae_zero_v1,
+        rhs: ConstAffineExpr::Const(zero.clone()),
+    };
+    assert_eq!(ca_v1.try_eval_rat(std::slice::from_ref(&zero)), None);
+    assert_eq!(ca_v1.try_linearize(&[]), None);
+    assert_eq!(ca_v1.linearize(&[]), None);
+    assert_eq!(ca_v1.linearize(std::slice::from_ref(&zero)), Some(LinearAtom1D { a: zero.clone(), b: zero.clone(), op: CmpOp::Eq }));
+    assert_eq!(ca_zero_v1.try_linearize(&[]), None);
+
+    let qf_disj_dead = QFLinearFormula::Disj(
+        Box::new(QFLinearFormula::Atom(ConstAffineAtom {
+            op: CmpOp::Eq,
+            lhs: ConstAffineExpr::Const(zero.clone()),
+            rhs: ConstAffineExpr::Const(zero.clone()),
+        })),
+        Box::new(QFLinearFormula::Atom(ca_v1.clone())),
+    );
+    assert_eq!(qf_disj_dead.try_eval_rat(&[]), None);
+    assert_eq!(qf_disj_dead.eval_rat(std::slice::from_ref(&zero)), None);
+    assert_eq!(qf_disj_dead.try_linearize(&[]), None);
+    assert_eq!(qf_disj_dead.linearize(&[]), None);
+    assert!(qf_disj_dead.eval_rat(&[zero.clone(), zero.clone()]).is_some());
+
+    // 3. ParametricAtom & ParametricMatrix
+    let pa = ParametricAtom {
+        slope: Some(Poly::Const(one.clone())),
+        bound: Poly::Var(0),
+        op: CmpOp::Eq,
+    };
+    let pm = ParametricMatrix::Conj(
+        Box::new(ParametricMatrix::Atom(ParametricAtom {
+            slope: None,
+            bound: Poly::Const(zero.clone()),
+            op: CmpOp::Ne,
+        })),
+        Box::new(ParametricMatrix::Atom(pa.clone())),
+    );
+    assert_eq!(pa.try_instantiate(&[]), None);
+    assert_eq!(pa.instantiate(&[]), None);
+    assert_eq!(pm.try_instantiate(&[]), None);
+    assert_eq!(pm.instantiate(&[]), None);
+    assert!(pm.instantiate(std::slice::from_ref(&zero)).is_some());
+
+    // 4. CoreFormula -> compile_lra -> try_eval_plan & QueryPlan::eval_local under dead/tautology/Prev branches
+    let cf_true = CoreFormula::Atom(ArithAtom::new(CmpOp::Eq, Poly::Const(zero.clone()), Poly::Const(zero.clone())));
+    let cf_v1 = CoreFormula::Atom(ArithAtom::new(CmpOp::Eq, Poly::Var(1), Poly::Const(zero.clone())));
+    let cf_disj_taut = CoreFormula::Disj(Box::new(cf_true.clone()), Box::new(cf_v1.clone()));
+    let plan_taut = compile_lra(&cf_disj_taut).unwrap();
+    assert_eq!(try_eval_plan(&plan_taut, &trace, 0, &[]), Err(NraEvalError::MalformedEnv));
+    assert_eq!(try_eval_plan(&plan_taut, &trace, 0, std::slice::from_ref(&zero)), Err(NraEvalError::MalformedEnv));
+    assert_eq!(try_eval_plan(&plan_taut, &trace, 0, &[zero.clone(), one.clone()]), Ok(true));
+
+    let zero_iv = Interval::closed(zero.clone(), zero.clone());
+    let cf_prev_dead = CoreFormula::Prev(zero_iv.clone(), Box::new(cf_v1));
+    let plan_prev_dead = compile_lra(&cf_prev_dead).unwrap();
+    assert_eq!(try_eval_plan(&plan_prev_dead, &trace, 0, &[]), Err(NraEvalError::MalformedEnv));
+    assert_eq!(
+        QueryPlan::Prev(
+            zero_iv.clone(),
+            Box::new(QueryPlan::Atom(ConstAffineAtom {
+                op: CmpOp::Eq,
+                lhs: ConstAffineExpr::Var(1),
+                rhs: ConstAffineExpr::Const(zero.clone()),
+            })),
+        )
+        .eval_local(&trace, 0, &[]),
+        None
+    );
+    assert_eq!(try_eval_plan(&plan_prev_dead, &trace, 0, &[zero.clone(), zero.clone()]), Ok(false));
+
+    let cf_tp1 = CoreFormula::Tp(1);
+    let plan_tp1 = compile_lra(&cf_tp1).unwrap();
+    assert_eq!(try_eval_plan(&plan_tp1, &trace, 0, &[]), Err(NraEvalError::MalformedEnv));
+    assert_eq!(try_eval_plan(&plan_tp1, &trace, 0, &[zero.clone(), zero.clone()]), Ok(true));
+
+    // 5. online_classifier: LraHellyMonitorSpec & SharedSinceTemplate reject short env
+    let helly_cf = CoreFormula::ExR(Box::new(CoreFormula::Conj(
+        Box::new(CoreFormula::Neg(Box::new(CoreFormula::Once(
+            zero_iv.clone(),
+            Box::new(CoreFormula::Atom(ArithAtom::new(
+                CmpOp::Eq,
+                Poly::Var(0),
+                Poly::Const(zero.clone()),
+            ))),
+        )))),
+        Box::new(CoreFormula::Atom(atom_zero_v1.clone())),
+    )));
+    let helly_spec = LraHellyMonitorSpec::extract(&helly_cf).expect("extract helly");
+    assert_eq!(helly_spec.eval_event(&snap, &[]), None);
+    assert!(helly_spec.eval_event(&snap, &[zero.clone()]).is_some());
+
+    let shared_cf = CoreFormula::ExR(Box::new(CoreFormula::Since(
+        zero_iv,
+        Box::new(CoreFormula::Conj(
+            Box::new(cf_true),
+            Box::new(CoreFormula::Atom(atom_zero_v1)),
+        )),
+        Box::new(CoreFormula::ExAdom(Box::new(CoreFormula::Conj(
+            Box::new(CoreFormula::Rel {
+                rel: "R".to_string(),
+                args: vec![0],
+            }),
+            Box::new(CoreFormula::Atom(ArithAtom::new(
+                CmpOp::Ge,
+                Poly::Var(1),
+                Poly::Var(0),
+            ))),
+        )))),
+    )));
+    let shared_tpl = extract_shared_since_template(&shared_cf).expect("extract shared template");
+    assert_eq!(shared_tpl.eval_convex_at_event(&snap, 0, &[]), None);
+    assert!(shared_tpl.eval_convex_at_event(&snap, 0, &[zero]).is_some());
+
+    // Direct ExAdomIntervalClause with OuterEnv(1) under unused slot
+    let clause = ExAdomIntervalClause::try_new(
+        1,
+        vec![TupleAtomConstraint::Guard {
+            op: CmpOp::Eq,
+            expr: crv_core::SlotAffineExpr {
+                constant: ExactRat::zero(),
+                coeffs: vec![(TemplateVar::OuterEnv(1), ExactRat::zero())],
+            },
+        }],
+    )
+    .unwrap();
+    assert_eq!(clause.min_outer_env_len(), 2);
+
+    // 6. Round-14 Minor m5 & m6 regressions (LRA):
+    // (0*x_0 = 0) \/ (0 = 0) and (0*x_0 < 0) /\ (0 < 0) preserve min_env_len == 1 through compile_lra.
+    let zero_r = ExactRat::zero();
+    let one_r = ExactRat::one();
+    let atom_zero_x0_eq = CoreFormula::Atom(ArithAtom::new(
+        CmpOp::Eq,
+        Poly::Mul(Box::new(Poly::Const(zero_r.clone())), Box::new(Poly::Var(0))),
+        Poly::Const(zero_r.clone()),
+    ));
+    let atom_zero_eq = CoreFormula::Atom(ArithAtom::new(
+        CmpOp::Eq,
+        Poly::Const(zero_r.clone()),
+        Poly::Const(zero_r.clone()),
+    ));
+    let atom_zero_x0_lt = CoreFormula::Atom(ArithAtom::new(
+        CmpOp::Lt,
+        Poly::Mul(Box::new(Poly::Const(zero_r.clone())), Box::new(Poly::Var(0))),
+        Poly::Const(zero_r.clone()),
+    ));
+    let atom_zero_lt = CoreFormula::Atom(ArithAtom::new(
+        CmpOp::Lt,
+        Poly::Const(zero_r.clone()),
+        Poly::Const(zero_r.clone()),
+    ));
+    let disj_m5 = CoreFormula::Disj(Box::new(atom_zero_x0_eq), Box::new(atom_zero_eq));
+    let conj_m5 = CoreFormula::Conj(Box::new(atom_zero_x0_lt), Box::new(atom_zero_lt));
+    let plan_disj_m5 = compile_lra(&disj_m5).unwrap();
+    let plan_conj_m5 = compile_lra(&conj_m5).unwrap();
+    assert_eq!(plan_disj_m5.body().min_env_len(), 1);
+    assert_eq!(plan_conj_m5.body().min_env_len(), 1);
+    assert_eq!(try_eval_plan(&plan_disj_m5, &trace, 0, &[]), Err(NraEvalError::MalformedEnv));
+    assert_eq!(try_eval_plan(&plan_conj_m5, &trace, 0, &[]), Err(NraEvalError::MalformedEnv));
+    assert_eq!(try_eval_plan(&plan_disj_m5, &trace, 0, std::slice::from_ref(&one_r)), Ok(true));
+    assert_eq!(try_eval_plan(&plan_conj_m5, &trace, 0, std::slice::from_ref(&one_r)), Ok(false));
+
+    // m6: u128 depth arithmetic avoids usize::MAX saturation loss (`Var(usize::MAX)` at depth `usize::MAX` returns 1).
+    let cf_var_max = CoreFormula::Atom(ArithAtom::new(
+        CmpOp::Eq,
+        Poly::Var(usize::MAX),
+        Poly::Const(zero_r.clone()),
+    ));
+    let cf_tp_max = CoreFormula::Tp(usize::MAX);
+    assert_eq!(cf_var_max.min_env_len_at(usize::MAX), 1);
+    assert_eq!(cf_tp_max.min_env_len_at(usize::MAX), 1);
+    let cf_ex_var_max = CoreFormula::ExR(Box::new(cf_var_max));
+    assert_eq!(cf_ex_var_max.min_env_len_at(usize::MAX - 1), 1);
+    assert_eq!(cf_ex_var_max.min_env_len(), usize::MAX);
+    let cf_ex_zero_var_max = CoreFormula::ExR(Box::new(CoreFormula::Atom(ArithAtom::new(
+        CmpOp::Eq,
+        Poly::Mul(Box::new(Poly::Const(zero_r.clone())), Box::new(Poly::Var(usize::MAX))),
+        Poly::Const(zero_r),
+    ))));
+    let plan_ex_zero_max = compile_lra(&cf_ex_zero_var_max).unwrap();
+    assert_eq!(plan_ex_zero_max.body().min_env_len(), cf_ex_zero_var_max.min_env_len());
+    assert_eq!(plan_ex_zero_max.body().min_env_len(), usize::MAX);
+}
+
+#[test]
+fn lra_batch_trace_eval_equiv_rejections_and_8000_steps() {
+    use crv_core::try_eval_plan_trace;
+
+    // 1. Binary-search IndexedTrace::slice_trace boundary checks including duplicate timestamps.
+    let ts_dup = vec![
+        ExactRat::from_i64(0),
+        ExactRat::from_i64(5),
+        ExactRat::from_i64(5),
+        ExactRat::from_i64(5),
+        ExactRat::from_i64(9),
+        ExactRat::from_i64(12),
+    ];
+    let mut snaps_dup = Vec::new();
+    for k in 0..ts_dup.len() {
+        let mut s = Snapshot::new();
+        if k % 2 == 0 {
+            s.insert("P", vec![vec![ExactRat::from_i64(k as i64)]]);
+        }
+        if k >= 2 {
+            s.insert("Q", vec![vec![ExactRat::from_i64((k + 10) as i64)]]);
+        }
+        snaps_dup.push(s);
+    }
+    let trace_dup = IndexedTrace::try_new(ts_dup, snaps_dup, 42).unwrap();
+    let (w0, l0) = trace_dup.slice_trace(2, &ExactRat::zero(), &ExactRat::zero());
+    assert_eq!(w0.ts().len(), 3);
+    assert_eq!(w0.base_idx(), 43);
+    assert_eq!(l0, 1);
+
+    // 2. Full-trace batch equivalence against per-anchor try_eval_plan on two-sided + ExR + ExAdom policy.
+    let p_two_sided = CoreFormula::ExR(Box::new(CoreFormula::Conj(
+        Box::new(CoreFormula::Atom(ArithAtom::new(
+            CmpOp::Ge,
+            Poly::Var(0),
+            Poly::Var(1),
+        ))),
+        Box::new(CoreFormula::Conj(
+            Box::new(CoreFormula::Since(
+                Interval::closed(ExactRat::from_i64(0), ExactRat::from_i64(5)),
+                Box::new(CoreFormula::Atom(ArithAtom::new(
+                    CmpOp::Le,
+                    Poly::Var(0),
+                    Poly::constant(ExactRat::from_i64(10)),
+                ))),
+                Box::new(CoreFormula::ExAdom(Box::new(CoreFormula::Conj(
+                    Box::new(CoreFormula::Rel {
+                        rel: "P".to_string(),
+                        args: vec![0],
+                    }),
+                    Box::new(CoreFormula::Atom(ArithAtom::new(
+                        CmpOp::Le,
+                        Poly::Var(0),
+                        Poly::Var(1),
+                    ))),
+                )))),
+            )),
+            Box::new(CoreFormula::Until(
+                Interval::closed(ExactRat::from_i64(0), ExactRat::from_i64(4)),
+                Box::new(CoreFormula::Atom(ArithAtom::new(
+                    CmpOp::Le,
+                    Poly::Var(0),
+                    Poly::constant(ExactRat::from_i64(20)),
+                ))),
+                Box::new(CoreFormula::ExAdom(Box::new(CoreFormula::Conj(
+                    Box::new(CoreFormula::Rel {
+                        rel: "Q".to_string(),
+                        args: vec![0],
+                    }),
+                    Box::new(CoreFormula::Atom(ArithAtom::new(
+                        CmpOp::Ge,
+                        Poly::Var(0),
+                        Poly::Var(2),
+                    ))),
+                )))),
+            )),
+        )),
+    )));
+    let plan_dup = compile_lra(&p_two_sided).unwrap();
+    let env_dup = vec![ExactRat::from_i64(12)];
+    let batch_dup = try_eval_plan_trace(&plan_dup, &trace_dup, &env_dup).unwrap();
+    assert_eq!(batch_dup.len(), trace_dup.ts().len());
+    for anchor in 0..trace_dup.ts().len() {
+        assert_eq!(
+            Ok(batch_dup[anchor]),
+            try_eval_plan(&plan_dup, &trace_dup, anchor, &env_dup),
+            "mismatch at anchor {anchor}"
+        );
+    }
+
+    // Also verify short env & malformed env rejection on try_eval_plan_trace.
+    assert_eq!(
+        try_eval_plan_trace(&plan_dup, &trace_dup, &[]),
+        Err(NraEvalError::MalformedEnv)
+    );
+    assert_eq!(
+        try_eval_plan_trace(&plan_dup, &trace_dup, &[ExactRat::Small { num: 1, den: 0 }]),
+        Err(NraEvalError::MalformedEnv)
+    );
+
+    // 3. 8,000-step trace batch evaluation (two-sided bounded temporal policy).
+    const N: usize = 8_000;
+    let mut ts_big = Vec::with_capacity(N);
+    let mut snaps_big = Vec::with_capacity(N);
+    for k in 0..N {
+        ts_big.push(ExactRat::from_i64(k as i64));
+        let mut s = Snapshot::new();
+        if k % 3 == 0 {
+            s.insert("P", vec![vec![ExactRat::from_i64(1)]]);
+        }
+        if k % 5 == 0 {
+            s.insert("Q", vec![vec![ExactRat::from_i64(2)]]);
+        }
+        snaps_big.push(s);
+    }
+    let trace_big = IndexedTrace::try_new(ts_big, snaps_big, 0).unwrap();
+    let policy_big = CoreFormula::Conj(
+        Box::new(CoreFormula::Once(
+            Interval::closed(ExactRat::from_i64(0), ExactRat::from_i64(4)),
+            Box::new(CoreFormula::Rel {
+                rel: "P".to_string(),
+                args: vec![0],
+            }),
+        )),
+        Box::new(CoreFormula::Eventually(
+            Interval::closed(ExactRat::from_i64(0), ExactRat::from_i64(4)),
+            Box::new(CoreFormula::ExR(Box::new(CoreFormula::Conj(
+                Box::new(CoreFormula::Atom(ArithAtom::new(
+                    CmpOp::Eq,
+                    Poly::Var(0),
+                    Poly::constant(ExactRat::from_i64(2)),
+                ))),
+                Box::new(CoreFormula::Rel {
+                    rel: "Q".to_string(),
+                    args: vec![0],
+                }),
+            )))),
+        )),
+    );
+    let plan_big = compile_lra(&policy_big).unwrap();
+    let env_big = vec![ExactRat::from_i64(1)];
+    let batch_big = try_eval_plan_trace(&plan_big, &trace_big, &env_big).unwrap();
+    assert_eq!(batch_big.len(), N);
+    for &probe in &[0usize, 1, 2, 100, 3999, 7998, 7999] {
+        assert_eq!(
+            Ok(batch_big[probe]),
+            try_eval_plan(&plan_big, &trace_big, probe, &env_big),
+            "8000-step probe mismatch at {probe}"
+        );
     }
 }

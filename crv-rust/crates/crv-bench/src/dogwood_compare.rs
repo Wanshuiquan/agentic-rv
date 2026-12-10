@@ -124,9 +124,16 @@ pub fn run_dogwood_compare(
 #[cfg(not(feature = "dogwood-local"))]
 pub fn run_dogwood_rss_worker(
     _engine: &str,
-    _n: usize,
-    _window: i64,
+    n: usize,
+    window: i64,
 ) -> Result<DogwoodRssWorkerResult, String> {
+    if n == 0 {
+        return Err("dogwood-rss-worker: `n` must be > 0".to_string());
+    }
+    if window <= 0 {
+        return Err("dogwood-rss-worker: `window` must be > 0".to_string());
+    }
+    i64::try_from(n).map_err(|_| format!("dogwood-rss-worker: `n={n}` overflows i64 bounds"))?;
     Err("crv-bench must be built with `--features dogwood-local` to run `dogwood-rss-worker`".to_string())
 }
 
@@ -541,8 +548,16 @@ when temporal {
         partitioned: bool,
         events: &[Event],
     ) -> Result<(TimingStats, BenchRunMeta), String> {
+        let mut baseline_verdicts: Option<Vec<bool>> = None;
         for _ in 0..warmup {
-            let _ = std::hint::black_box(run_temporal_once(&mut mk_engine, lowered, partitioned, events)?);
+            let v = std::hint::black_box(run_temporal_once(&mut mk_engine, lowered, partitioned, events)?);
+            match &baseline_verdicts {
+                Some(exp) if &v != exp => {
+                    return Err("measure_temporal_engine warmup iteration verdict drift".to_string());
+                }
+                None => baseline_verdicts = Some(v),
+                _ => {}
+            }
         }
         let mut samples = Vec::with_capacity(timed);
         let mut last_verdicts = Vec::new();
@@ -559,6 +574,13 @@ when temporal {
                 }
             }
             samples.push(t0.elapsed().as_nanos());
+            match &baseline_verdicts {
+                Some(exp) if &verdicts != exp => {
+                    return Err("measure_temporal_engine timed iteration verdict drift".to_string());
+                }
+                None => baseline_verdicts = Some(verdicts.clone()),
+                _ => {}
+            }
             last_verdicts = verdicts;
         }
         let stats = compute_timing_stats(warmup, &samples);
@@ -569,6 +591,7 @@ when temporal {
         let mut obs_ns = 0u128;
         let mut eval_ns = 0u128;
         let mut dec_ns = Vec::with_capacity(last_verdicts.len());
+        let mut tail_verdicts = Vec::with_capacity(last_verdicts.len());
         for ev in events {
             let t0 = Instant::now();
             engine.observe(ev);
@@ -580,8 +603,11 @@ when temporal {
                 let d_ev = t1.elapsed().as_nanos();
                 eval_ns += d_ev;
                 dec_ns.push(d_obs + d_ev);
-                std::hint::black_box(single_leaf_verdict(&b)?);
+                tail_verdicts.push(single_leaf_verdict(&b)?);
             }
+        }
+        if tail_verdicts != last_verdicts {
+            return Err("measure_temporal_engine tail pass verdict drift".to_string());
         }
         let tails = compute_latency_tails(&dec_ns);
         let (inc_leaves, memo_hits, memo_misses) = inspect_meta(&engine);
@@ -632,8 +658,17 @@ when temporal {
             Ok((verdicts, dec_ns, t0.elapsed().as_nanos()))
         };
 
+        let mut baseline_verdicts: Option<Vec<bool>> = None;
         for _ in 0..warmup {
-            let _ = std::hint::black_box(run_once(mk_engine())?);
+            let (v, dns, _) = std::hint::black_box(run_once(mk_engine())?);
+            match &baseline_verdicts {
+                Some(exp) if &v != exp => {
+                    return Err("measure_authorizer warmup iteration verdict drift".to_string());
+                }
+                None => baseline_verdicts = Some(v),
+                _ => {}
+            }
+            std::hint::black_box(dns);
         }
         let mut samples = Vec::with_capacity(timed);
         let mut last_verdicts = Vec::new();
@@ -641,6 +676,13 @@ when temporal {
         for _ in 0..timed {
             let (v, dns, elapsed) = run_once(mk_engine())?;
             samples.push(elapsed);
+            match &baseline_verdicts {
+                Some(exp) if &v != exp => {
+                    return Err("measure_authorizer timed iteration verdict drift".to_string());
+                }
+                None => baseline_verdicts = Some(v.clone()),
+                _ => {}
+            }
             last_verdicts = v;
             last_dec_ns = dns;
         }
@@ -1218,13 +1260,21 @@ permit(
         verdicts
     }
 
-    fn measure_simple_fn<R, F: FnMut() -> R>(
+    fn measure_simple_fn<R: PartialEq, F: FnMut() -> R>(
         warmup: usize,
         timed: usize,
         mut f: F,
-    ) -> (R, TimingStats) {
+    ) -> Result<(R, TimingStats), String> {
+        let mut first: Option<R> = None;
         for _ in 0..warmup {
-            let _ = std::hint::black_box(f());
+            let res = std::hint::black_box(f());
+            match &first {
+                Some(exp) if &res != exp => {
+                    return Err("measure_simple_fn warmup iteration output drift".to_string());
+                }
+                None => first = Some(res),
+                _ => {}
+            }
         }
         let mut samples = Vec::with_capacity(timed);
         let mut last = None;
@@ -1232,9 +1282,20 @@ permit(
             let t0 = Instant::now();
             let res = f();
             samples.push(t0.elapsed().as_nanos());
-            last = Some(res);
+            match &first {
+                Some(exp) if &res != exp => {
+                    return Err("measure_simple_fn timed iteration output drift".to_string());
+                }
+                None => first = Some(res),
+                _ => {
+                    last = Some(res);
+                }
+            }
         }
-        (last.unwrap(), compute_timing_stats(warmup, &samples))
+        let out = last
+            .or(first)
+            .ok_or_else(|| "measure_simple_fn requires timed > 0".to_string())?;
+        Ok((out, compute_timing_stats(warmup, &samples)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1258,7 +1319,7 @@ permit(
         // 1. CRV SingleAnchor directly over Event slice
         let (out_ev, st_ev) = measure_simple_fn(warmup, timed, || {
             run_crv_event_adapter(events, iv, is_since, partitioned)
-        });
+        })?;
         let mut dec_ns_ev = Vec::with_capacity(dec_count);
         {
             let mut map: HashMap<String, SingleAnchor> = HashMap::new();
@@ -1340,7 +1401,7 @@ permit(
                 }
             }
             out
-        });
+        })?;
         let mut dec_ns_sq = Vec::with_capacity(dec_count);
         {
             let mut qs = vec![SinceQueue::new(iv.clone()); if partitioned { k_parts } else { 1 }];
@@ -1406,7 +1467,7 @@ permit(
                 }
             }
             out
-        });
+        })?;
         let mut dec_ns_sa = Vec::with_capacity(dec_count);
         {
             let mut sas = vec![SingleAnchor::new(iv.clone()).unwrap(); if partitioned { k_parts } else { 1 }];
@@ -1470,7 +1531,7 @@ permit(
                 };
                 dec_idx.iter().map(|&idx| full[idx]).collect::<Vec<bool>>()
             })
-        });
+        })?;
         let parity_par = out_par == ref_verdicts;
         if !parity_par {
             return Err(format!("parity mismatch on `{workload}` K={k_parts} n={n} for crv_parallel_since_16t"));
@@ -1948,17 +2009,16 @@ permit(
         // Durable EveryEvent (1 warmup, 3 timed)
         {
             let store = std::env::temp_dir().join(format!("crv_bench_durable_every_{pid}.redb"));
-            let _ = run_durable_once(&store, &events200, Durability::EveryEvent)?;
+            let (warm_v, _, _) = run_durable_once(&store, &events200, Durability::EveryEvent)?;
+            let mut parity = warm_v == ref200;
             let mut samples = Vec::new();
-            let mut last_verdicts = Vec::new();
             let mut last_dec_ns = Vec::new();
             for _ in 0..3 {
                 let (v, dns, el) = run_durable_once(&store, &events200, Durability::EveryEvent)?;
                 samples.push(el);
-                last_verdicts = v;
+                parity &= v == ref200;
                 last_dec_ns = dns;
             }
-            let parity = last_verdicts == ref200;
             if !parity {
                 return Err("Suite D EveryEvent parity mismatch".to_string());
             }
@@ -1990,17 +2050,16 @@ permit(
                 max_events: 100,
                 max_interval: Duration::from_secs(600),
             };
-            let _ = run_durable_once(&store, &events200, mode)?;
+            let (warm_v, _, _) = run_durable_once(&store, &events200, mode)?;
+            let mut parity = warm_v == ref200;
             let mut samples = Vec::new();
-            let mut last_verdicts = Vec::new();
             let mut last_dec_ns = Vec::new();
             for _ in 0..5 {
                 let (v, dns, el) = run_durable_once(&store, &events200, mode)?;
                 samples.push(el);
-                last_verdicts = v;
+                parity &= v == ref200;
                 last_dec_ns = dns;
             }
-            let parity = last_verdicts == ref200;
             if !parity {
                 return Err("Suite D Periodic n=200 parity mismatch".to_string());
             }
@@ -2065,17 +2124,16 @@ permit(
                 max_events: 100,
                 max_interval: Duration::from_secs(600),
             };
-            let _ = run_durable_once(&store, &events1000, mode)?;
+            let (warm_v, _, _) = run_durable_once(&store, &events1000, mode)?;
+            let mut parity = warm_v == ref1000;
             let mut samples = Vec::new();
-            let mut last_verdicts = Vec::new();
             let mut last_dec_ns = Vec::new();
             for _ in 0..5 {
                 let (v, dns, el) = run_durable_once(&store, &events1000, mode)?;
                 samples.push(el);
-                last_verdicts = v;
+                parity &= v == ref1000;
                 last_dec_ns = dns;
             }
-            let parity = last_verdicts == ref1000;
             if !parity {
                 return Err("Suite D Periodic n=1000 parity mismatch".to_string());
             }
@@ -2133,7 +2191,7 @@ permit(
             (n200, &events200, &ref200, true200, dec200),
             (n1000, &events1000, &ref1000, true1000, dec1000),
         ] {
-            let (out, st) = measure_simple_fn(3, 7, || run_crv_event_adapter(evs, &iv, false, false));
+            let (out, st) = measure_simple_fn(3, 7, || run_crv_event_adapter(evs, &iv, false, false))?;
             let mut dec_ns = Vec::with_capacity(d_c);
             let mut sa = SingleAnchor::new(iv.clone()).unwrap();
             for ev in evs {
@@ -2223,6 +2281,14 @@ namespace Test {
         n: usize,
         window: i64,
     ) -> Result<DogwoodRssWorkerResult, String> {
+        if n == 0 {
+            return Err("dogwood-rss-worker: `n` must be > 0".to_string());
+        }
+        if window <= 0 {
+            return Err("dogwood-rss-worker: `window` must be > 0".to_string());
+        }
+        i64::try_from(n)
+            .map_err(|_| format!("dogwood-rss-worker: `n={n}` overflows i64 bounds"))?;
         let policy_src = format!(
             r#"
 permit (principal, action == Test::Action::"Read", resource)
@@ -2337,6 +2403,57 @@ when temporal {{
         })
     }
 
+    fn decode_dogwood_rss_worker_result(stdout: &[u8]) -> Result<DogwoodRssWorkerResult, String> {
+        use crv_core::iter_json::IterJsonValue;
+        let raw = std::str::from_utf8(stdout).map_err(|e| format!("utf8: {e}"))?;
+        let v = IterJsonValue::parse_unique(raw, "DogwoodRssWorkerResult")?;
+        let req_str = |k: &str| {
+            v.get(k)
+                .and_then(IterJsonValue::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("DogwoodRssWorkerResult: missing string `{k}`"))
+        };
+        let req_usize = |k: &str| {
+            let n = v
+                .get(k)
+                .and_then(IterJsonValue::as_u64)
+                .ok_or_else(|| format!("DogwoodRssWorkerResult: missing u64 `{k}`"))?;
+            usize::try_from(n)
+                .map_err(|_| format!("DogwoodRssWorkerResult: `{k}` overflows usize"))
+        };
+        let req_i64 = |k: &str| {
+            v.get(k)
+                .and_then(IterJsonValue::as_i64)
+                .ok_or_else(|| format!("DogwoodRssWorkerResult: missing i64 `{k}`"))
+        };
+        let req_u64 = |k: &str| {
+            v.get(k)
+                .and_then(IterJsonValue::as_u64)
+                .ok_or_else(|| format!("DogwoodRssWorkerResult: missing u64 `{k}`"))
+        };
+        let req_f64 = |k: &str| {
+            v.get(k)
+                .and_then(IterJsonValue::as_f64)
+                .ok_or_else(|| format!("DogwoodRssWorkerResult: missing f64 `{k}`"))
+        };
+        let req_bool = |k: &str| {
+            v.get(k)
+                .and_then(IterJsonValue::as_bool)
+                .ok_or_else(|| format!("DogwoodRssWorkerResult: missing bool `{k}`"))
+        };
+        Ok(DogwoodRssWorkerResult {
+            engine: req_str("engine")?,
+            n: req_usize("n")?,
+            window: req_i64("window")?,
+            elapsed_ms: req_f64("elapsed_ms")?,
+            decision_count: req_usize("decision_count")?,
+            true_count: req_usize("true_count")?,
+            vm_rss_kib: req_u64("vm_rss_kib")?,
+            vm_hwm_kib: req_u64("vm_hwm_kib")?,
+            parity_ok: req_bool("parity_ok")?,
+        })
+    }
+
     fn run_suite_e_rss() -> Result<Vec<DogwoodRssWorkerResult>, String> {
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         let mut results = Vec::new();
@@ -2359,7 +2476,7 @@ when temporal {{
                     String::from_utf8_lossy(&out.stderr)
                 ));
             }
-            let row: DogwoodRssWorkerResult = serde_json::from_slice(&out.stdout)
+            let row = decode_dogwood_rss_worker_result(&out.stdout)
                 .map_err(|e| format!("parse dogwood-rss-worker {eng}: {e}"))?;
             results.push(row);
         }
@@ -2634,6 +2751,9 @@ when temporal {{
                 .collect::<Vec<_>>(),
         )?;
 
+        if !report.all_passed {
+            return Err("dogwood_compare parity gate failed".to_string());
+        }
         Ok(report)
     }
 }

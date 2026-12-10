@@ -130,7 +130,7 @@ pub open spec fn rat_zero() -> (int, int) {
     (0, 1)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[verifier::allow(autoderive_clone_without_spec)]
 pub enum ExactRat {
     Small { num: i128, den: i128 },
@@ -216,8 +216,8 @@ impl ExactRat {
             b == rat_eq(self.view_rat(), rat_zero()),
     {
         match self {
-            ExactRat::Small { num, .. } => *num == 0,
-            ExactRat::Big(r) => r.0.is_zero(),
+            ExactRat::Small { num, den } => *den > 0 && *num == 0,
+            ExactRat::Big(r) => r.0.denom().is_positive() && r.0.numer().is_zero(),
         }
     }
 
@@ -229,8 +229,8 @@ impl ExactRat {
             b == rat_lt(rat_zero(), self.view_rat()),
     {
         match self {
-            ExactRat::Small { num, .. } => *num > 0,
-            ExactRat::Big(r) => r.0.is_positive(),
+            ExactRat::Small { num, den } => *den > 0 && *num > 0,
+            ExactRat::Big(r) => r.0.denom().is_positive() && r.0.is_positive(),
         }
     }
 
@@ -696,9 +696,28 @@ impl ExactRat {
         }
     }
 
+    fn raw_parts(&self) -> (bool, BigInt, BigInt) {
+        match self {
+            ExactRat::Small { num, den } => (*den > 0, BigInt::from(*num), BigInt::from(*den)),
+            ExactRat::Big(r) => (
+                r.0.denom().is_positive(),
+                r.0.numer().clone(),
+                r.0.denom().clone(),
+            ),
+        }
+    }
+
     pub fn cmp_rat(&self, other: &Self) -> Ordering {
         match (self, other) {
             (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) => {
+                let wf1 = *d1 > 0;
+                let wf2 = *d2 > 0;
+                if !wf1 || !wf2 {
+                    return match wf1.cmp(&wf2) {
+                        Ordering::Equal => (*d1, *n1).cmp(&(*d2, *n2)),
+                        ord => ord,
+                    };
+                }
                 if d1 == d2 {
                     return n1.cmp(n2);
                 }
@@ -709,7 +728,19 @@ impl ExactRat {
                 let rhs = BigInt::from(*n2) * BigInt::from(*d1);
                 lhs.cmp(&rhs)
             }
-            _ => self.to_big_rational().cmp(&other.to_big_rational()),
+            _ => {
+                let (wf1, n1, d1) = self.raw_parts();
+                let (wf2, n2, d2) = other.raw_parts();
+                match wf1.cmp(&wf2) {
+                    Ordering::Equal => {}
+                    ord => return ord,
+                }
+                if wf1 {
+                    (n1 * d2).cmp(&(n2 * d1))
+                } else {
+                    (d1, n1).cmp(&(d2, n2))
+                }
+            }
         }
     }
 
@@ -742,6 +773,14 @@ impl ExactRat {
     }
 }
 
+impl PartialEq for ExactRat {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_rat(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ExactRat {}
+
 impl Ord for ExactRat {
     fn cmp(&self, other: &Self) -> Ordering {
         self.cmp_rat(other)
@@ -756,7 +795,14 @@ impl PartialOrd for ExactRat {
 
 impl std::hash::Hash for ExactRat {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.to_big_rational().hash(state);
+        let (wf, n, d) = self.raw_parts();
+        wf.hash(state);
+        if wf {
+            BigRational::new(n, d).hash(state);
+        } else {
+            d.hash(state);
+            n.hash(state);
+        }
     }
 }
 

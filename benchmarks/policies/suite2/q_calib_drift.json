@@ -1,0 +1,124 @@
+{
+  "kind": "ex_r",
+  "inner": {
+    "kind": "conj",
+    "lhs": {
+      "kind": "conj",
+      "lhs": {
+        "kind": "atom",
+        "op": "ge",
+        "lhs": {
+          "kind": "var",
+          "id": 0
+        },
+        "rhs": {
+          "kind": "const",
+          "value": -1
+        }
+      },
+      "rhs": {
+        "kind": "atom",
+        "op": "le",
+        "lhs": {
+          "kind": "var",
+          "id": 0
+        },
+        "rhs": {
+          "kind": "const",
+          "value": 1
+        }
+      }
+    },
+    "rhs": {
+      "kind": "neg",
+      "inner": {
+        "kind": "once",
+        "interval": {
+          "left": 0,
+          "right": 100,
+          "left_open": false,
+          "right_open": false
+        },
+        "inner": {
+          "kind": "ex_adom",
+          "inner": {
+            "kind": "ex_adom",
+            "inner": {
+              "kind": "ex_adom",
+              "inner": {
+                "kind": "conj",
+                "lhs": {
+                  "kind": "rel",
+                  "rel": "Reading",
+                  "args": [
+                    2,
+                    1,
+                    0
+                  ]
+                },
+                "rhs": {
+                  "kind": "neg",
+                  "inner": {
+                    "kind": "conj",
+                    "lhs": {
+                      "kind": "atom",
+                      "op": "le",
+                      "lhs": {
+                        "kind": "sub",
+                        "lhs": {
+                          "kind": "sub",
+                          "lhs": {
+                            "kind": "var",
+                            "id": 2
+                          },
+                          "rhs": {
+                            "kind": "var",
+                            "id": 3
+                          }
+                        },
+                        "rhs": {
+                          "kind": "var",
+                          "id": 1
+                        }
+                      },
+                      "rhs": {
+                        "kind": "var",
+                        "id": 0
+                      }
+                    },
+                    "rhs": {
+                      "kind": "atom",
+                      "op": "le",
+                      "lhs": {
+                        "kind": "sub",
+                        "lhs": {
+                          "kind": "var",
+                          "id": 1
+                        },
+                        "rhs": {
+                          "kind": "sub",
+                          "lhs": {
+                            "kind": "var",
+                            "id": 2
+                          },
+                          "rhs": {
+                            "kind": "var",
+                            "id": 3
+                          }
+                        }
+                      },
+                      "rhs": {
+                        "kind": "var",
+                        "id": 0
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

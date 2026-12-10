@@ -61,6 +61,14 @@ typedef struct crv_excluded_entry_gpu {
     uint32_t event_idx;
 } crv_excluded_entry_gpu;
 
+typedef struct crv_cuda_phase_timings {
+    float h2d_ms;
+    float kernel_ms;
+    float d2h_ms;
+    uint8_t valid;
+    uint8_t _pad[3];
+} crv_cuda_phase_timings_t;
+
 #if defined(__cplusplus)
 #define CRV_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
 #define CRV_ALIGNOF(T) alignof(T)
@@ -107,6 +115,15 @@ CRV_STATIC_ASSERT(
     offsetof(crv_excluded_entry_gpu, event_idx) == 20,
     "crv_excluded_entry_gpu offsets");
 
+CRV_STATIC_ASSERT(sizeof(crv_cuda_phase_timings_t) == 16 && CRV_ALIGNOF(crv_cuda_phase_timings_t) == 4, "crv_cuda_phase_timings_t ABI");
+CRV_STATIC_ASSERT(
+    offsetof(crv_cuda_phase_timings_t, h2d_ms) == 0 &&
+    offsetof(crv_cuda_phase_timings_t, kernel_ms) == 4 &&
+    offsetof(crv_cuda_phase_timings_t, d2h_ms) == 8 &&
+    offsetof(crv_cuda_phase_timings_t, valid) == 12 &&
+    offsetof(crv_cuda_phase_timings_t, _pad) == 13,
+    "crv_cuda_phase_timings_t offsets");
+
 #define CRV_FLAG_THETA ((uint8_t)0x01)
 #define CRV_FLAG_ETA   ((uint8_t)0x02)
 
@@ -136,6 +153,21 @@ crv_cuda_status_t crv_cuda_eval_temporal_csr(
     int use_merge_path,
     uint8_t* h_out_verdicts);
 
+crv_cuda_status_t crv_cuda_eval_temporal_csr_timed(
+    uint64_t n,
+    uint64_t num_segments,
+    const uint64_t* h_ts_lo,
+    const int64_t* h_ts_hi,
+    const uint8_t* h_flags,
+    const uint32_t* h_seg_offsets,
+    const uint32_t* h_seg_ids,
+    const uint32_t* h_orig_indices,
+    crv_interval_gpu interval,
+    int is_until,
+    int use_merge_path,
+    uint8_t* h_out_verdicts,
+    crv_cuda_phase_timings_t* out_timings);
+
 crv_cuda_status_t crv_cuda_eval_helly_csr(
     uint64_t num_events,
     uint64_t num_segments,
@@ -147,6 +179,19 @@ crv_cuda_status_t crv_cuda_eval_helly_csr(
     const crv_helly_query_gpu* h_queries,
     uint8_t* h_out_sat,
     uint8_t* h_out_scanned);
+
+crv_cuda_status_t crv_cuda_eval_helly_csr_timed(
+    uint64_t num_events,
+    uint64_t num_segments,
+    uint64_t num_excl,
+    uint64_t num_queries,
+    const uint32_t* h_seg_offsets,
+    const crv_helly_monoid_gpu* h_event_monoids,
+    const crv_excluded_entry_gpu* h_excluded_sorted,
+    const crv_helly_query_gpu* h_queries,
+    uint8_t* h_out_sat,
+    uint8_t* h_out_scanned,
+    crv_cuda_phase_timings_t* out_timings);
 
 #ifdef __cplusplus
 }

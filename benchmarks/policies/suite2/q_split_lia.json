@@ -1,0 +1,74 @@
+{
+  "logic": "LIA",
+  "formula": {
+    "op": "ExZ",
+    "body": {
+      "op": "Conj",
+      "lhs": {
+        "op": "Congr",
+        "poly": {
+          "constant": "0",
+          "terms": [
+            [0, "1"]
+          ]
+        },
+        "modulus": "2",
+        "remainder": "0"
+      },
+      "rhs": {
+        "op": "Neg",
+        "sub": {
+          "op": "Once",
+          "interval": {
+            "lower": "0",
+            "left_open": false,
+            "upper": "10",
+            "right_open": false
+          },
+          "sub": {
+            "op": "ExAdom",
+            "body": {
+              "op": "ExAdom",
+              "body": {
+                "op": "Conj",
+                "lhs": {
+                  "op": "Rel",
+                  "rel": 0,
+                  "vars": [1, 0]
+                },
+                "rhs": {
+                  "op": "Neg",
+                  "sub": {
+                    "op": "Conj",
+                    "lhs": {
+                      "op": "IntCmp",
+                      "poly": {
+                        "constant": "0",
+                        "terms": [
+                          [1, "1"],
+                          [2, "-1"]
+                        ]
+                      },
+                      "cmp": "Le"
+                    },
+                    "rhs": {
+                      "op": "IntCmp",
+                      "poly": {
+                        "constant": "0",
+                        "terms": [
+                          [2, "1"],
+                          [0, "-1"]
+                        ]
+                      },
+                      "cmp": "Le"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

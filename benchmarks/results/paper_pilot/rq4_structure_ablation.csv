@@ -1,0 +1,6 @@
+# provenance: {"git_commit":"f73f73ce67fd897fee4fe167c7a2e434a2396e46","git_dirty":true,"source_tree_sha256":"d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471","source_file_count":111,"cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","gpu_device":"cpu"}
+variant,window_size,events,p50_us,p99_us,p999_us,max_us,throughput_ev_s
+helly_deque,200,50000,0.130,0.280,0.330,12.450,7518325.543
+naive_window_rescan,200,50000,3.020,3.530,7.150,34.280,329255.198
+since_queue_in_place,200,50000,0.030,0.060,0.090,13.420,31734969.842
+since_queue_clone_pure,200,50000,0.060,0.100,0.140,5.360,13700476.886

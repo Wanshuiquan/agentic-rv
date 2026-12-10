@@ -3,6 +3,7 @@
 
 use crv_core::num::ExactRat;
 use crv_core::rqc::{LowerBound, UpperBound, helly_decide};
+use crv_core::trace::exact_rat_is_wf;
 
 use crate::marshal::{MarshalError, compute_common_den, scale_exact_rat_to_i128};
 use crate::types::{
@@ -26,12 +27,150 @@ pub struct HellyWindowQuery {
     pub query_guard_ok: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarshaledHellyBatch {
-    pub seg_offsets: Vec<u32>,
-    pub event_monoids: Vec<HellyMonoidGpu>,
-    pub excluded_sorted: Vec<ExcludedEntryGpu>,
-    pub queries: Vec<HellyWindowQueryGpu>,
+    seg_offsets: Vec<u32>,
+    event_monoids: Vec<HellyMonoidGpu>,
+    excluded_sorted: Vec<ExcludedEntryGpu>,
+    queries: Vec<HellyWindowQueryGpu>,
+}
+
+impl MarshaledHellyBatch {
+    pub fn try_new(
+        seg_offsets: Vec<u32>,
+        event_monoids: Vec<HellyMonoidGpu>,
+        excluded_sorted: Vec<ExcludedEntryGpu>,
+        queries: Vec<HellyWindowQueryGpu>,
+    ) -> Result<Self, CudaInputError> {
+        let batch = Self {
+            seg_offsets,
+            event_monoids,
+            excluded_sorted,
+            queries,
+        };
+        batch.validate()?;
+        Ok(batch)
+    }
+
+    pub fn validate(&self) -> Result<(), CudaInputError> {
+        if self.seg_offsets.is_empty() {
+            return Err(CudaInputError::InvalidHellyQuery(
+                "seg_offsets must be non-empty",
+            ));
+        }
+        let num_segments = self.seg_offsets.len() - 1;
+        if (!self.queries.is_empty()
+            || !self.event_monoids.is_empty()
+            || !self.excluded_sorted.is_empty())
+            && num_segments == 0
+        {
+            return Err(CudaInputError::InvalidHellyQuery(
+                "non-empty Helly batch must have at least one segment",
+            ));
+        }
+        if u32::try_from(num_segments).is_err() {
+            return Err(CudaInputError::InvalidHellyQuery(
+                "num_segments exceeds u32::MAX",
+            ));
+        }
+        if self.seg_offsets[0] != 0 {
+            return Err(CudaInputError::InvalidHellyQuery(
+                "seg_offsets must start at 0",
+            ));
+        }
+        for s in 0..num_segments {
+            let s0 = self.seg_offsets[s];
+            let s1 = self.seg_offsets[s + 1];
+            if s0 > s1 {
+                return Err(CudaInputError::InvalidHellyQuery(
+                    "seg_offsets must be non-decreasing",
+                ));
+            }
+            if (s1 - s0) > (u32::MAX / 2) {
+                return Err(CudaInputError::InvalidHellyQuery(
+                    "segment length exceeds u32::MAX / 2",
+                ));
+            }
+        }
+        if *self.seg_offsets.last().unwrap() as usize != self.event_monoids.len() {
+            return Err(CudaInputError::InvalidHellyQuery(
+                "seg_offsets tail must equal event_monoids.len()",
+            ));
+        }
+        for m in &self.event_monoids {
+            if m.guard_ok_u8() > 1
+                || m.lo().present_u8() > 1
+                || m.lo().strict_u8() > 1
+                || m.hi().present_u8() > 1
+                || m.hi().strict_u8() > 1
+            {
+                return Err(CudaInputError::InvalidHellyQuery(
+                    "event_monoids contain non-canonical 0/1 flags",
+                ));
+            }
+        }
+        for q in &self.queries {
+            let seg = q.seg_id() as usize;
+            if seg >= num_segments {
+                return Err(CudaInputError::InvalidHellyQuery(
+                    "query seg_id out of range",
+                ));
+            }
+            let s0 = self.seg_offsets[seg];
+            let s1 = self.seg_offsets[seg + 1];
+            if !(s0 <= q.lo_idx() && q.lo_idx() <= q.stop_idx() && q.stop_idx() <= s1) {
+                return Err(CudaInputError::InvalidHellyQuery(
+                    "query [lo_idx, stop_idx) must lie within segment bounds",
+                ));
+            }
+            if q.empty_window_sat() > 1 {
+                return Err(CudaInputError::InvalidHellyQuery(
+                    "query empty_window_sat must be 0 or 1",
+                ));
+            }
+        }
+        for (i, e) in self.excluded_sorted.iter().enumerate() {
+            let seg = e.seg_id() as usize;
+            if seg >= num_segments {
+                return Err(CudaInputError::InvalidHellyQuery(
+                    "excluded entry seg_id out of range",
+                ));
+            }
+            let s0 = self.seg_offsets[seg];
+            let s1 = self.seg_offsets[seg + 1];
+            if !(s0 <= e.event_idx() && e.event_idx() < s1) {
+                return Err(CudaInputError::InvalidHellyQuery(
+                    "excluded entry event_idx must lie within segment bounds",
+                ));
+            }
+            if i > 0 && self.excluded_sorted[i - 1] > *e {
+                return Err(CudaInputError::InvalidHellyQuery(
+                    "excluded_sorted must be lexicographically sorted",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn seg_offsets(&self) -> &[u32] {
+        &self.seg_offsets
+    }
+
+    #[inline]
+    pub fn event_monoids(&self) -> &[HellyMonoidGpu] {
+        &self.event_monoids
+    }
+
+    #[inline]
+    pub fn excluded_sorted(&self) -> &[ExcludedEntryGpu] {
+        &self.excluded_sorted
+    }
+
+    #[inline]
+    pub fn queries(&self) -> &[HellyWindowQueryGpu] {
+        &self.queries
+    }
 }
 
 pub fn validate_helly_inputs(
@@ -50,6 +189,33 @@ pub fn validate_helly_inputs(
             return Err(CudaInputError::InvalidHellyQuery(
                 "seg_offsets must be non-decreasing",
             ));
+        }
+    }
+    for ev in events {
+        for lb in &ev.lowers {
+            if let LowerBound::Finite { val, .. } = lb
+                && !exact_rat_is_wf(val)
+            {
+                return Err(CudaInputError::MalformedRational(
+                    "Helly lower bound denominator must be positive",
+                ));
+            }
+        }
+        for ub in &ev.uppers {
+            if let UpperBound::Finite { val, .. } = ub
+                && !exact_rat_is_wf(val)
+            {
+                return Err(CudaInputError::MalformedRational(
+                    "Helly upper bound denominator must be positive",
+                ));
+            }
+        }
+        for ex in &ev.excluded {
+            if !exact_rat_is_wf(ex) {
+                return Err(CudaInputError::MalformedRational(
+                    "Helly excluded value denominator must be positive",
+                ));
+            }
         }
     }
     let num_segs = seg_offsets.len() - 1;
@@ -123,6 +289,8 @@ pub fn marshal_helly_batch(
     if u32::try_from(n).is_err()
         || u32::try_from(seg_offsets.len().saturating_sub(1)).is_err()
         || u32::try_from(queries.len()).is_err()
+        || (0..seg_offsets.len().saturating_sub(1))
+            .any(|s| seg_offsets[s + 1] - seg_offsets[s] > (u32::MAX / 2) as usize)
     {
         return Err(CudaFallbackReason::IndexExceedsU32.into());
     }
@@ -184,11 +352,11 @@ pub fn marshal_helly_batch(
         let seg_id = seg_of_event[idx];
         for ex in &ev.excluded {
             let s = scale_exact_rat_to_i128(ex, common_den_z)?;
-            excluded_sorted.push(ExcludedEntryGpu {
-                val: I128Gpu::from_i128(s),
+            excluded_sorted.push(ExcludedEntryGpu::new(
+                I128Gpu::from_i128(s),
                 seg_id,
-                event_idx: idx as u32,
-            });
+                idx as u32,
+            ));
         }
     }
     excluded_sorted.sort();
@@ -205,10 +373,10 @@ pub fn marshal_helly_batch(
         })
         .collect();
 
-    Ok(MarshaledHellyBatch {
-        seg_offsets: seg_offsets.iter().map(|&o| o as u32).collect(),
+    Ok(MarshaledHellyBatch::try_new(
+        seg_offsets.iter().map(|&o| o as u32).collect(),
         event_monoids,
         excluded_sorted,
-        queries: queries_gpu,
-    })
+        queries_gpu,
+    )?)
 }

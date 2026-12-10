@@ -525,6 +525,7 @@ CRV_HD int crv_excl_lt(crv_excluded_entry_gpu a, uint32_t seg_id, crv_i128_gpu v
 
 CRV_GLOBAL void k_eval_helly_queries(
     uint64_t num_queries,
+    uint64_t num_segments,
     uint64_t num_excl,
     const uint32_t* seg_offsets,
     const uint64_t* tree_offsets,
@@ -532,14 +533,29 @@ CRV_GLOBAL void k_eval_helly_queries(
     const crv_excluded_entry_gpu* excl_sorted,
     const crv_helly_query_gpu* queries,
     uint8_t* out_sat,
-    uint8_t* out_scanned)
+    uint8_t* out_scanned,
+    unsigned int* err_flag)
 {
 #ifdef __CUDACC__
     uint64_t qi = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
     if (qi >= num_queries) return;
     crv_helly_query_gpu q = queries[qi];
+    if ((uint64_t)q.seg_id >= num_segments || q.query_guard_ok > 1) {
+        out_sat[qi] = 0;
+        out_scanned[qi] = 0;
+        if (err_flag) atomicExch(err_flag, 1U);
+        return;
+    }
     uint32_t seg_start = seg_offsets[q.seg_id];
-    uint32_t seg_len = seg_offsets[q.seg_id + 1] - seg_start;
+    uint32_t seg_end = seg_offsets[q.seg_id + 1];
+    if (seg_end < seg_start || (seg_end - seg_start) > (UINT32_MAX / 2U) ||
+        q.lo_idx < seg_start || q.lo_idx > q.stop_idx || q.stop_idx > seg_end) {
+        out_sat[qi] = 0;
+        out_scanned[qi] = 0;
+        if (err_flag) atomicExch(err_flag, 1U);
+        return;
+    }
+    uint32_t seg_len = seg_end - seg_start;
     uint64_t tree_base = tree_offsets[q.seg_id];
 
     crv_helly_monoid_gpu acc = crv_helly_identity();
@@ -590,6 +606,18 @@ CRV_GLOBAL void k_eval_helly_queries(
 }
 
 /* Host entrypoints ensuring stream cleanup on any allocation/launch error path ([M-11]). */
+static inline void crv_zero_phase_timings(crv_cuda_phase_timings_t* out_timings) {
+    if (out_timings) {
+        out_timings->h2d_ms = 0.0f;
+        out_timings->kernel_ms = 0.0f;
+        out_timings->d2h_ms = 0.0f;
+        out_timings->valid = 0;
+        out_timings->_pad[0] = 0;
+        out_timings->_pad[1] = 0;
+        out_timings->_pad[2] = 0;
+    }
+}
+
 #ifdef __CUDACC__
 #define CRV_CUDA_CHECK(expr) do { if ((expr) != cudaSuccess) { status = CRV_CUDA_ERR_RUNTIME; goto cleanup; } } while (0)
 
@@ -621,21 +649,35 @@ crv_cuda_status_t crv_cuda_device_name(char* out_buf, size_t buf_cap) {
     return CRV_CUDA_OK;
 }
 
-crv_cuda_status_t crv_cuda_eval_temporal_csr(
+crv_cuda_status_t crv_cuda_eval_temporal_csr_timed(
     uint64_t n, uint64_t num_segments,
     const uint64_t* h_ts_lo, const int64_t* h_ts_hi, const uint8_t* h_flags,
     const uint32_t* h_seg_offsets, const uint32_t* h_seg_ids, const uint32_t* h_orig_indices,
-    crv_interval_gpu interval, int is_until, int use_merge_path, uint8_t* h_out_verdicts)
+    crv_interval_gpu interval, int is_until, int use_merge_path, uint8_t* h_out_verdicts,
+    crv_cuda_phase_timings_t* out_timings)
 {
+    crv_zero_phase_timings(out_timings);
     if (n == 0) return CRV_CUDA_OK;
     if (!h_ts_lo || !h_ts_hi || !h_flags || !h_seg_offsets || !h_seg_ids || !h_orig_indices || !h_out_verdicts) {
         return CRV_CUDA_ERR_INVALID_ARG;
+    }
+    if (num_segments == 0 || num_segments > (uint64_t)UINT32_MAX || n > (uint64_t)UINT32_MAX) {
+        return CRV_CUDA_ERR_INVALID_ARG;
+    }
+    if (h_seg_offsets[0] != 0 || (uint64_t)h_seg_offsets[num_segments] != n) {
+        return CRV_CUDA_ERR_INVALID_ARG;
+    }
+    for (uint64_t s = 0; s < num_segments; ++s) {
+        if (h_seg_offsets[s] > h_seg_offsets[s + 1]) {
+            return CRV_CUDA_ERR_INVALID_ARG;
+        }
     }
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) return CRV_CUDA_ERR_NO_DEVICE;
 
     crv_cuda_status_t status = CRV_CUDA_OK;
     cudaStream_t stream = NULL;
+    cudaEvent_t ev_start = NULL, ev_h2d_end = NULL, ev_kernel_end = NULL, ev_d2h_end = NULL;
     uint64_t *d_lo = NULL; int64_t *d_hi = NULL; uint8_t *d_flags = NULL, *d_out = NULL;
     uint32_t *d_seg_off = NULL, *d_seg_ids = NULL, *d_orig = NULL;
     uint32_t *d_b_lo = NULL, *d_b_stop = NULL, *d_bad = NULL, *d_good = NULL;
@@ -644,6 +686,12 @@ crv_cuda_status_t crv_cuda_eval_temporal_csr(
     const uint64_t grid = (n + bdim - 1) / bdim;
 
     CRV_CUDA_CHECK(cudaStreamCreate(&stream));
+    if (out_timings) {
+        CRV_CUDA_CHECK(cudaEventCreate(&ev_start));
+        CRV_CUDA_CHECK(cudaEventCreate(&ev_h2d_end));
+        CRV_CUDA_CHECK(cudaEventCreate(&ev_kernel_end));
+        CRV_CUDA_CHECK(cudaEventCreate(&ev_d2h_end));
+    }
     CRV_CUDA_CHECK(cudaMalloc((void**)&d_lo, (size_t)n * sizeof(uint64_t)));
     CRV_CUDA_CHECK(cudaMalloc((void**)&d_hi, (size_t)n * sizeof(int64_t)));
     CRV_CUDA_CHECK(cudaMalloc((void**)&d_flags, (size_t)n * sizeof(uint8_t)));
@@ -657,12 +705,14 @@ crv_cuda_status_t crv_cuda_eval_temporal_csr(
     CRV_CUDA_CHECK(cudaMalloc((void**)&d_spine, (size_t)grid * sizeof(crv_spine_entry)));
     CRV_CUDA_CHECK(cudaMalloc((void**)&d_out, (size_t)n * sizeof(uint8_t)));
 
+    if (out_timings) CRV_CUDA_CHECK(cudaEventRecord(ev_start, stream));
     CRV_CUDA_CHECK(cudaMemcpyAsync(d_lo, h_ts_lo, (size_t)n * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
     CRV_CUDA_CHECK(cudaMemcpyAsync(d_hi, h_ts_hi, (size_t)n * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
     CRV_CUDA_CHECK(cudaMemcpyAsync(d_flags, h_flags, (size_t)n * sizeof(uint8_t), cudaMemcpyHostToDevice, stream));
     CRV_CUDA_CHECK(cudaMemcpyAsync(d_seg_off, h_seg_offsets, (size_t)(num_segments + 1) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
     CRV_CUDA_CHECK(cudaMemcpyAsync(d_seg_ids, h_seg_ids, (size_t)n * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
     CRV_CUDA_CHECK(cudaMemcpyAsync(d_orig, h_orig_indices, (size_t)n * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+    if (out_timings) CRV_CUDA_CHECK(cudaEventRecord(ev_h2d_end, stream));
 
     if (!use_merge_path) {
         if (is_until) {
@@ -708,10 +758,26 @@ crv_cuda_status_t crv_cuda_eval_temporal_csr(
         k_eval_since_verdict<<<(unsigned)grid, (unsigned)bdim, 0, stream>>>(n, d_seg_off, d_seg_ids, d_orig, d_b_lo, d_b_stop, d_bad, d_good, d_out);
     }
     CRV_CUDA_CHECK(cudaGetLastError());
+    if (out_timings) CRV_CUDA_CHECK(cudaEventRecord(ev_kernel_end, stream));
     CRV_CUDA_CHECK(cudaMemcpyAsync(h_out_verdicts, d_out, (size_t)n * sizeof(uint8_t), cudaMemcpyDeviceToHost, stream));
+    if (out_timings) CRV_CUDA_CHECK(cudaEventRecord(ev_d2h_end, stream));
     CRV_CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (out_timings) {
+        float h2d_ms = 0.0f, kernel_ms = 0.0f, d2h_ms = 0.0f;
+        CRV_CUDA_CHECK(cudaEventElapsedTime(&h2d_ms, ev_start, ev_h2d_end));
+        CRV_CUDA_CHECK(cudaEventElapsedTime(&kernel_ms, ev_h2d_end, ev_kernel_end));
+        CRV_CUDA_CHECK(cudaEventElapsedTime(&d2h_ms, ev_kernel_end, ev_d2h_end));
+        out_timings->h2d_ms = h2d_ms;
+        out_timings->kernel_ms = kernel_ms;
+        out_timings->d2h_ms = d2h_ms;
+        out_timings->valid = 1;
+    }
 
 cleanup:
+    if (ev_start) cudaEventDestroy(ev_start);
+    if (ev_h2d_end) cudaEventDestroy(ev_h2d_end);
+    if (ev_kernel_end) cudaEventDestroy(ev_kernel_end);
+    if (ev_d2h_end) cudaEventDestroy(ev_d2h_end);
     cudaFree(d_lo); cudaFree(d_hi); cudaFree(d_flags); cudaFree(d_seg_off);
     cudaFree(d_seg_ids); cudaFree(d_orig); cudaFree(d_b_lo); cudaFree(d_b_stop);
     cudaFree(d_bad); cudaFree(d_good); cudaFree(d_spine); cudaFree(d_out);
@@ -720,15 +786,70 @@ cleanup:
     return status;
 }
 
-crv_cuda_status_t crv_cuda_eval_helly_csr(
+crv_cuda_status_t crv_cuda_eval_temporal_csr(
+    uint64_t n, uint64_t num_segments,
+    const uint64_t* h_ts_lo, const int64_t* h_ts_hi, const uint8_t* h_flags,
+    const uint32_t* h_seg_offsets, const uint32_t* h_seg_ids, const uint32_t* h_orig_indices,
+    crv_interval_gpu interval, int is_until, int use_merge_path, uint8_t* h_out_verdicts)
+{
+    return crv_cuda_eval_temporal_csr_timed(
+        n, num_segments, h_ts_lo, h_ts_hi, h_flags,
+        h_seg_offsets, h_seg_ids, h_orig_indices,
+        interval, is_until, use_merge_path, h_out_verdicts, NULL);
+}
+
+crv_cuda_status_t crv_cuda_eval_helly_csr_timed(
     uint64_t num_events, uint64_t num_segments, uint64_t num_excl, uint64_t num_queries,
     const uint32_t* h_seg_offsets, const crv_helly_monoid_gpu* h_event_monoids,
     const crv_excluded_entry_gpu* h_excluded_sorted, const crv_helly_query_gpu* h_queries,
-    uint8_t* h_out_sat, uint8_t* h_out_scanned)
+    uint8_t* h_out_sat, uint8_t* h_out_scanned,
+    crv_cuda_phase_timings_t* out_timings)
 {
+    crv_zero_phase_timings(out_timings);
     if (num_queries == 0) return CRV_CUDA_OK;
     if (!h_seg_offsets || !h_queries || !h_out_sat || !h_out_scanned) return CRV_CUDA_ERR_INVALID_ARG;
     if ((num_events > 0 && !h_event_monoids) || (num_excl > 0 && !h_excluded_sorted)) return CRV_CUDA_ERR_INVALID_ARG;
+    if (num_segments == 0 || num_segments > (uint64_t)UINT32_MAX || num_events > (uint64_t)UINT32_MAX) {
+        return CRV_CUDA_ERR_INVALID_ARG;
+    }
+    if (h_seg_offsets[0] != 0 || (uint64_t)h_seg_offsets[num_segments] != num_events) {
+        return CRV_CUDA_ERR_INVALID_ARG;
+    }
+    for (uint64_t s = 0; s < num_segments; ++s) {
+        uint32_t s0 = h_seg_offsets[s];
+        uint32_t s1 = h_seg_offsets[s + 1];
+        if (s0 > s1 || (s1 - s0) > (UINT32_MAX / 2U)) {
+            return CRV_CUDA_ERR_INVALID_ARG;
+        }
+    }
+    for (uint64_t qi = 0; qi < num_queries; ++qi) {
+        crv_helly_query_gpu q = h_queries[qi];
+        if ((uint64_t)q.seg_id >= num_segments || q.query_guard_ok > 1) {
+            return CRV_CUDA_ERR_INVALID_ARG;
+        }
+        uint32_t s0 = h_seg_offsets[q.seg_id];
+        uint32_t s1 = h_seg_offsets[q.seg_id + 1];
+        if (q.lo_idx < s0 || q.lo_idx > q.stop_idx || q.stop_idx > s1) {
+            return CRV_CUDA_ERR_INVALID_ARG;
+        }
+    }
+    for (uint64_t ei = 0; ei < num_excl; ++ei) {
+        crv_excluded_entry_gpu e = h_excluded_sorted[ei];
+        if ((uint64_t)e.seg_id >= num_segments) {
+            return CRV_CUDA_ERR_INVALID_ARG;
+        }
+        uint32_t s0 = h_seg_offsets[e.seg_id];
+        uint32_t s1 = h_seg_offsets[e.seg_id + 1];
+        if (e.event_idx < s0 || e.event_idx >= s1) {
+            return CRV_CUDA_ERR_INVALID_ARG;
+        }
+        if (ei > 0) {
+            crv_excluded_entry_gpu prev = h_excluded_sorted[ei - 1];
+            if (crv_excl_lt(e, prev.seg_id, prev.val, prev.event_idx)) {
+                return CRV_CUDA_ERR_INVALID_ARG;
+            }
+        }
+    }
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
         (void)cudaGetLastError();
@@ -737,12 +858,15 @@ crv_cuda_status_t crv_cuda_eval_helly_csr(
 
     crv_cuda_status_t status = CRV_CUDA_OK;
     cudaStream_t stream = NULL;
+    cudaEvent_t ev_start = NULL, ev_h2d_end = NULL, ev_kernel_end = NULL, ev_d2h_end = NULL;
     uint32_t *d_seg_off = NULL;
     uint64_t *d_tree_off = NULL;
     crv_helly_monoid_gpu *d_tree = NULL;
     crv_excluded_entry_gpu *d_excl = NULL;
     crv_helly_query_gpu *d_q = NULL;
     uint8_t *d_sat = NULL, *d_scan = NULL;
+    unsigned int *d_err = NULL;
+    unsigned int h_err = 0;
 
     /* Host segment-tree prebuild mirrors CpuSimBackend before H2D staging. */
     uint64_t total_nodes = 2 * num_events;
@@ -763,6 +887,12 @@ crv_cuda_status_t crv_cuda_eval_helly_csr(
     }
 
     CRV_CUDA_CHECK(cudaStreamCreate(&stream));
+    if (out_timings) {
+        CRV_CUDA_CHECK(cudaEventCreate(&ev_start));
+        CRV_CUDA_CHECK(cudaEventCreate(&ev_h2d_end));
+        CRV_CUDA_CHECK(cudaEventCreate(&ev_kernel_end));
+        CRV_CUDA_CHECK(cudaEventCreate(&ev_d2h_end));
+    }
     CRV_CUDA_CHECK(cudaMalloc((void**)&d_seg_off, (size_t)(num_segments + 1) * sizeof(uint32_t)));
     CRV_CUDA_CHECK(cudaMalloc((void**)&d_tree_off, (size_t)(num_segments + 1) * sizeof(uint64_t)));
     CRV_CUDA_CHECK(cudaMalloc((void**)&d_tree, (size_t)(total_nodes ? total_nodes : 1) * sizeof(crv_helly_monoid_gpu)));
@@ -770,31 +900,66 @@ crv_cuda_status_t crv_cuda_eval_helly_csr(
     CRV_CUDA_CHECK(cudaMalloc((void**)&d_q, (size_t)num_queries * sizeof(crv_helly_query_gpu)));
     CRV_CUDA_CHECK(cudaMalloc((void**)&d_sat, (size_t)num_queries * sizeof(uint8_t)));
     CRV_CUDA_CHECK(cudaMalloc((void**)&d_scan, (size_t)num_queries * sizeof(uint8_t)));
+    CRV_CUDA_CHECK(cudaMalloc((void**)&d_err, sizeof(unsigned int)));
 
+    if (out_timings) CRV_CUDA_CHECK(cudaEventRecord(ev_start, stream));
+    CRV_CUDA_CHECK(cudaMemsetAsync(d_err, 0, sizeof(unsigned int), stream));
     CRV_CUDA_CHECK(cudaMemcpyAsync(d_seg_off, h_seg_offsets, (size_t)(num_segments + 1) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
     CRV_CUDA_CHECK(cudaMemcpyAsync(d_tree_off, h_tree_off, (size_t)(num_segments + 1) * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
     if (total_nodes > 0) CRV_CUDA_CHECK(cudaMemcpyAsync(d_tree, h_tree, (size_t)total_nodes * sizeof(crv_helly_monoid_gpu), cudaMemcpyHostToDevice, stream));
     if (num_excl > 0) CRV_CUDA_CHECK(cudaMemcpyAsync(d_excl, h_excluded_sorted, (size_t)num_excl * sizeof(crv_excluded_entry_gpu), cudaMemcpyHostToDevice, stream));
     CRV_CUDA_CHECK(cudaMemcpyAsync(d_q, h_queries, (size_t)num_queries * sizeof(crv_helly_query_gpu), cudaMemcpyHostToDevice, stream));
+    if (out_timings) CRV_CUDA_CHECK(cudaEventRecord(ev_h2d_end, stream));
 
     {
         const uint64_t bdim = 256;
         const uint64_t grid = (num_queries + bdim - 1) / bdim;
         k_eval_helly_queries<<<(unsigned)grid, (unsigned)bdim, 0, stream>>>(
-            num_queries, num_excl, d_seg_off, d_tree_off, d_tree, d_excl, d_q, d_sat, d_scan);
+            num_queries, num_segments, num_excl, d_seg_off, d_tree_off, d_tree, d_excl, d_q, d_sat, d_scan, d_err);
         CRV_CUDA_CHECK(cudaGetLastError());
+        if (out_timings) CRV_CUDA_CHECK(cudaEventRecord(ev_kernel_end, stream));
     }
     CRV_CUDA_CHECK(cudaMemcpyAsync(h_out_sat, d_sat, (size_t)num_queries * sizeof(uint8_t), cudaMemcpyDeviceToHost, stream));
     CRV_CUDA_CHECK(cudaMemcpyAsync(h_out_scanned, d_scan, (size_t)num_queries * sizeof(uint8_t), cudaMemcpyDeviceToHost, stream));
+    CRV_CUDA_CHECK(cudaMemcpyAsync(&h_err, d_err, sizeof(unsigned int), cudaMemcpyDeviceToHost, stream));
+    if (out_timings) CRV_CUDA_CHECK(cudaEventRecord(ev_d2h_end, stream));
     CRV_CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (h_err != 0) {
+        status = CRV_CUDA_ERR_INVALID_ARG;
+    } else if (out_timings) {
+        float h2d_ms = 0.0f, kernel_ms = 0.0f, d2h_ms = 0.0f;
+        CRV_CUDA_CHECK(cudaEventElapsedTime(&h2d_ms, ev_start, ev_h2d_end));
+        CRV_CUDA_CHECK(cudaEventElapsedTime(&kernel_ms, ev_h2d_end, ev_kernel_end));
+        CRV_CUDA_CHECK(cudaEventElapsedTime(&d2h_ms, ev_kernel_end, ev_d2h_end));
+        out_timings->h2d_ms = h2d_ms;
+        out_timings->kernel_ms = kernel_ms;
+        out_timings->d2h_ms = d2h_ms;
+        out_timings->valid = 1;
+    }
 
 cleanup:
+    if (ev_start) cudaEventDestroy(ev_start);
+    if (ev_h2d_end) cudaEventDestroy(ev_h2d_end);
+    if (ev_kernel_end) cudaEventDestroy(ev_kernel_end);
+    if (ev_d2h_end) cudaEventDestroy(ev_d2h_end);
     free(h_tree_off); free(h_tree);
     cudaFree(d_seg_off); cudaFree(d_tree_off); cudaFree(d_tree);
-    cudaFree(d_excl); cudaFree(d_q); cudaFree(d_sat); cudaFree(d_scan);
+    cudaFree(d_excl); cudaFree(d_q); cudaFree(d_sat); cudaFree(d_scan); cudaFree(d_err);
     if (stream) cudaStreamDestroy(stream);
     (void)cudaGetLastError();
     return status;
+}
+
+crv_cuda_status_t crv_cuda_eval_helly_csr(
+    uint64_t num_events, uint64_t num_segments, uint64_t num_excl, uint64_t num_queries,
+    const uint32_t* h_seg_offsets, const crv_helly_monoid_gpu* h_event_monoids,
+    const crv_excluded_entry_gpu* h_excluded_sorted, const crv_helly_query_gpu* h_queries,
+    uint8_t* h_out_sat, uint8_t* h_out_scanned)
+{
+    return crv_cuda_eval_helly_csr_timed(
+        num_events, num_segments, num_excl, num_queries,
+        h_seg_offsets, h_event_monoids, h_excluded_sorted, h_queries,
+        h_out_sat, h_out_scanned, NULL);
 }
 #else
 int crv_cuda_is_available(void) {
@@ -807,11 +972,31 @@ crv_cuda_status_t crv_cuda_device_name(char* out_buf, size_t buf_cap) {
     return CRV_CUDA_ERR_NO_DEVICE;
 }
 
+crv_cuda_status_t crv_cuda_eval_temporal_csr_timed(
+    uint64_t, uint64_t, const uint64_t*, const int64_t*, const uint8_t*,
+    const uint32_t*, const uint32_t*, const uint32_t*,
+    crv_interval_gpu, int, int, uint8_t*,
+    crv_cuda_phase_timings_t* out_timings)
+{
+    crv_zero_phase_timings(out_timings);
+    return CRV_CUDA_ERR_NO_DEVICE;
+}
+
 crv_cuda_status_t crv_cuda_eval_temporal_csr(
     uint64_t, uint64_t, const uint64_t*, const int64_t*, const uint8_t*,
     const uint32_t*, const uint32_t*, const uint32_t*,
     crv_interval_gpu, int, int, uint8_t*)
 {
+    return CRV_CUDA_ERR_NO_DEVICE;
+}
+
+crv_cuda_status_t crv_cuda_eval_helly_csr_timed(
+    uint64_t, uint64_t, uint64_t, uint64_t, const uint32_t*,
+    const crv_helly_monoid_gpu*, const crv_excluded_entry_gpu*,
+    const crv_helly_query_gpu*, uint8_t*, uint8_t*,
+    crv_cuda_phase_timings_t* out_timings)
+{
+    crv_zero_phase_timings(out_timings);
     return CRV_CUDA_ERR_NO_DEVICE;
 }
 

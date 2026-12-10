@@ -1,0 +1,77 @@
+{
+  "timestamp_utc": "2026-12-10T08:50:09Z",
+  "git_commit": "f73f73ce67fd897fee4fe167c7a2e434a2396e46",
+  "git_dirty": false,
+  "source_tree_sha256": "d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471",
+  "source_tree_file_count": 111,
+  "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+  "cpu_logical_cores": 2,
+  "host_ram_kib": 13286924,
+  "host_ram_gib": 12.67,
+  "gpu_device": "Tesla T4, 15360 MiB (cuda_mode=hw)",
+  "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "z3_version": "Z3 version 5.5.0 - 64 bit",
+  "lean_toolchain": "unknown",
+  "python_version": "3.13.18",
+  "profile": "paper",
+  "rq": "3",
+  "requested_cuda_mode": "hw",
+  "cuda_mode": "hw",
+  "detected_cuda_backends": [
+    "cuda-hw"
+  ],
+  "commands": [
+    "/content/work/crv-rust/target/release/crv-smt-baseline bench-rq3 --tenants 100,500,1000,5000,10000,50000 --events-per-tenant 10 --z3-max-tenants 1000 --long-n 1000000 --cuda-mode hw --out-dir /content/results/rq3_hw_e10"
+  ],
+  "skip_existing": false,
+  "executed_rqs": [
+    "3"
+  ],
+  "reused_rqs": [],
+  "artifacts": {
+    "rq3_throughput.csv": {
+      "rq": "3",
+      "status": "executed",
+      "mtime_utc": "2026-12-10T08:50:09Z",
+      "bytes": 2272,
+      "inline_provenance": {
+        "git_commit": "f73f73ce67fd897fee4fe167c7a2e434a2396e46",
+        "git_dirty": true,
+        "source_tree_sha256": "d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471",
+        "source_file_count": 111,
+        "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+        "gpu_device": "Tesla T4"
+      },
+      "producer": {
+        "git_commit": "f73f73ce67fd897fee4fe167c7a2e434a2396e46",
+        "git_dirty": true,
+        "source_tree_sha256": "d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471",
+        "source_file_count": 111,
+        "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+        "gpu_device": "Tesla T4"
+      }
+    },
+    "rq3_memory.csv": {
+      "rq": "3",
+      "status": "executed",
+      "mtime_utc": "2026-12-10T08:50:09Z",
+      "bytes": 1295,
+      "inline_provenance": {
+        "git_commit": "f73f73ce67fd897fee4fe167c7a2e434a2396e46",
+        "git_dirty": true,
+        "source_tree_sha256": "d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471",
+        "source_file_count": 111,
+        "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+        "gpu_device": "Tesla T4"
+      },
+      "producer": {
+        "git_commit": "f73f73ce67fd897fee4fe167c7a2e434a2396e46",
+        "git_dirty": true,
+        "source_tree_sha256": "d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471",
+        "source_file_count": 111,
+        "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+        "gpu_device": "Tesla T4"
+      }
+    }
+  }
+}

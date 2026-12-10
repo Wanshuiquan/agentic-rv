@@ -9,5 +9,6 @@ public import CrvBlock5.LiaHelly
 public import CrvBlock5.LiaCutSampling
 public import CrvBlock5.LiaSymbolicElim
 public import CrvBlock5.LiaCompiler
+public import CrvBlock5.LiaHellyDeque
 
 @[expose] public section

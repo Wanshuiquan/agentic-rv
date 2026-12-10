@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crv_core::interval::{Interval, RightBound};
 use crv_core::num::ExactRat;
+use crv_core::trace::exact_rat_is_wf;
 use crv_parallel::PartitionTuple;
 
 use crate::types::{
@@ -41,46 +42,61 @@ pub fn gcd_positive_u128(mut a: u128, mut b: u128) -> u128 {
 pub(crate) fn scale_exact_rat_to_i128(
     r: &ExactRat,
     common_den: u128,
-) -> Result<i128, CudaFallbackReason> {
+) -> Result<i128, MarshalError> {
+    if !exact_rat_is_wf(r) {
+        return Err(CudaInputError::MalformedRational("rational denominator must be positive").into());
+    }
     let ExactRat::Small { num, den } = r else {
-        return Err(CudaFallbackReason::NonSmallRational);
+        return Err(CudaFallbackReason::NonSmallRational.into());
     };
     if *den <= 0 {
-        return Err(CudaFallbackReason::NonSmallRational);
+        return Err(CudaInputError::MalformedRational("rational denominator must be positive").into());
     }
     let factor = common_den / (*den as u128);
     let abs_scaled = num
         .unsigned_abs()
         .checked_mul(factor)
-        .ok_or(CudaFallbackReason::ScaledValueOverflow)?;
+        .ok_or(MarshalError::Fallback(
+            CudaFallbackReason::ScaledValueOverflow,
+        ))?;
     if *num >= 0 {
-        i128::try_from(abs_scaled).map_err(|_| CudaFallbackReason::ScaledValueOverflow)
+        i128::try_from(abs_scaled)
+            .map_err(|_| MarshalError::Fallback(CudaFallbackReason::ScaledValueOverflow))
     } else if abs_scaled == (i128::MAX as u128) + 1 {
         Ok(i128::MIN)
     } else if abs_scaled <= i128::MAX as u128 {
         Ok(-(abs_scaled as i128))
     } else {
-        Err(CudaFallbackReason::ScaledValueOverflow)
+        Err(CudaFallbackReason::ScaledValueOverflow.into())
     }
 }
 
-pub(crate) fn compute_common_den<'a, I>(vals: I) -> Result<u128, CudaFallbackReason>
+pub(crate) fn compute_common_den<'a, I>(vals: I) -> Result<u128, MarshalError>
 where
     I: IntoIterator<Item = &'a ExactRat>,
 {
     let mut lcm_den: u128 = 1;
     for r in vals {
+        if !exact_rat_is_wf(r) {
+            return Err(
+                CudaInputError::MalformedRational("rational denominator must be positive").into(),
+            );
+        }
         let ExactRat::Small { den, .. } = r else {
-            return Err(CudaFallbackReason::NonSmallRational);
+            return Err(CudaFallbackReason::NonSmallRational.into());
         };
         if *den <= 0 {
-            return Err(CudaFallbackReason::NonSmallRational);
+            return Err(
+                CudaInputError::MalformedRational("rational denominator must be positive").into(),
+            );
         }
         let d = *den as u128;
         let g = gcd_positive_u128(lcm_den, d);
         lcm_den = (lcm_den / g)
             .checked_mul(d)
-            .ok_or(CudaFallbackReason::CommonDenominatorOverflow)?;
+            .ok_or(MarshalError::Fallback(
+                CudaFallbackReason::CommonDenominatorOverflow,
+            ))?;
     }
     Ok(lcm_den)
 }
@@ -125,6 +141,13 @@ pub fn validate_single_trace_inputs(
     if !interval.is_well_formed() {
         return Err(CudaInputError::MalformedInterval);
     }
+    for t in ts {
+        if !exact_rat_is_wf(t) {
+            return Err(CudaInputError::MalformedRational(
+                "timestamp denominator must be positive",
+            ));
+        }
+    }
     for i in 1..n {
         if ts[i] < ts[i - 1] {
             return Err(CudaInputError::NonMonotoneTimestamp {
@@ -149,6 +172,13 @@ pub fn validate_partitioned_trace_inputs<'a>(
     }
     if !interval.is_well_formed() {
         return Err(CudaInputError::MalformedInterval);
+    }
+    for t in ts {
+        if !exact_rat_is_wf(t) {
+            return Err(CudaInputError::MalformedRational(
+                "timestamp denominator must be positive",
+            ));
+        }
     }
     let mut groups: BTreeMap<&'a PartitionTuple, Vec<usize>> = BTreeMap::new();
     for (idx, k) in keys.iter().enumerate() {

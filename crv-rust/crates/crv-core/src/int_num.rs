@@ -40,7 +40,7 @@ pub struct ExBigIntVal(BigIntVal);
 
 pub uninterp spec fn big_int_view(b: BigIntVal) -> int;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[verifier::allow(autoderive_clone_without_spec)]
 pub enum ExactInt {
     Small(i128),
@@ -302,6 +302,14 @@ impl ExactInt {
         }
     }
 }
+
+impl PartialEq for ExactInt {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp_int(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ExactInt {}
 
 impl Ord for ExactInt {
     fn cmp(&self, other: &Self) -> Ordering {

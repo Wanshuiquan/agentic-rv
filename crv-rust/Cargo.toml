@@ -8,6 +8,7 @@ members = [
     "crates/crv-cuda",
     "crates/crv-cuda-ffi",
     "crates/crv-bench",
+    "crates/crv-smt-baseline",
 ]
 
 [workspace.package]

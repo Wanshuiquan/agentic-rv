@@ -1,0 +1,90 @@
+{
+  "suite": "suite2",
+  "version": "1.0.0",
+  "policies": [
+    {
+      "id": "Q-FX",
+      "name": "FX Slippage & Stale-Rate Exclusion",
+      "logic": "LRA",
+      "tier": "Tier 2 (Helly + Point Exclusion)",
+      "policy_file": "benchmarks/policies/suite2/q_fx_slippage.json",
+      "traces": [
+        {
+          "name": "q_fx_ok",
+          "trace_file": "benchmarks/traces/suite2/q_fx_ok.jsonl",
+          "expected_verdicts": [true, true, true],
+          "description": "Consistent FX quotes with stale rate excluded from non-singleton witness interval"
+        },
+        {
+          "name": "q_fx_stale_violation",
+          "trace_file": "benchmarks/traces/suite2/q_fx_stale_violation.jsonl",
+          "expected_verdicts": [true, true, false, true],
+          "description": "Singleton witness interval {101} punctured by Stale(101), then recovers after window expiry"
+        }
+      ]
+    },
+    {
+      "id": "Q-SPLIT",
+      "name": "Procurement Split-Order Congruence Audit",
+      "logic": "LIA",
+      "tier": "Theorem 3 (Presburger LIA + Congruence)",
+      "policy_file": "benchmarks/policies/suite2/q_split_lia.json",
+      "traces": [
+        {
+          "name": "q_split_ok",
+          "trace_file": "benchmarks/traces/suite2/q_split_ok.jsonl",
+          "expected_verdicts": [true, true, true],
+          "description": "Even integer batch weight k=4 satisfies all order bounds in window [0, 10]"
+        },
+        {
+          "name": "q_split_lra_sat_lia_unsat",
+          "trace_file": "benchmarks/traces/suite2/q_split_lra_sat_lia_unsat.jsonl",
+          "expected_verdicts": [true, false, true],
+          "description": "LRA relaxation is SAT (k=3) while LIA congruence k == 0 (mod 2) is UNSAT, then recovers on expiry"
+        }
+      ]
+    },
+    {
+      "id": "Q-CROSS",
+      "name": "Cross-Action Shared Authorization Witness",
+      "logic": "LRA",
+      "tier": "Tier 3 (ExR over Since)",
+      "policy_file": "benchmarks/policies/suite2/q_cross_since.json",
+      "traces": [
+        {
+          "name": "q_cross_shared_ok",
+          "trace_file": "benchmarks/traces/suite2/q_cross_shared_ok.jsonl",
+          "expected_verdicts": [true, true, true],
+          "description": "Single witness x=5 bridges Auth[2,5] and subsequent Action(4), Action(5) across Since[0,10]"
+        },
+        {
+          "name": "q_cross_split_trap",
+          "trace_file": "benchmarks/traces/suite2/q_cross_split_trap.jsonl",
+          "expected_verdicts": [true, true, false],
+          "description": "Split-witness trap: Auth[2,4] cannot share witness with Action(6) even though each is locally satisfiable"
+        }
+      ]
+    },
+    {
+      "id": "Q-CALIB",
+      "name": "High-Frequency Sensor Zero-Point Drift",
+      "logic": "LRA",
+      "tier": "Tier 2/3 (Bounded Drift Envelope)",
+      "policy_file": "benchmarks/policies/suite2/q_calib_drift.json",
+      "traces": [
+        {
+          "name": "q_calib_ok",
+          "trace_file": "benchmarks/traces/suite2/q_calib_ok.jsonl",
+          "expected_verdicts": [true, true, true],
+          "description": "Constant bias delta in [0.4, 0.6] keeps all IMU/LiDAR readings within tolerance envelope"
+        },
+        {
+          "name": "q_calib_violation",
+          "trace_file": "benchmarks/traces/suite2/q_calib_violation.jsonl",
+          "expected_verdicts": [true, false, true],
+          "description": "Disjoint drift intervals [0.3, 0.7] and [-0.1, 0.1] trigger violation, then recover after expiry"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+# provenance: {"git_commit":"f73f73ce67fd897fee4fe167c7a2e434a2396e46","git_dirty":true,"source_tree_sha256":"d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471","source_file_count":111,"cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","gpu_device":"none (CpuSimBackend)"}
+benchmark,backend,tenants,observed_tenants,total_events,elapsed_ms,kernel_ms,h2d_ms,d2h_ms,throughput_m_ev_s,kernel_throughput_m_ev_s,verdict_parity,gpu_device
+multitenant_since,cpu-1t,100,100,1000,0.102,NA,NA,NA,9.8001,NA,ok,cpu
+multitenant_since,cpu-rayon,100,100,1000,1.971,NA,NA,NA,0.5073,NA,ok,cpu-rayon
+multitenant_since,cuda-sim,100,100,1000,0.236,NA,NA,NA,4.2290,NA,ok,none (CpuSimBackend)
+multitenant_since,z3-rayon-pool,100,100,1000,67.723,NA,NA,NA,0.0148,NA,ok,cpu-rayon
+multitenant_since,cpu-1t,500,500,5000,0.585,NA,NA,NA,8.5480,NA,ok,cpu
+multitenant_since,cpu-rayon,500,500,5000,1.324,NA,NA,NA,3.7772,NA,ok,cpu-rayon
+multitenant_since,cuda-sim,500,500,5000,1.246,NA,NA,NA,4.0137,NA,ok,none (CpuSimBackend)
+multitenant_since,z3-rayon-pool,500,500,5000,89.371,NA,NA,NA,0.0559,NA,ok,cpu-rayon
+multitenant_since,cpu-1t,1000,1000,10000,1.090,NA,NA,NA,9.1776,NA,ok,cpu
+multitenant_since,cpu-rayon,1000,1000,10000,2.126,NA,NA,NA,4.7047,NA,ok,cpu-rayon
+multitenant_since,cuda-sim,1000,1000,10000,2.495,NA,NA,NA,4.0085,NA,ok,none (CpuSimBackend)
+multitenant_since,z3-rayon-pool,1000,1000,10000,180.196,NA,NA,NA,0.0555,NA,ok,cpu-rayon
+q_calib_long_stream,cpu-1t,1,1,100000,17.251,NA,NA,NA,5.7968,NA,ok,cpu

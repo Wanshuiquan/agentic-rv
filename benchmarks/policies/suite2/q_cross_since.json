@@ -1,0 +1,81 @@
+{
+  "kind": "ex_r",
+  "inner": {
+    "kind": "since",
+    "interval": {
+      "left": 0,
+      "right": 10,
+      "left_open": false,
+      "right_open": false
+    },
+    "lhs": {
+      "kind": "ex_adom",
+      "inner": {
+        "kind": "conj",
+        "lhs": {
+          "kind": "rel",
+          "rel": "Action",
+          "args": [
+            0
+          ]
+        },
+        "rhs": {
+          "kind": "atom",
+          "op": "ge",
+          "lhs": {
+            "kind": "var",
+            "id": 1
+          },
+          "rhs": {
+            "kind": "var",
+            "id": 0
+          }
+        }
+      }
+    },
+    "rhs": {
+      "kind": "ex_adom",
+      "inner": {
+        "kind": "ex_adom",
+        "inner": {
+          "kind": "conj",
+          "lhs": {
+            "kind": "rel",
+            "rel": "Auth",
+            "args": [
+              1,
+              0
+            ]
+          },
+          "rhs": {
+            "kind": "conj",
+            "lhs": {
+              "kind": "atom",
+              "op": "ge",
+              "lhs": {
+                "kind": "var",
+                "id": 2
+              },
+              "rhs": {
+                "kind": "var",
+                "id": 1
+              }
+            },
+            "rhs": {
+              "kind": "atom",
+              "op": "le",
+              "lhs": {
+                "kind": "var",
+                "id": 2
+              },
+              "rhs": {
+                "kind": "var",
+                "id": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,6 +1,6 @@
-# provenance: {"timestamp_utc":"2026-12-05T22:46:38Z","git_commit":"424b82d0dcd5a12f6d66a5b3fb81583f3ac1f722","git_dirty":true,"rustc_version":"rustc 1.100.1 (20ddd0171 2026-11-25)","verus_version":"Verus Version: 0.2026.09.20.aef82ed","lean_toolchain":"leanprover/lean4:v4.36.0","z3_version":"Z3 version 4.17.0 - 64 bit","cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","cpu_logical_cores":32,"host_ram_kib":32760216,"gpu_device":"none (CpuSimBackend)","rayon_num_threads_env":"unset (per-run pool)","prng_seed":20261205,"profile":"dogwood_compare","cli_invocations":["/home/heyang-li/research/Rv/crv-rust/target/release/crv-bench dogwood-compare --repo-root /home/heyang-li/research/Rv --out-dir /home/heyang-li/research/Rv/benchmarks/results/dogwood_compare --seed 20261205"]}
+# provenance: {"timestamp_utc":"2026-12-10T08:23:14Z","git_commit":"f73f73ce67fd897fee4fe167c7a2e434a2396e46","git_dirty":true,"source_tree_sha256":"d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471","source_file_count":111,"rustc_version":"rustc 1.100.1 (20ddd0171 2026-11-25)","verus_version":"Verus Version: 0.2026.09.20.aef82ed","lean_toolchain":"leanprover/lean4:v4.36.0","z3_version":"Z3 version 4.17.0 - 64 bit","cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","cpu_logical_cores":32,"host_ram_kib":32760216,"gpu_device":"none (CpuSimBackend)","rayon_num_threads_env":"unset (per-run pool)","prng_seed":20261205,"profile":"dogwood_compare","cli_invocations":["/home/heyang-li/research/Rv/crv-rust/target/release/crv-bench dogwood-compare --repo-root /home/heyang-li/research/Rv --out-dir benchmarks/results/dogwood_compare --seed 20261205"]}
 engine,n,window,elapsed_ms,decision_count,true_count,vm_rss_kib,vm_hwm_kib,parity_ok
-in-memory,20000,100,154.272,17844,13820,96216,100544,true
-local,20000,100,44.624,17844,13820,14332,14332,true
-crv-dogwood,20000,100,124.458,17844,13820,41804,44104,true
-crv-window-evict,20000,100,16.488,17844,13820,13640,13640,true
+in-memory,20000,100,145.661,17844,13820,95768,100104,true
+local,20000,100,44.291,17844,13820,13836,13836,true
+crv-dogwood,20000,100,26.335,17844,13820,19140,21732,true
+crv-window-evict,20000,100,16.069,17844,13820,13928,13928,true

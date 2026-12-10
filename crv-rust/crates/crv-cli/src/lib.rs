@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crv_core::{CompileError, ExactRat, compile_lra, eval_plan};
+use crv_core::{CompileError, ExactRat, compile_lra, try_eval_plan_trace};
 use crv_cuda::{AdaptiveDispatcher, CpuSimBackend, GpuBoundsMode, GpuTemporalBackend};
 use crv_cuda_ffi::CudaHardwareBackend;
 use crv_dogwood::{
@@ -21,8 +21,9 @@ use crv_parallel::{
 use serde::Serialize;
 
 use crate::schema::{
-    CoreFormulaSpec, DogwoodPolicyFileSpec, IntervalSpec, RationalSpec, parse_core_trace_str,
-    parse_dogwood_events_str, parse_temporal_trace_str,
+    RationalSpec, parse_core_formula_str, parse_core_trace_str, parse_dogwood_events_str,
+    parse_dogwood_policy_str, parse_env_specs_str, parse_interval_spec_str,
+    parse_temporal_trace_str,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,7 +117,7 @@ pub fn format_compile_error(err: CompileError) -> String {
 pub fn check_policy_file(policy_path: &Path) -> Result<PolicyCheckReport, String> {
     let raw = fs::read_to_string(policy_path)
         .map_err(|e| format!("failed to read `{}`: {e}", policy_path.display()))?;
-    let spec: CoreFormulaSpec = serde_json::from_str(&raw)
+    let spec = parse_core_formula_str(&raw)
         .map_err(|e| format!("invalid policy JSON `{}`: {e}", policy_path.display()))?;
     let formula = spec.to_core_formula()?;
     let past_only = formula.is_past_only();
@@ -126,8 +127,8 @@ pub fn check_policy_file(policy_path: &Path) -> Result<PolicyCheckReport, String
             valid: true,
             past_only,
             event_guarded_adom,
-            past_horizon: Some(plan.past.to_string()),
-            future_horizon: Some(plan.future.to_string()),
+            past_horizon: Some(plan.past().to_string()),
+            future_horizon: Some(plan.future().to_string()),
             error: None,
         }),
         Err(err) => Ok(PolicyCheckReport {
@@ -151,7 +152,7 @@ pub fn eval_core_files(
     }
     let raw_policy = fs::read_to_string(policy_path)
         .map_err(|e| format!("failed to read `{}`: {e}", policy_path.display()))?;
-    let spec: CoreFormulaSpec = serde_json::from_str(&raw_policy)
+    let spec = parse_core_formula_str(&raw_policy)
         .map_err(|e| format!("invalid policy JSON `{}`: {e}", policy_path.display()))?;
     let formula = spec.to_core_formula()?;
     // Compile strictly once before reading or evaluating any trace.
@@ -167,21 +168,12 @@ pub fn eval_core_files(
         let raw_trace = fs::read_to_string(trace_path)
             .map_err(|e| format!("failed to read `{}`: {e}", trace_path.display()))?;
         let trace = parse_core_trace_str(&raw_trace)?;
-        let mut verdicts = Vec::with_capacity(trace.ts.len());
-        let mut true_count = 0usize;
-        let mut false_count = 0usize;
-        for i in 0..trace.ts.len() {
-            let v = eval_plan(&plan, &trace, i, &env);
-            if v {
-                true_count += 1;
-            } else {
-                false_count += 1;
-            }
-            verdicts.push(v);
-        }
+        let verdicts = try_eval_plan_trace(&plan, &trace, &env).map_err(|e| e.to_string())?;
+        let true_count = verdicts.iter().filter(|&&v| v).count();
+        let false_count = verdicts.len() - true_count;
         trace_reports.push(CoreTraceVerdicts {
             path: trace_path.display().to_string(),
-            base_idx: trace.base_idx,
+            base_idx: trace.base_idx(),
             verdicts,
             true_count,
             false_count,
@@ -189,8 +181,8 @@ pub fn eval_core_files(
     }
 
     Ok(EvalCoreReport {
-        past_horizon: plan.past.to_string(),
-        future_horizon: plan.future.to_string(),
+        past_horizon: plan.past().to_string(),
+        future_horizon: plan.future().to_string(),
         traces: trace_reports,
     })
 }
@@ -218,7 +210,7 @@ pub fn eval_temporal_file(
     let raw_trace = fs::read_to_string(trace_path)
         .map_err(|e| format!("failed to read `{}`: {e}", trace_path.display()))?;
     let (ts, theta, eta) = parse_temporal_trace_str(&raw_trace)?;
-    let interval_spec: IntervalSpec = serde_json::from_str(interval_raw)
+    let interval_spec = parse_interval_spec_str(interval_raw)
         .map_err(|e| format!("invalid --interval JSON: {e}"))?;
     let interval = interval_spec.to_interval()?;
 
@@ -321,8 +313,9 @@ pub fn eval_dogwood_files(
 ) -> Result<DogwoodReport, String> {
     let raw_policy = fs::read_to_string(policy_path)
         .map_err(|e| format!("failed to read `{}`: {e}", policy_path.display()))?;
-    let policy: DogwoodPolicyFileSpec = serde_json::from_str(&raw_policy)
+    let policy = parse_dogwood_policy_str(&raw_policy)
         .map_err(|e| format!("invalid Dogwood policy JSON `{}`: {e}", policy_path.display()))?;
+    policy.validate_unique_leaf_ids()?;
     let raw_trace = fs::read_to_string(trace_path)
         .map_err(|e| format!("failed to read `{}`: {e}", trace_path.display()))?;
     let events = parse_dogwood_events_str(&raw_trace)?;
@@ -330,8 +323,8 @@ pub fn eval_dogwood_files(
     let converted_leaves: Vec<(String, crv_dogwood::DogwoodFormula)> = policy
         .leaves
         .iter()
-        .map(|l| (l.id.clone(), l.formula.to_formula()))
-        .collect();
+        .map(|l| Ok((l.id.clone(), l.formula.to_formula()?)))
+        .collect::<Result<Vec<_>, String>>()?;
 
     let mut leaf_verdicts = BTreeMap::new();
     let mut leaf_row_counts = BTreeMap::new();
@@ -346,7 +339,9 @@ pub fn eval_dogwood_files(
 
     let mut adapter = TemporalAdapter::new(partition_enabled);
     adapter.set_generation(1);
-    adapter.set_partition_keys(policy.partition_keys.clone());
+    adapter
+        .set_partition_keys(policy.partition_keys.clone())
+        .map_err(|e| format!("invalid Dogwood partition keys: {e}"))?;
     adapter.set_authored_leaves(converted_leaves.iter().map(|(id, _)| id.clone()).collect());
     adapter.prepare(converted_leaves.clone())?;
     for (idx, ev) in events.iter().cloned().enumerate() {
@@ -398,7 +393,7 @@ pub fn eval_dogwood_files(
 }
 
 pub fn parse_env_json(raw: &str) -> Result<Vec<RationalSpec>, String> {
-    serde_json::from_str::<Vec<RationalSpec>>(raw).map_err(|e| format!("invalid --env JSON: {e}"))
+    parse_env_specs_str(raw).map_err(|e| format!("invalid --env JSON: {e}"))
 }
 
 pub fn env_from_strs(items: &[&str]) -> Result<Vec<ExactRat>, String> {

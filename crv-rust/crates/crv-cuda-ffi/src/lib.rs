@@ -10,15 +10,25 @@ use std::mem::{align_of, offset_of, size_of};
 use std::ptr;
 
 use crv_cuda::{
-    CsrTraceBatch, CudaFallbackReason, ExcludedEntryGpu, ExecutionTarget, GpuBoundsMode,
-    GpuTemporalBackend, HellyBoundGpu, HellyMonoidGpu, HellyWindowQueryGpu, I128Gpu, IntervalGpu,
-    MarshaledHellyBatch, U128Gpu,
+    CsrTraceBatch, CudaFallbackReason, CudaPhaseTimings, ExcludedEntryGpu, ExecutionTarget,
+    GpuBoundsMode, GpuTemporalBackend, HellyBoundGpu, HellyMonoidGpu, HellyWindowQueryGpu, I128Gpu,
+    IntervalGpu, MarshaledHellyBatch, U128Gpu,
 };
 
 const CRV_CUDA_OK: c_int = 0;
 const CRV_CUDA_ERR_INVALID_ARG: c_int = 1;
 const CRV_CUDA_ERR_NO_DEVICE: c_int = 2;
 const CRV_CUDA_ERR_RUNTIME: c_int = 3;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct RawCudaPhaseTimings {
+    h2d_ms: f32,
+    kernel_ms: f32,
+    d2h_ms: f32,
+    valid: u8,
+    _pad: [u8; 3],
+}
 
 const _: () = {
     assert!(size_of::<I128Gpu>() == 16 && align_of::<I128Gpu>() == 8);
@@ -38,22 +48,20 @@ const _: () = {
     assert!(size_of::<HellyMonoidGpu>() == 56 && align_of::<HellyMonoidGpu>() == 8);
 
     assert!(size_of::<HellyWindowQueryGpu>() == 16 && align_of::<HellyWindowQueryGpu>() == 4);
-    assert!(offset_of!(HellyWindowQueryGpu, seg_id) == 0);
-    assert!(offset_of!(HellyWindowQueryGpu, lo_idx) == 4);
-    assert!(offset_of!(HellyWindowQueryGpu, stop_idx) == 8);
-    assert!(offset_of!(HellyWindowQueryGpu, query_guard_ok) == 12);
-    assert!(offset_of!(HellyWindowQueryGpu, _pad) == 13);
-
     assert!(size_of::<ExcludedEntryGpu>() == 24 && align_of::<ExcludedEntryGpu>() == 8);
-    assert!(offset_of!(ExcludedEntryGpu, val) == 0);
-    assert!(offset_of!(ExcludedEntryGpu, seg_id) == 16);
-    assert!(offset_of!(ExcludedEntryGpu, event_idx) == 20);
+
+    assert!(size_of::<RawCudaPhaseTimings>() == 16 && align_of::<RawCudaPhaseTimings>() == 4);
+    assert!(offset_of!(RawCudaPhaseTimings, h2d_ms) == 0);
+    assert!(offset_of!(RawCudaPhaseTimings, kernel_ms) == 4);
+    assert!(offset_of!(RawCudaPhaseTimings, d2h_ms) == 8);
+    assert!(offset_of!(RawCudaPhaseTimings, valid) == 12);
+    assert!(offset_of!(RawCudaPhaseTimings, _pad) == 13);
 };
 
 unsafe extern "C" {
     fn crv_cuda_is_available() -> c_int;
     fn crv_cuda_device_name(out_buf: *mut c_char, buf_cap: usize) -> c_int;
-    fn crv_cuda_eval_temporal_csr(
+    fn crv_cuda_eval_temporal_csr_timed(
         n: u64,
         num_segments: u64,
         h_ts_lo: *const u64,
@@ -66,8 +74,9 @@ unsafe extern "C" {
         is_until: c_int,
         use_merge_path: c_int,
         h_out_verdicts: *mut u8,
+        out_timings: *mut RawCudaPhaseTimings,
     ) -> c_int;
-    fn crv_cuda_eval_helly_csr(
+    fn crv_cuda_eval_helly_csr_timed(
         num_events: u64,
         num_segments: u64,
         num_excl: u64,
@@ -78,6 +87,7 @@ unsafe extern "C" {
         h_queries: *const HellyWindowQueryGpu,
         h_out_sat: *mut u8,
         h_out_scanned: *mut u8,
+        out_timings: *mut RawCudaPhaseTimings,
     ) -> c_int;
 }
 
@@ -135,31 +145,49 @@ impl Default for CudaHardwareBackend {
     }
 }
 
+#[inline]
+fn raw_timings_to_opt(raw: RawCudaPhaseTimings) -> Option<CudaPhaseTimings> {
+    if raw.valid != 0 {
+        Some(CudaPhaseTimings {
+            h2d_ms: raw.h2d_ms as f64,
+            kernel_ms: raw.kernel_ms as f64,
+            d2h_ms: raw.d2h_ms as f64,
+        })
+    } else {
+        None
+    }
+}
+
 impl CudaHardwareBackend {
     pub const fn new(bounds_mode: GpuBoundsMode) -> Self {
         Self { bounds_mode }
     }
 
-    fn launch_segmented_temporal(
+    fn launch_segmented_temporal_timed(
         &self,
         batch: &CsrTraceBatch,
         interval: IntervalGpu,
         is_until: bool,
-    ) -> Result<Vec<bool>, CudaFallbackReason> {
+    ) -> Result<(Vec<bool>, Option<CudaPhaseTimings>), CudaFallbackReason> {
+        batch
+            .validate()
+            .map_err(|_| CudaFallbackReason::DeviceRuntimeFailure)?;
         if !self.is_hardware_available() {
             return Err(CudaFallbackReason::HardwareUnavailable);
         }
         let n = batch.len();
         if n == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let mut out = vec![0u8; n];
         let use_merge_path = c_int::from(self.bounds_mode == GpuBoundsMode::MergePath);
+        let mut raw_timings = RawCudaPhaseTimings::default();
 
         // SAFETY: `CsrTraceBatch` enforces matching column lengths `n`, `seg_offsets.len() == num_segments + 1`,
-        // and `out.len() == n`. All pointers remain valid and unmodified/exclusively written during the call.
+        // and `out.len() == n`. All pointers remain valid and unmodified/exclusively written during the call,
+        // and `raw_timings` is an exclusively borrowed initialized `#[repr(C)]` struct.
         let status = unsafe {
-            crv_cuda_eval_temporal_csr(
+            crv_cuda_eval_temporal_csr_timed(
                 n as u64,
                 batch.num_segments() as u64,
                 batch.ts_lo().as_ptr(),
@@ -172,10 +200,14 @@ impl CudaHardwareBackend {
                 c_int::from(is_until),
                 use_merge_path,
                 out.as_mut_ptr(),
+                &mut raw_timings,
             )
         };
         if status == CRV_CUDA_OK {
-            Ok(out.into_iter().map(|b| b != 0).collect())
+            Ok((
+                out.into_iter().map(|b| b != 0).collect(),
+                raw_timings_to_opt(raw_timings),
+            ))
         } else {
             Err(status_to_fallback(status))
         }
@@ -203,7 +235,8 @@ impl GpuTemporalBackend for CudaHardwareBackend {
         batch: &CsrTraceBatch,
         interval: IntervalGpu,
     ) -> Result<Vec<bool>, CudaFallbackReason> {
-        self.launch_segmented_temporal(batch, interval, false)
+        self.launch_segmented_temporal_timed(batch, interval, false)
+            .map(|(v, _)| v)
     }
 
     fn launch_segmented_until(
@@ -211,60 +244,98 @@ impl GpuTemporalBackend for CudaHardwareBackend {
         batch: &CsrTraceBatch,
         interval: IntervalGpu,
     ) -> Result<Vec<bool>, CudaFallbackReason> {
-        self.launch_segmented_temporal(batch, interval, true)
+        self.launch_segmented_temporal_timed(batch, interval, true)
+            .map(|(v, _)| v)
     }
 
     fn launch_helly_queries(
         &self,
         batch: &MarshaledHellyBatch,
     ) -> Result<Vec<(bool, bool)>, CudaFallbackReason> {
+        self.launch_helly_queries_timed(batch).map(|(v, _)| v)
+    }
+
+    fn launch_segmented_since_timed(
+        &self,
+        batch: &CsrTraceBatch,
+        interval: IntervalGpu,
+    ) -> Result<(Vec<bool>, Option<CudaPhaseTimings>), CudaFallbackReason> {
+        self.launch_segmented_temporal_timed(batch, interval, false)
+    }
+
+    fn launch_segmented_until_timed(
+        &self,
+        batch: &CsrTraceBatch,
+        interval: IntervalGpu,
+    ) -> Result<(Vec<bool>, Option<CudaPhaseTimings>), CudaFallbackReason> {
+        self.launch_segmented_temporal_timed(batch, interval, true)
+    }
+
+    fn launch_helly_queries_timed(
+        &self,
+        batch: &MarshaledHellyBatch,
+    ) -> Result<(Vec<(bool, bool)>, Option<CudaPhaseTimings>), CudaFallbackReason> {
+        batch
+            .validate()
+            .map_err(|_| CudaFallbackReason::DeviceRuntimeFailure)?;
         if !self.is_hardware_available() {
             return Err(CudaFallbackReason::HardwareUnavailable);
         }
-        let num_queries = batch.queries.len();
+        let queries = batch.queries();
+        let num_queries = queries.len();
         if num_queries == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
-        let num_events = batch.event_monoids.len();
-        let num_segments = batch.seg_offsets.len().saturating_sub(1);
-        if batch.seg_offsets.len() != num_segments + 1 {
+        let seg_offsets = batch.seg_offsets();
+        let event_monoids = batch.event_monoids();
+        let excluded_sorted = batch.excluded_sorted();
+        let num_events = event_monoids.len();
+        let num_segments = seg_offsets.len().saturating_sub(1);
+        if seg_offsets.len() != num_segments + 1 {
             return Err(CudaFallbackReason::DeviceRuntimeFailure);
         }
         let event_ptr = if num_events == 0 {
             ptr::null()
         } else {
-            batch.event_monoids.as_ptr()
+            event_monoids.as_ptr()
         };
-        let excl_ptr = if batch.excluded_sorted.is_empty() {
+        let excl_ptr = if excluded_sorted.is_empty() {
             ptr::null()
         } else {
-            batch.excluded_sorted.as_ptr()
+            excluded_sorted.as_ptr()
         };
         let mut out_sat = vec![0u8; num_queries];
         let mut out_scanned = vec![0u8; num_queries];
+        let mut raw_timings = RawCudaPhaseTimings::default();
 
-        // SAFETY: `seg_offsets`, `queries`, `out_sat`, and `out_scanned` are non-empty slices of valid C ABI types;
-        // `event_ptr` and `excl_ptr` are NULL iff their respective element counts are 0.
+        // SAFETY: `batch.validate()` verified `seg_offsets` starts at 0, ends at `num_events`,
+        // is non-decreasing with per-segment length `<= u32::MAX / 2`, and all queries/exclusions
+        // are in bounds; `event_ptr` and `excl_ptr` are NULL iff their element counts are 0,
+        // and `raw_timings` is an exclusively borrowed initialized `#[repr(C)]` struct.
         let status = unsafe {
-            crv_cuda_eval_helly_csr(
+            crv_cuda_eval_helly_csr_timed(
                 num_events as u64,
                 num_segments as u64,
-                batch.excluded_sorted.len() as u64,
+                excluded_sorted.len() as u64,
                 num_queries as u64,
-                batch.seg_offsets.as_ptr(),
+                seg_offsets.as_ptr(),
                 event_ptr,
                 excl_ptr,
-                batch.queries.as_ptr(),
+                queries.as_ptr(),
                 out_sat.as_mut_ptr(),
                 out_scanned.as_mut_ptr(),
+                &mut raw_timings,
             )
         };
         if status == CRV_CUDA_OK {
-            Ok(out_sat
-                .into_iter()
-                .zip(out_scanned)
-                .map(|(s, sc)| (s != 0, sc != 0))
-                .collect())
+            Ok((
+                out_sat
+                    .into_iter()
+                    .zip(out_scanned)
+                    .map(|(s, sc)| (s != 0, sc != 0))
+                    .collect(),
+                raw_timings_to_opt(raw_timings),
+            ))
         } else {
             Err(status_to_fallback(status))
         }

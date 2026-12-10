@@ -11,6 +11,7 @@ pub const FLAG_ETA: u8 = 0b0000_0010;
 pub enum CudaInputError {
     MismatchedLengths,
     MalformedInterval,
+    MalformedRational(&'static str),
     NonMonotoneTimestamp { segment: usize, index: usize },
     InvalidCsrLayout(&'static str),
     InvalidHellyQuery(&'static str),
@@ -406,11 +407,11 @@ impl HellyMonoidGpu {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HellyWindowQueryGpu {
-    pub seg_id: u32,
-    pub lo_idx: u32,
-    pub stop_idx: u32,
-    pub query_guard_ok: u8,
-    pub _pad: [u8; 3],
+    seg_id: u32,
+    lo_idx: u32,
+    stop_idx: u32,
+    query_guard_ok: u8,
+    _pad: [u8; 3],
 }
 
 impl HellyWindowQueryGpu {
@@ -424,15 +425,85 @@ impl HellyWindowQueryGpu {
             _pad: [0; 3],
         }
     }
+
+    pub fn try_from_raw(
+        seg_id: u32,
+        lo_idx: u32,
+        stop_idx: u32,
+        query_guard_ok: u8,
+    ) -> Result<Self, CudaInputError> {
+        if query_guard_ok > 1 {
+            return Err(CudaInputError::InvalidHellyQuery(
+                "HellyWindowQueryGpu query_guard_ok must be 0 or 1",
+            ));
+        }
+        Ok(Self::new(seg_id, lo_idx, stop_idx, query_guard_ok != 0))
+    }
+
+    #[inline]
+    pub const fn seg_id(self) -> u32 {
+        self.seg_id
+    }
+
+    #[inline]
+    pub const fn lo_idx(self) -> u32 {
+        self.lo_idx
+    }
+
+    #[inline]
+    pub const fn stop_idx(self) -> u32 {
+        self.stop_idx
+    }
+
+    #[inline]
+    pub const fn is_query_guard_ok(self) -> bool {
+        self.query_guard_ok != 0
+    }
+
+    #[inline]
+    pub const fn query_guard_ok_u8(self) -> u8 {
+        self.query_guard_ok
+    }
+
+    #[inline]
+    pub const fn empty_window_sat(self) -> u8 {
+        self.query_guard_ok
+    }
 }
 
 /// Sorted exclusion record `(seg_id, val, event_idx)` for $O(\log |E|)$ closed-singleton probe.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExcludedEntryGpu {
-    pub val: I128Gpu,
-    pub seg_id: u32,
-    pub event_idx: u32,
+    val: I128Gpu,
+    seg_id: u32,
+    event_idx: u32,
+}
+
+impl ExcludedEntryGpu {
+    #[inline]
+    pub const fn new(val: I128Gpu, seg_id: u32, event_idx: u32) -> Self {
+        Self {
+            val,
+            seg_id,
+            event_idx,
+        }
+    }
+
+    #[inline]
+    pub const fn val(self) -> I128Gpu {
+        self.val
+    }
+
+    #[inline]
+    pub const fn seg_id(self) -> u32 {
+        self.seg_id
+    }
+
+    #[inline]
+    pub const fn event_idx(self) -> u32 {
+        self.event_idx
+    }
 }
 
 impl Ord for ExcludedEntryGpu {
@@ -465,15 +536,15 @@ pub struct CsrTraceBatch {
 }
 
 impl CsrTraceBatch {
-    pub fn try_new(
-        ts_lo: Vec<u64>,
-        ts_hi: Vec<i64>,
-        flags: Vec<u8>,
-        seg_offsets: Vec<u32>,
-        seg_ids: Vec<u32>,
-        orig_indices: Vec<u32>,
+    fn validate_parts(
+        ts_lo: &[u64],
+        ts_hi: &[i64],
+        flags: &[u8],
+        seg_offsets: &[u32],
+        seg_ids: &[u32],
+        orig_indices: &[u32],
         orig_len: usize,
-    ) -> Result<Self, CudaInputError> {
+    ) -> Result<(), CudaInputError> {
         if ts_lo.len() != orig_len
             || ts_hi.len() != orig_len
             || flags.len() != orig_len
@@ -511,6 +582,12 @@ impl CsrTraceBatch {
         }
 
         let num_segs = seg_offsets.len() - 1;
+        if u32::try_from(num_segs).is_err() {
+            return Err(CudaInputError::InvalidCsrLayout(
+                "num_segments exceeds u32::MAX",
+            ));
+        }
+        // Validate monotonicity and upper bound across all segments BEFORE any slice indexing.
         for s in 0..num_segs {
             let start = seg_offsets[s] as usize;
             let end = seg_offsets[s + 1] as usize;
@@ -519,6 +596,15 @@ impl CsrTraceBatch {
                     "seg_offsets must be non-decreasing",
                 ));
             }
+            if end > orig_len {
+                return Err(CudaInputError::InvalidCsrLayout(
+                    "seg_offsets exceeds orig_len",
+                ));
+            }
+        }
+        for s in 0..num_segs {
+            let start = seg_offsets[s] as usize;
+            let end = seg_offsets[s + 1] as usize;
             for idx in start..end {
                 if seg_ids[idx] as usize != s {
                     return Err(CudaInputError::InvalidCsrLayout(
@@ -545,7 +631,7 @@ impl CsrTraceBatch {
         }
 
         let mut seen = vec![false; orig_len];
-        for &orig in &orig_indices {
+        for &orig in orig_indices {
             let o = orig as usize;
             if o >= orig_len || seen[o] {
                 return Err(CudaInputError::InvalidCsrLayout(
@@ -554,7 +640,39 @@ impl CsrTraceBatch {
             }
             seen[o] = true;
         }
+        Ok(())
+    }
 
+    pub fn validate(&self) -> Result<(), CudaInputError> {
+        Self::validate_parts(
+            &self.ts_lo,
+            &self.ts_hi,
+            &self.flags,
+            &self.seg_offsets,
+            &self.seg_ids,
+            &self.orig_indices,
+            self.orig_len,
+        )
+    }
+
+    pub fn try_new(
+        ts_lo: Vec<u64>,
+        ts_hi: Vec<i64>,
+        flags: Vec<u8>,
+        seg_offsets: Vec<u32>,
+        seg_ids: Vec<u32>,
+        orig_indices: Vec<u32>,
+        orig_len: usize,
+    ) -> Result<Self, CudaInputError> {
+        Self::validate_parts(
+            &ts_lo,
+            &ts_hi,
+            &flags,
+            &seg_offsets,
+            &seg_ids,
+            &orig_indices,
+            orig_len,
+        )?;
         Ok(Self {
             ts_lo,
             ts_hi,
@@ -632,5 +750,43 @@ impl CsrTraceBatch {
     #[inline]
     pub fn eta_at(&self, idx: usize) -> bool {
         (self.flags[idx] & FLAG_ETA) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::{align_of, offset_of, size_of};
+
+    use super::*;
+
+    #[test]
+    fn helly_gpu_private_field_abi_layout_matches_c_header() {
+        assert_eq!(size_of::<HellyWindowQueryGpu>(), 16);
+        assert_eq!(align_of::<HellyWindowQueryGpu>(), 4);
+        assert_eq!(offset_of!(HellyWindowQueryGpu, seg_id), 0);
+        assert_eq!(offset_of!(HellyWindowQueryGpu, lo_idx), 4);
+        assert_eq!(offset_of!(HellyWindowQueryGpu, stop_idx), 8);
+        assert_eq!(offset_of!(HellyWindowQueryGpu, query_guard_ok), 12);
+        assert_eq!(offset_of!(HellyWindowQueryGpu, _pad), 13);
+
+        assert_eq!(size_of::<ExcludedEntryGpu>(), 24);
+        assert_eq!(align_of::<ExcludedEntryGpu>(), 8);
+        assert_eq!(offset_of!(ExcludedEntryGpu, val), 0);
+        assert_eq!(offset_of!(ExcludedEntryGpu, seg_id), 16);
+        assert_eq!(offset_of!(ExcludedEntryGpu, event_idx), 20);
+
+        assert_eq!(size_of::<HellyBoundGpu>(), 24);
+        assert_eq!(align_of::<HellyBoundGpu>(), 8);
+        assert_eq!(offset_of!(HellyBoundGpu, val), 0);
+        assert_eq!(offset_of!(HellyBoundGpu, present), 16);
+        assert_eq!(offset_of!(HellyBoundGpu, strict), 17);
+        assert_eq!(offset_of!(HellyBoundGpu, _pad), 18);
+
+        assert_eq!(size_of::<HellyMonoidGpu>(), 56);
+        assert_eq!(align_of::<HellyMonoidGpu>(), 8);
+        assert_eq!(offset_of!(HellyMonoidGpu, lo), 0);
+        assert_eq!(offset_of!(HellyMonoidGpu, hi), 24);
+        assert_eq!(offset_of!(HellyMonoidGpu, guard_ok), 48);
+        assert_eq!(offset_of!(HellyMonoidGpu, _pad), 49);
     }
 }

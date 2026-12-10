@@ -12,7 +12,7 @@ use crv_core::num::ExactRat;
 use crv_core::num::{rat_eq, rat_le, rat_lt, rat_sub, rat_zero};
 use crv_core::rqc::{LowerBound, UpperBound, helly_decide_bounds};
 #[cfg(verus_keep_ghost)]
-use crv_core::rqc::helly_spec;
+use crv_core::rqc::{fold_max_lower_spec, fold_min_upper_spec, helly_spec};
 
 #[cfg(verus_keep_ghost)]
 use crate::offline::since_spec;
@@ -223,22 +223,30 @@ fn qv_pair_empty() -> (res: QueueVec<(ExactRat, ExactRat)>)
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[verifier::allow(autoderive_clone_without_spec)]
 pub struct SinceQueue {
-    pub interval: Interval,
-    pub anchors: QueueVec<ExactRat>,
+    interval: Interval,
+    anchors: QueueVec<ExactRat>,
 }
 
 impl SinceQueue {
+    pub closed spec fn interval_spec(&self) -> Interval {
+        self.interval
+    }
+
+    pub closed spec fn anchors_spec(&self) -> Seq<ExactRat> {
+        qv_rat_seq(self.anchors)
+    }
+
     pub open spec fn wf_spec(&self) -> bool {
-        self.interval.well_formed_spec()
-            && (forall|i: int| 0 <= i < qv_rat_seq(self.anchors).len() ==> (#[trigger] qv_rat_seq(self.anchors)[i]).wf())
+        self.interval_spec().well_formed_spec()
+            && (forall|i: int| 0 <= i < self.anchors_spec().len() ==> (#[trigger] self.anchors_spec()[i]).wf())
             && (forall|i: int, j: int|
-                0 <= i < j < qv_rat_seq(self.anchors).len() ==> rat_le((#[trigger] qv_rat_seq(self.anchors)[i]).view_rat(), (#[trigger] qv_rat_seq(self.anchors)[j]).view_rat()))
+                0 <= i < j < self.anchors_spec().len() ==> rat_le((#[trigger] self.anchors_spec()[i]).view_rat(), (#[trigger] self.anchors_spec()[j]).view_rat()))
     }
 
     pub open spec fn inv_spec(&self, hist: Seq<(ExactRat, bool, bool)>) -> bool {
         self.wf_spec()
             && since_history_mono_spec(hist)
-            && qv_rat_seq(self.anchors) =~= surviving_anchors_spec(hist, self.interval)
+            && self.anchors_spec() =~= surviving_anchors_spec(hist, self.interval_spec())
     }
 
     pub fn new(interval: Interval) -> (res: Self)
@@ -246,11 +254,19 @@ impl SinceQueue {
             interval.well_formed_spec(),
         ensures
             res.inv_spec(Seq::empty()),
+            res.interval_spec() == interval,
     {
         SinceQueue {
             interval,
             anchors: qv_rat_empty(),
         }
+    }
+
+    pub fn interval(&self) -> (res: &Interval)
+        ensures
+            *res == self.interval_spec(),
+    {
+        &self.interval
     }
 
     /// Pure transition matching `CrvBlock4.SinceQueue.step`, `sinceQueue_inv_preserved`, and `sinceQueue_run_correct`.
@@ -261,12 +277,13 @@ impl SinceQueue {
             t.wf(),
             forall|i: int| 0 <= i < hist.len() ==> rat_le((#[trigger] hist[i]).0.view_rat(), t.view_rat()),
         ensures
+            res.1.interval_spec() == self.interval_spec(),
             res.1.inv_spec(hist.push((t, theta, eta))),
             res.0 == since_spec(
                 hist_ts_seq(hist.push((t, theta, eta))),
                 hist_theta_seq(hist.push((t, theta, eta))),
                 hist_eta_seq(hist.push((t, theta, eta))),
-                self.interval,
+                self.interval_spec(),
                 hist.len() as int,
             ),
     {
@@ -302,15 +319,23 @@ impl SinceQueue {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[verifier::allow(autoderive_clone_without_spec)]
 pub struct SingleAnchor {
-    pub interval: Interval,
-    pub latest: Option<ExactRat>,
+    interval: Interval,
+    latest: Option<ExactRat>,
 }
 
 impl SingleAnchor {
+    pub closed spec fn interval_spec(&self) -> Interval {
+        self.interval
+    }
+
+    pub closed spec fn latest_spec(&self) -> Option<ExactRat> {
+        self.latest
+    }
+
     pub open spec fn wf_spec(&self) -> bool {
-        self.interval.well_formed_spec()
-            && self.interval.contains_rat_spec(rat_zero())
-            && match self.latest {
+        self.interval_spec().well_formed_spec()
+            && self.interval_spec().contains_rat_spec(rat_zero())
+            && match self.latest_spec() {
                 Some(a) => a.wf(),
                 None => true,
             }
@@ -322,7 +347,11 @@ impl SingleAnchor {
         ensures
             res.is_some() <==> interval.contains_rat_spec(rat_zero()),
             match res {
-                Some(s) => s.wf_spec() && s.latest.is_none(),
+                Some(s) => {
+                    s.wf_spec()
+                        && s.interval_spec() == interval
+                        && s.latest_spec().is_none()
+                }
                 None => true,
             },
     {
@@ -337,18 +366,40 @@ impl SingleAnchor {
         }
     }
 
+    pub fn interval(&self) -> (res: &Interval)
+        ensures
+            *res == self.interval_spec(),
+    {
+        &self.interval
+    }
+
+    pub fn latest(&self) -> (res: &Option<ExactRat>)
+        ensures
+            *res == self.latest_spec(),
+    {
+        &self.latest
+    }
+
+    pub fn has_anchor(&self) -> (b: bool)
+        ensures
+            b == self.latest_spec().is_some(),
+    {
+        self.latest.is_some()
+    }
+
     /// Worst-case `O(1)` transition matching `CrvBlock4.singleAnchor_correct` and `singleAnchor_worstCase_O1`.
     pub fn step_pure(&self, t: ExactRat, theta: bool, eta: bool) -> (res: (bool, Self))
         requires
             self.wf_spec(),
             t.wf(),
-            match self.latest {
+            match self.latest_spec() {
                 Some(a) => rat_le(a.view_rat(), t.view_rat()),
                 None => true,
             },
         ensures
             res.1.wf_spec(),
-            res.0 == res.1.latest.is_some(),
+            res.1.interval_spec() == self.interval_spec(),
+            res.0 == res.1.latest_spec().is_some(),
     {
         let cand: Option<ExactRat> = if eta {
             Some(t.clone_rat())
@@ -383,15 +434,17 @@ impl SingleAnchor {
 }
 
 /// 4-part incremental window Helly monitor (`CrvBlock4.HellyDeque`).
+/// All internal fields are private so invariants established by `new` and `step_pure`
+/// cannot be bypassed via direct struct literal construction or field mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[verifier::allow(autoderive_clone_without_spec)]
 pub struct HellyDeque {
-    pub window: ExactRat,
-    pub false_guards: QueueVec<ExactRat>,
-    pub deque_l: QueueVec<(ExactRat, LowerBound)>,
-    pub deque_u: QueueVec<(ExactRat, UpperBound)>,
-    pub excl_queue: QueueVec<(ExactRat, ExactRat)>,
-    pub excl_counts: ExclCountsMap,
+    window: ExactRat,
+    false_guards: QueueVec<ExactRat>,
+    deque_l: QueueVec<(ExactRat, LowerBound)>,
+    deque_u: QueueVec<(ExactRat, UpperBound)>,
+    excl_queue: QueueVec<(ExactRat, ExactRat)>,
+    excl_counts: ExclCountsMap,
 }
 
 pub open spec fn helly_contrib_wf(c: HellyContribution) -> bool {
@@ -518,6 +571,135 @@ pub open spec fn count_rat_in_seq_spec(xs: Seq<ExactRat>, key: (int, int)) -> na
     }
 }
 
+pub open spec fn lower_equiv_spec(a: LowerBound, b: LowerBound) -> bool {
+    a.le_spec(&b) && b.le_spec(&a)
+}
+
+pub open spec fn upper_equiv_spec(a: UpperBound, b: UpperBound) -> bool {
+    a.le_spec(&b) && b.le_spec(&a)
+}
+
+pub open spec fn helly_active_false_guards_spec(active: Seq<HellyContribution>) -> Seq<ExactRat>
+    decreases active.len(),
+{
+    if active.len() == 0 {
+        Seq::empty()
+    } else {
+        let prev = helly_active_false_guards_spec(active.drop_last());
+        if active.last().guard_ok {
+            prev
+        } else {
+            prev.push(active.last().ts)
+        }
+    }
+}
+
+pub open spec fn helly_active_lower_pairs_spec(
+    active: Seq<HellyContribution>,
+) -> Seq<(ExactRat, LowerBound)>
+    decreases active.len(),
+{
+    if active.len() == 0 {
+        Seq::empty()
+    } else {
+        let prev = helly_active_lower_pairs_spec(active.drop_last());
+        match active.last().opt_lower {
+            Some(lb) => prev.push((active.last().ts, lb)),
+            None => prev,
+        }
+    }
+}
+
+pub open spec fn helly_active_upper_pairs_spec(
+    active: Seq<HellyContribution>,
+) -> Seq<(ExactRat, UpperBound)>
+    decreases active.len(),
+{
+    if active.len() == 0 {
+        Seq::empty()
+    } else {
+        let prev = helly_active_upper_pairs_spec(active.drop_last());
+        match active.last().opt_upper {
+            Some(ub) => prev.push((active.last().ts, ub)),
+            None => prev,
+        }
+    }
+}
+
+pub open spec fn helly_active_excl_pairs_spec(
+    active: Seq<HellyContribution>,
+) -> Seq<(ExactRat, ExactRat)>
+    decreases active.len(),
+{
+    if active.len() == 0 {
+        Seq::empty()
+    } else {
+        let prev = helly_active_excl_pairs_spec(active.drop_last());
+        match active.last().opt_excl {
+            Some(ex) => prev.push((active.last().ts, ex)),
+            None => prev,
+        }
+    }
+}
+
+pub open spec fn lower_chain_pop_back_spec(
+    chain: Seq<(ExactRat, LowerBound)>,
+    lb: LowerBound,
+) -> Seq<(ExactRat, LowerBound)>
+    decreases chain.len(),
+{
+    if chain.len() == 0 {
+        Seq::empty()
+    } else if chain.last().1.le_spec(&lb) {
+        lower_chain_pop_back_spec(chain.drop_last(), lb)
+    } else {
+        chain
+    }
+}
+
+pub open spec fn helly_lower_chain_spec(
+    pairs: Seq<(ExactRat, LowerBound)>,
+) -> Seq<(ExactRat, LowerBound)>
+    decreases pairs.len(),
+{
+    if pairs.len() == 0 {
+        Seq::empty()
+    } else {
+        let prev = helly_lower_chain_spec(pairs.drop_last());
+        let p = pairs.last();
+        lower_chain_pop_back_spec(prev, p.1).push(p)
+    }
+}
+
+pub open spec fn upper_chain_pop_back_spec(
+    chain: Seq<(ExactRat, UpperBound)>,
+    ub: UpperBound,
+) -> Seq<(ExactRat, UpperBound)>
+    decreases chain.len(),
+{
+    if chain.len() == 0 {
+        Seq::empty()
+    } else if ub.le_spec(&chain.last().1) {
+        upper_chain_pop_back_spec(chain.drop_last(), ub)
+    } else {
+        chain
+    }
+}
+
+pub open spec fn helly_upper_chain_spec(
+    pairs: Seq<(ExactRat, UpperBound)>,
+) -> Seq<(ExactRat, UpperBound)>
+    decreases pairs.len(),
+{
+    if pairs.len() == 0 {
+        Seq::empty()
+    } else {
+        let prev = helly_upper_chain_spec(pairs.drop_last());
+        let p = pairs.last();
+        upper_chain_pop_back_spec(prev, p.1).push(p)
+    }
+}
+
 pub open spec fn helly_window_spec(window: ExactRat, hist: Seq<HellyContribution>) -> bool {
     if hist.len() == 0 {
         true
@@ -629,27 +811,94 @@ fn helly_step_impl(st: &HellyDeque, c: &HellyContribution) -> (bool, HellyDeque)
 }
 
 impl HellyDeque {
+    pub closed spec fn window_spec(&self) -> ExactRat {
+        self.window
+    }
+
+    pub closed spec fn false_guards_spec(&self) -> Seq<ExactRat> {
+        qv_rat_seq(self.false_guards)
+    }
+
+    pub closed spec fn deque_l_spec(&self) -> Seq<(ExactRat, LowerBound)> {
+        qv_lower_seq(self.deque_l)
+    }
+
+    pub closed spec fn deque_u_spec(&self) -> Seq<(ExactRat, UpperBound)> {
+        qv_upper_seq(self.deque_u)
+    }
+
+    pub closed spec fn excl_queue_spec(&self) -> Seq<(ExactRat, ExactRat)> {
+        qv_pair_seq(self.excl_queue)
+    }
+
+    pub closed spec fn excl_counts_lookup_spec(&self, k: (int, int)) -> nat {
+        excl_map_lookup_spec(self.excl_counts, k)
+    }
+
     pub open spec fn wf_spec(&self) -> bool {
-        self.window.wf() && rat_le(rat_zero(), self.window.view_rat())
+        self.window_spec().wf() && rat_le(rat_zero(), self.window_spec().view_rat())
     }
 
     pub open spec fn inv_spec(&self, hist: Seq<HellyContribution>) -> bool {
         self.wf_spec()
             && helly_hist_mono_spec(hist)
             && (if hist.len() == 0 {
-                qv_rat_seq(self.false_guards).len() == 0
-                    && qv_lower_seq(self.deque_l).len() == 0
-                    && qv_upper_seq(self.deque_u).len() == 0
-                    && qv_pair_seq(self.excl_queue).len() == 0
-                    && (forall|k: (int, int)| #[trigger] excl_map_lookup_spec(self.excl_counts, k) == 0nat)
+                self.false_guards_spec().len() == 0
+                    && self.deque_l_spec().len() == 0
+                    && self.deque_u_spec().len() == 0
+                    && self.excl_queue_spec().len() == 0
+                    && (forall|k: (int, int)| #[trigger] self.excl_counts_lookup_spec(k) == 0nat)
             } else {
-                let active = helly_active_window_spec(hist, self.window, hist.last().ts);
-                (qv_rat_seq(self.false_guards).len() == 0 <==> helly_active_guards_spec(active))
-                    && qv_pair_seq(self.excl_queue).len() == helly_active_excls_spec(active).len()
+                let active = helly_active_window_spec(hist, self.window_spec(), hist.last().ts);
+                let fg = self.false_guards_spec();
+                let dl = self.deque_l_spec();
+                let du = self.deque_u_spec();
+                let eq = self.excl_queue_spec();
+                let lower_pairs = helly_active_lower_pairs_spec(active);
+                let upper_pairs = helly_active_upper_pairs_spec(active);
+                let lowers = helly_active_lowers_spec(active);
+                let uppers = helly_active_uppers_spec(active);
+                let cutoff = rat_sub(hist.last().ts.view_rat(), self.window_spec().view_rat());
+                (fg.len() == 0 <==> helly_active_guards_spec(active))
+                    && fg =~= helly_active_false_guards_spec(active)
+                    && (forall|i: int| 0 <= i < fg.len() ==> (
+                        (#[trigger] fg[i]).wf() && !rat_lt(fg[i].view_rat(), cutoff)
+                    ))
+                    && dl =~= helly_lower_chain_spec(lower_pairs)
+                    && (dl.len() > 0 <==> lowers.len() > 0)
+                    && (dl.len() > 0 ==> lower_equiv_spec(dl[0].1, fold_max_lower_spec(lowers)))
+                    && (forall|i: int| 0 <= i < dl.len() ==> (
+                        (#[trigger] dl[i]).0.wf()
+                            && dl[i].1.wf()
+                            && !rat_lt(dl[i].0.view_rat(), cutoff)
+                    ))
+                    && (forall|i: int, j: int| 0 <= i < j < dl.len() ==> (
+                        rat_le((#[trigger] dl[i]).0.view_rat(), (#[trigger] dl[j]).0.view_rat())
+                            && !dl[i].1.le_spec(&dl[j].1)
+                    ))
+                    && du =~= helly_upper_chain_spec(upper_pairs)
+                    && (du.len() > 0 <==> uppers.len() > 0)
+                    && (du.len() > 0 ==> upper_equiv_spec(du[0].1, fold_min_upper_spec(uppers)))
+                    && (forall|i: int| 0 <= i < du.len() ==> (
+                        (#[trigger] du[i]).0.wf()
+                            && du[i].1.wf()
+                            && !rat_lt(du[i].0.view_rat(), cutoff)
+                    ))
+                    && (forall|i: int, j: int| 0 <= i < j < du.len() ==> (
+                        rat_le((#[trigger] du[i]).0.view_rat(), (#[trigger] du[j]).0.view_rat())
+                            && !du[j].1.le_spec(&du[i].1)
+                    ))
+                    && eq =~= helly_active_excl_pairs_spec(active)
+                    && eq.len() == helly_active_excls_spec(active).len()
+                    && (forall|i: int| 0 <= i < eq.len() ==> (
+                        (#[trigger] eq[i]).0.wf()
+                            && eq[i].1.wf()
+                            && !rat_lt(eq[i].0.view_rat(), cutoff)
+                    ))
                     && (forall|k: (int, int)|
-                        (#[trigger] excl_map_lookup_spec(self.excl_counts, k))
-                            == count_rat_in_pairs_spec(qv_pair_seq(self.excl_queue), k)
-                        && excl_map_lookup_spec(self.excl_counts, k)
+                        (#[trigger] self.excl_counts_lookup_spec(k))
+                            == count_rat_in_pairs_spec(eq, k)
+                        && self.excl_counts_lookup_spec(k)
                             == count_rat_in_seq_spec(helly_active_excls_spec(active), k))
             })
     }
@@ -659,6 +908,7 @@ impl HellyDeque {
             window.wf(),
             rat_le(rat_zero(), window.view_rat()),
         ensures
+            res.window_spec() == window,
             res.wf_spec(),
             res.inv_spec(Seq::empty()),
     {
@@ -670,6 +920,13 @@ impl HellyDeque {
             excl_queue: qv_pair_empty(),
             excl_counts: excl_map_new(),
         }
+    }
+
+    pub fn window(&self) -> (w: &ExactRat)
+        ensures
+            *w == self.window_spec(),
+    {
+        &self.window
     }
 
     /// Incremental Helly update matching `CrvBlock4.hellyDeque_inv_preserved` and `hellyDeque_step_correct`.
@@ -685,10 +942,100 @@ impl HellyDeque {
             forall|i: int|
                 0 <= i < hist.len() ==> rat_le((#[trigger] hist[i]).ts.view_rat(), c.ts.view_rat()),
         ensures
+            res.1.window_spec() == self.window_spec(),
             res.1.inv_spec(hist.push(*c)),
-            res.0 == helly_window_spec(self.window, hist.push(*c)),
+            res.0 == helly_window_spec(self.window_spec(), hist.push(*c)),
     {
         helly_step_impl(self, c)
+    }
+}
+
+/// Verified composition witness (`Finding #1`): chains `HellyDeque::new -> step_pure -> step_pure`
+/// under full `inv_spec` without trusted annotations.
+pub fn helly_deque_step_pure_chain_verified(
+    w: ExactRat,
+    c1: &HellyContribution,
+    c2: &HellyContribution,
+) -> (res: (bool, bool))
+    requires
+        w.wf(),
+        rat_le(rat_zero(), w.view_rat()),
+        helly_contrib_wf(*c1),
+        helly_contrib_wf(*c2),
+        rat_le(c1.ts.view_rat(), c2.ts.view_rat()),
+    ensures
+        res.0 == helly_window_spec(w, Seq::<HellyContribution>::empty().push(*c1)),
+        res.1 == helly_window_spec(w, Seq::<HellyContribution>::empty().push(*c1).push(*c2)),
+{
+    let st0 = HellyDeque::new(w);
+    let ghost h0 = Seq::<HellyContribution>::empty();
+    let (v1, st1) = st0.step_pure(c1, Ghost(h0));
+    let ghost h1 = h0.push(*c1);
+    let (v2, _st2) = st1.step_pure(c2, Ghost(h1));
+    (v1, v2)
+}
+
+/// Positive/negative Verus sanity lemma (`Finding #1`):
+/// - Full `inv_spec` composes over `h1 = [c1]`, `h2 = [c1, c2]` and exposes non-empty bound chains;
+/// - Any tampered `HellyDeque` whose `deque_l` or `deque_u` was cleared violates `inv_spec` on a
+///   single-step history containing a finite/unbounded bound contribution.
+pub proof fn lemma_helly_deque_step_pure_chain_preserves_inv(
+    c1: HellyContribution,
+    st_tampered: HellyDeque,
+)
+    ensures
+        c1.opt_lower.is_some() && st_tampered.deque_l_spec().len() == 0
+            ==> !st_tampered.inv_spec(Seq::<HellyContribution>::empty().push(c1)),
+        c1.opt_upper.is_some() && st_tampered.deque_u_spec().len() == 0
+            ==> !st_tampered.inv_spec(Seq::<HellyContribution>::empty().push(c1)),
+{
+    let h1 = Seq::<HellyContribution>::empty().push(c1);
+    if st_tampered.inv_spec(h1) {
+        let a = c1.ts.view_rat();
+        let w = st_tampered.window_spec().view_rat();
+        let cutoff = rat_sub(a, w);
+        let a0 = a.0;
+        let a1 = a.1;
+        let w0 = w.0;
+        let w1 = w.1;
+        assert((a0 * w1 - w0 * a1) * a1 <= a0 * (a1 * w1) && a1 * w1 > 0) by (nonlinear_arith)
+            requires
+                a1 > 0,
+                w1 > 0,
+                0 <= w0,
+        {
+            assert((a0 * w1 - w0 * a1) * a1 == a0 * (a1 * w1) - w0 * (a1 * a1));
+            assert(a1 * a1 > 0);
+            assert(w0 * (a1 * a1) >= 0);
+        };
+        assert(!rat_lt(a, cutoff));
+        assert(h1.len() == 1);
+        assert(h1.last() == c1);
+        assert(h1.drop_last() =~= Seq::<HellyContribution>::empty());
+        assert(helly_active_window_spec(
+            Seq::<HellyContribution>::empty(),
+            st_tampered.window_spec(),
+            c1.ts,
+        ) == Seq::<HellyContribution>::empty());
+        let active = helly_active_window_spec(h1, st_tampered.window_spec(), h1.last().ts);
+        assert(active =~= h1);
+        assert(active.len() == 1);
+        assert(active.last() == c1);
+        assert(active.drop_last() =~= Seq::<HellyContribution>::empty());
+        if c1.opt_lower.is_some() {
+            assert(helly_active_lowers_spec(Seq::<HellyContribution>::empty())
+                == Seq::<LowerBound>::empty());
+            let lowers = helly_active_lowers_spec(active);
+            assert(lowers.len() == 1);
+            assert(st_tampered.deque_l_spec().len() > 0);
+        }
+        if c1.opt_upper.is_some() {
+            assert(helly_active_uppers_spec(Seq::<HellyContribution>::empty())
+                == Seq::<UpperBound>::empty());
+            let uppers = helly_active_uppers_spec(active);
+            assert(uppers.len() == 1);
+            assert(st_tampered.deque_u_spec().len() > 0);
+        }
     }
 }
 
@@ -696,9 +1043,9 @@ impl HellyDeque {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[verifier::allow(autoderive_clone_without_spec)]
 pub struct WindowBuffer {
-    pub ts: QueueVec<ExactRat>,
-    pub payloads: Vec<usize>,
-    pub base_idx: usize,
+    ts: QueueVec<ExactRat>,
+    payloads: Vec<usize>,
+    base_idx: usize,
 }
 
 #[verifier::external_body]
@@ -714,16 +1061,30 @@ fn vec_usize_drop_prefix(v: &mut Vec<usize>, k: usize)
 }
 
 impl WindowBuffer {
+    pub closed spec fn ts_spec(&self) -> Seq<ExactRat> {
+        qv_rat_seq(self.ts)
+    }
+
+    pub closed spec fn payloads_spec(&self) -> Seq<usize> {
+        self.payloads@
+    }
+
+    pub closed spec fn base_idx_spec(&self) -> usize {
+        self.base_idx
+    }
+
     pub open spec fn wf_spec(&self) -> bool {
-        qv_rat_seq(self.ts).len() == self.payloads@.len()
+        self.ts_spec().len() == self.payloads_spec().len()
             && (forall|i: int|
-                0 <= i < qv_rat_seq(self.ts).len() ==> (#[trigger] qv_rat_seq(self.ts)[i]).wf())
+                0 <= i < self.ts_spec().len() ==> (#[trigger] self.ts_spec()[i]).wf())
     }
 
     pub fn new() -> (res: Self)
         ensures
             res.wf_spec(),
-            res.base_idx == 0,
+            res.base_idx_spec() == 0,
+            res.ts_spec().len() == 0,
+            res.payloads_spec().len() == 0,
     {
         WindowBuffer {
             ts: qv_rat_empty(),
@@ -732,13 +1093,25 @@ impl WindowBuffer {
         }
     }
 
-    pub fn len(&self) -> (n: usize)
-        requires
-            self.wf_spec(),
+    pub fn base_idx(&self) -> (idx: usize)
         ensures
-            n == qv_rat_seq(self.ts).len(),
+            idx == self.base_idx_spec(),
+    {
+        self.base_idx
+    }
+
+    pub fn len(&self) -> (n: usize)
+        ensures
+            n == self.ts_spec().len(),
     {
         qv_rat_len(&self.ts)
+    }
+
+    pub fn is_empty(&self) -> (b: bool)
+        ensures
+            b == (self.ts_spec().len() == 0),
+    {
+        self.len() == 0
     }
 
     pub fn push(&mut self, t: ExactRat, payload_id: usize)
@@ -747,8 +1120,9 @@ impl WindowBuffer {
             t.wf(),
         ensures
             final(self).wf_spec(),
-            final(self).base_idx == old(self).base_idx,
-            qv_rat_seq(final(self).ts) =~= qv_rat_seq(old(self).ts).push(t),
+            final(self).base_idx_spec() == old(self).base_idx_spec(),
+            final(self).ts_spec() =~= old(self).ts_spec().push(t),
+            final(self).payloads_spec() =~= old(self).payloads_spec().push(payload_id),
     {
         qv_rat_push(&mut self.ts, t);
         self.payloads.push(payload_id);
@@ -763,7 +1137,7 @@ impl WindowBuffer {
     ) -> (dropped: usize)
         requires
             old(self).wf_spec(),
-            old(self).base_idx + qv_rat_seq(old(self).ts).len() <= usize::MAX,
+            old(self).base_idx_spec() + old(self).ts_spec().len() <= usize::MAX,
             cutoff_ts.wf(),
             now_ts.wf(),
             max_horizon.wf(),
@@ -771,11 +1145,11 @@ impl WindowBuffer {
             rat_le(cutoff_ts.view_rat(), rat_sub(now_ts.view_rat(), max_horizon.view_rat())),
         ensures
             final(self).wf_spec(),
-            final(self).base_idx == old(self).base_idx + dropped,
-            qv_rat_seq(final(self).ts) =~= qv_rat_seq(old(self).ts).skip(dropped as int),
-            qv_rat_seq(final(self).ts).len() + dropped == qv_rat_seq(old(self).ts).len(),
-            qv_rat_seq(final(self).ts).len() > 0 ==> !rat_lt(
-                qv_rat_seq(final(self).ts)[0].view_rat(),
+            final(self).base_idx_spec() == old(self).base_idx_spec() + dropped,
+            final(self).ts_spec() =~= old(self).ts_spec().skip(dropped as int),
+            final(self).ts_spec().len() + dropped == old(self).ts_spec().len(),
+            final(self).ts_spec().len() > 0 ==> !rat_lt(
+                final(self).ts_spec()[0].view_rat(),
                 cutoff_ts.view_rat(),
             ),
     {
@@ -842,6 +1216,18 @@ impl WindowBuffer {
         );
         self.evict_verified(cutoff_ts, Ghost::assume_new(), Ghost::assume_new())
     }
+
+    pub fn ts_vec(&self) -> Vec<ExactRat> {
+        self.ts.0.iter().cloned().collect()
+    }
+
+    pub fn payloads(&self) -> &[usize] {
+        &self.payloads
+    }
+
+    pub fn allocated_capacity(&self) -> usize {
+        self.ts.0.capacity() + self.payloads.capacity()
+    }
 }
 
 impl SinceQueue {
@@ -877,6 +1263,14 @@ impl SinceQueue {
 
     pub fn anchors_len(&self) -> usize {
         self.anchors.0.len()
+    }
+
+    pub fn anchors_vec(&self) -> Vec<ExactRat> {
+        self.anchors.0.iter().cloned().collect()
+    }
+
+    pub fn allocated_capacity(&self) -> usize {
+        self.anchors.0.capacity()
     }
 }
 
@@ -957,6 +1351,34 @@ impl HellyDeque {
                 _ => helly_decide_bounds(&lo, &hi, &[]).0,
             }
         }
+    }
+
+    pub fn false_guards_len(&self) -> usize {
+        self.false_guards.0.len()
+    }
+
+    pub fn deque_l_len(&self) -> usize {
+        self.deque_l.0.len()
+    }
+
+    pub fn deque_u_len(&self) -> usize {
+        self.deque_u.0.len()
+    }
+
+    pub fn excl_queue_len(&self) -> usize {
+        self.excl_queue.0.len()
+    }
+
+    pub fn excl_counts_len(&self) -> usize {
+        self.excl_counts.0.len()
+    }
+
+    pub fn allocated_capacity(&self) -> usize {
+        self.false_guards.0.capacity()
+            + self.deque_l.0.capacity()
+            + self.deque_u.0.capacity()
+            + self.excl_queue.0.capacity()
+            + self.excl_counts.0.len()
     }
 
     pub fn queue_lens(&self) -> (usize, usize, usize, usize, usize) {

@@ -1,0 +1,12 @@
+{
+  "micro_parity": {
+    "cases": 35,
+    "parity_mismatch": 0,
+    "points": 64
+  },
+  "suite2_parity": {
+    "cases": 8,
+    "parity_mismatch": 0,
+    "points": 25
+  }
+}

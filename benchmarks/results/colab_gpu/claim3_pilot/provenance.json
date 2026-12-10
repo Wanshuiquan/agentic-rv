@@ -1,0 +1,158 @@
+{
+  "timestamp_utc": "2026-12-10T08:44:29Z",
+  "git_commit": "f73f73ce67fd897fee4fe167c7a2e434a2396e46",
+  "git_dirty": true,
+  "source_tree_sha256": "d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471",
+  "source_file_count": 111,
+  "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "verus_version": "not-found",
+  "lean_toolchain": "unknown",
+  "z3_version": "Z3 version 4.8.12 - 64 bit",
+  "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+  "cpu_logical_cores": 2,
+  "host_ram_kib": 13286924,
+  "gpu_device": "Tesla T4, 580.82.07",
+  "rayon_num_threads_env": "unset (per-run pool)",
+  "prng_seed": 20261205,
+  "profile": "pilot",
+  "cli_invocations": [
+    "crv check-policy --policy <path> --json",
+    "crv eval-core --policy <path> --trace <path> [--trace <path>...] --json",
+    "crv eval-temporal --trace <path> --op <since|until> --interval <json> --mode <merge|bsearch|since-queue|single-anchor|cuda-sim-bsearch|cuda-sim-merge> --json",
+    "crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] --json",
+    "/content/work/crv-rust/target/release/crv-bench claim3 --repo-root /content/work --profile pilot --out-dir /content/results/claim3_pilot"
+  ],
+  "source_tree_file_count": 111,
+  "artifacts": {
+    "claim3_bitwidth.csv": {
+      "status": "executed",
+      "mtime_utc": "2026-12-10T08:48:14Z",
+      "bytes": 5024,
+      "inline_provenance": {
+        "timestamp_utc": "2026-12-10T08:44:29Z",
+        "git_commit": "f73f73ce67fd897fee4fe167c7a2e434a2396e46",
+        "git_dirty": true,
+        "source_tree_sha256": "d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471",
+        "source_file_count": 111,
+        "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "verus_version": "not-found",
+        "lean_toolchain": "unknown",
+        "z3_version": "Z3 version 4.8.12 - 64 bit",
+        "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+        "cpu_logical_cores": 2,
+        "host_ram_kib": 13286924,
+        "gpu_device": "Tesla T4, 580.82.07",
+        "rayon_num_threads_env": "unset (per-run pool)",
+        "prng_seed": 20261205,
+        "profile": "pilot",
+        "cli_invocations": [
+          "crv check-policy --policy <path> --json",
+          "crv eval-core --policy <path> --trace <path> [--trace <path>...] --json",
+          "crv eval-temporal --trace <path> --op <since|until> --interval <json> --mode <merge|bsearch|since-queue|single-anchor|cuda-sim-bsearch|cuda-sim-merge> --json",
+          "crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] --json",
+          "/content/work/crv-rust/target/release/crv-bench claim3 --repo-root /content/work --profile pilot --out-dir /content/results/claim3_pilot"
+        ]
+      }
+    },
+    "claim3_helly_batch.csv": {
+      "status": "executed",
+      "mtime_utc": "2026-12-10T08:48:14Z",
+      "bytes": 2447,
+      "inline_provenance": {
+        "timestamp_utc": "2026-12-10T08:44:29Z",
+        "git_commit": "f73f73ce67fd897fee4fe167c7a2e434a2396e46",
+        "git_dirty": true,
+        "source_tree_sha256": "d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471",
+        "source_file_count": 111,
+        "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "verus_version": "not-found",
+        "lean_toolchain": "unknown",
+        "z3_version": "Z3 version 4.8.12 - 64 bit",
+        "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+        "cpu_logical_cores": 2,
+        "host_ram_kib": 13286924,
+        "gpu_device": "Tesla T4, 580.82.07",
+        "rayon_num_threads_env": "unset (per-run pool)",
+        "prng_seed": 20261205,
+        "profile": "pilot",
+        "cli_invocations": [
+          "crv check-policy --policy <path> --json",
+          "crv eval-core --policy <path> --trace <path> [--trace <path>...] --json",
+          "crv eval-temporal --trace <path> --op <since|until> --interval <json> --mode <merge|bsearch|since-queue|single-anchor|cuda-sim-bsearch|cuda-sim-merge> --json",
+          "crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] --json",
+          "/content/work/crv-rust/target/release/crv-bench claim3 --repo-root /content/work --profile pilot --out-dir /content/results/claim3_pilot"
+        ]
+      }
+    },
+    "claim3_partitioned_csr.csv": {
+      "status": "executed",
+      "mtime_utc": "2026-12-10T08:48:14Z",
+      "bytes": 7562,
+      "inline_provenance": {
+        "timestamp_utc": "2026-12-10T08:44:29Z",
+        "git_commit": "f73f73ce67fd897fee4fe167c7a2e434a2396e46",
+        "git_dirty": true,
+        "source_tree_sha256": "d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471",
+        "source_file_count": 111,
+        "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "verus_version": "not-found",
+        "lean_toolchain": "unknown",
+        "z3_version": "Z3 version 4.8.12 - 64 bit",
+        "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+        "cpu_logical_cores": 2,
+        "host_ram_kib": 13286924,
+        "gpu_device": "Tesla T4, 580.82.07",
+        "rayon_num_threads_env": "unset (per-run pool)",
+        "prng_seed": 20261205,
+        "profile": "pilot",
+        "cli_invocations": [
+          "crv check-policy --policy <path> --json",
+          "crv eval-core --policy <path> --trace <path> [--trace <path>...] --json",
+          "crv eval-temporal --trace <path> --op <since|until> --interval <json> --mode <merge|bsearch|since-queue|single-anchor|cuda-sim-bsearch|cuda-sim-merge> --json",
+          "crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] --json",
+          "/content/work/crv-rust/target/release/crv-bench claim3 --repo-root /content/work --profile pilot --out-dir /content/results/claim3_pilot"
+        ]
+      }
+    },
+    "claim3_single_trace.csv": {
+      "status": "executed",
+      "mtime_utc": "2026-12-10T08:48:14Z",
+      "bytes": 9836,
+      "inline_provenance": {
+        "timestamp_utc": "2026-12-10T08:44:29Z",
+        "git_commit": "f73f73ce67fd897fee4fe167c7a2e434a2396e46",
+        "git_dirty": true,
+        "source_tree_sha256": "d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471",
+        "source_file_count": 111,
+        "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+        "verus_version": "not-found",
+        "lean_toolchain": "unknown",
+        "z3_version": "Z3 version 4.8.12 - 64 bit",
+        "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+        "cpu_logical_cores": 2,
+        "host_ram_kib": 13286924,
+        "gpu_device": "Tesla T4, 580.82.07",
+        "rayon_num_threads_env": "unset (per-run pool)",
+        "prng_seed": 20261205,
+        "profile": "pilot",
+        "cli_invocations": [
+          "crv check-policy --policy <path> --json",
+          "crv eval-core --policy <path> --trace <path> [--trace <path>...] --json",
+          "crv eval-temporal --trace <path> --op <since|until> --interval <json> --mode <merge|bsearch|since-queue|single-anchor|cuda-sim-bsearch|cuda-sim-merge> --json",
+          "crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] --json",
+          "/content/work/crv-rust/target/release/crv-bench claim3 --repo-root /content/work --profile pilot --out-dir /content/results/claim3_pilot"
+        ]
+      }
+    },
+    "claim3_summary.json": {
+      "status": "executed",
+      "mtime_utc": "2026-12-10T08:48:14Z",
+      "bytes": 101127
+    },
+    "REPORT.md": {
+      "status": "executed",
+      "mtime_utc": "2026-12-10T08:48:15Z",
+      "bytes": 8185
+    }
+  }
+}

@@ -8,6 +8,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+_BENCH_DIR = str(Path(__file__).resolve().parent)
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+from cargo_paths import json_loads_unique, resolve_cargo_target_dir
+
 
 def run_cmd(cmd, cwd: Path, env=None) -> None:
     print(f"+ {' '.join(cmd)}", flush=True)
@@ -15,7 +20,7 @@ def run_cmd(cmd, cwd: Path, env=None) -> None:
 
 
 def render_report(out_dir: Path) -> Path:
-    data = json.loads((out_dir / "dogwood_compare.json").read_text(encoding="utf-8"))
+    data = json_loads_unique((out_dir / "dogwood_compare.json").read_text(encoding="utf-8"))
     prov = data["provenance"]
 
     lines = []
@@ -27,6 +32,11 @@ def render_report(out_dir: Path) -> Path:
     lines.append("|---|---|")
     lines.append(f"| Timestamp (UTC) | `{prov['timestamp_utc']}` |")
     lines.append(f"| Repository Commit | `{prov['git_commit']}` (dirty: `{prov['git_dirty']}`) |")
+    if prov.get("source_tree_sha256"):
+        src_cnt = prov.get("source_file_count")
+        if src_cnt is None:
+            src_cnt = prov.get("source_tree_file_count", "?")
+        lines.append(f"| Source Tree SHA-256 | `{prov['source_tree_sha256']}` (`{src_cnt}` files) |")
     lines.append(f"| `dogwood-language` | `{data['dogwood_language_version']}` |")
     lines.append(
         f"| `dogwood-local-engine` | `{data['dogwood_local_engine_version']}` (`{data['dogwood_local_engine_git_rev']}`) |"
@@ -204,7 +214,7 @@ def main() -> int:
             env=env,
         )
 
-    bench_bin = crv_rust / "target" / "release" / "crv-bench"
+    bench_bin = resolve_cargo_target_dir(crv_rust, env) / "release" / "crv-bench"
     run_cmd(
         [
             str(bench_bin),

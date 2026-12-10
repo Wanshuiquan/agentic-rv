@@ -1,0 +1,116 @@
+{
+  "kind": "ex_r",
+  "inner": {
+    "kind": "conj",
+    "lhs": {
+      "kind": "neg",
+      "inner": {
+        "kind": "once",
+        "interval": {
+          "left": 0,
+          "right": 10,
+          "left_open": false,
+          "right_open": false
+        },
+        "inner": {
+          "kind": "ex_adom",
+          "inner": {
+            "kind": "ex_adom",
+            "inner": {
+              "kind": "conj",
+              "lhs": {
+                "kind": "rel",
+                "rel": "Q",
+                "args": [
+                  1,
+                  0
+                ]
+              },
+              "rhs": {
+                "kind": "neg",
+                "inner": {
+                  "kind": "conj",
+                  "lhs": {
+                    "kind": "atom",
+                    "op": "le",
+                    "lhs": {
+                      "kind": "sub",
+                      "lhs": {
+                        "kind": "var",
+                        "id": 2
+                      },
+                      "rhs": {
+                        "kind": "var",
+                        "id": 1
+                      }
+                    },
+                    "rhs": {
+                      "kind": "var",
+                      "id": 0
+                    }
+                  },
+                  "rhs": {
+                    "kind": "atom",
+                    "op": "le",
+                    "lhs": {
+                      "kind": "sub",
+                      "lhs": {
+                        "kind": "var",
+                        "id": 1
+                      },
+                      "rhs": {
+                        "kind": "var",
+                        "id": 2
+                      }
+                    },
+                    "rhs": {
+                      "kind": "var",
+                      "id": 0
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "rhs": {
+      "kind": "neg",
+      "inner": {
+        "kind": "once",
+        "interval": {
+          "left": 0,
+          "right": 10,
+          "left_open": false,
+          "right_open": false
+        },
+        "inner": {
+          "kind": "ex_adom",
+          "inner": {
+            "kind": "conj",
+            "lhs": {
+              "kind": "rel",
+              "rel": "Stale",
+              "args": [
+                0
+              ]
+            },
+            "rhs": {
+              "kind": "atom",
+              "op": "eq",
+              "lhs": {
+                "kind": "var",
+                "id": 1
+              },
+              "rhs": {
+                "kind": "var",
+                "id": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -142,11 +142,12 @@ impl Interval {
     }
 
     pub fn is_well_formed(&self) -> (b: bool)
-        requires
-            self.wf(),
         ensures
             b == self.well_formed_spec(),
     {
+        if !crate::trace::exact_rat_is_wf(&self.left) {
+            return false;
+        }
         let zero = ExactRat::zero();
         if !zero.le_rat(&self.left) {
             return false;
@@ -154,6 +155,9 @@ impl Interval {
         match &self.right {
             RightBound::Infinite => true,
             RightBound::Finite(u) => {
+                if !crate::trace::exact_rat_is_wf(u) {
+                    return false;
+                }
                 if self.left.lt_rat(u) {
                     true
                 } else {

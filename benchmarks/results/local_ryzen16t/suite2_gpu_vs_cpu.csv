@@ -1,0 +1,16 @@
+# provenance: {"git_commit":"f73f73ce67fd897fee4fe167c7a2e434a2396e46","git_dirty":true,"source_tree_sha256":"d61eb04316f2c72a24519d89298b19f0564b122e8f6a12bd81bb743d0f1b1471","source_file_count":111,"cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","gpu_device":"none (CpuSimBackend)"}
+workload,n,k_segments,window_size,cpu_model,rayon_threads,gpu_device,cpu_1t_ms,cpu_rayon_ms,gpu_marshal_ms,gpu_ffi_e2e_ms,gpu_total_e2e_ms,gpu_h2d_ms,gpu_kernel_ms,gpu_d2h_ms,gpu_stream_warm_ms,cpu_1t_meps,cpu_rayon_meps,gpu_ffi_meps,gpu_total_meps,gpu_stream_warm_meps,speedup_gpu_ffi_vs_1t,speedup_gpu_ffi_vs_rayon,speedup_gpu_total_vs_1t,speedup_gpu_total_vs_rayon,fallback_triggered,parity_mismatch
+Q-FX,10000,16,16,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),5.5006,0.7682,0.7605,NA,1.5178,NA,NA,NA,NA,1.8180,13.0171,NA,6.5884,NA,NA,NA,3.6240,0.5061,false,0
+Q-FX,10000,256,16,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),5.4626,0.5123,1.0163,NA,1.6929,NA,NA,NA,NA,1.8306,19.5187,NA,5.9070,NA,NA,NA,3.2267,0.3026,false,0
+Q-FX,100000,256,32,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),66.8084,5.6017,9.7020,NA,20.6705,NA,NA,NA,NA,1.4968,17.8518,NA,4.8378,NA,NA,NA,3.2321,0.2710,false,0
+Q-FX,100000,1000,32,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),66.6351,5.3209,10.0552,NA,19.6170,NA,NA,NA,NA,1.5007,18.7939,NA,5.0976,NA,NA,NA,3.3968,0.2712,false,0
+Q-FX,500000,1000,64,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),452.2560,35.7020,51.6847,NA,136.5897,NA,NA,NA,NA,1.1056,14.0048,NA,3.6606,NA,NA,NA,3.3111,0.2614,false,0
+Q-FX,1000000,4096,64,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),884.9567,72.0540,126.4639,NA,292.4010,NA,NA,NA,NA,1.1300,13.8785,NA,3.4200,NA,NA,NA,3.0265,0.2464,false,0
+Q-FX,1000000,10000,64,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),812.5739,64.7886,124.9045,NA,281.8638,NA,NA,NA,NA,1.2307,15.4348,NA,3.5478,NA,NA,NA,2.8829,0.2299,false,0
+Q-CALIB,10000,16,16,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),2.8156,0.4848,0.5187,NA,1.0746,NA,NA,NA,NA,3.5517,20.6279,NA,9.3055,NA,NA,NA,2.6200,0.4511,false,0
+Q-CALIB,10000,256,16,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),2.8692,0.3473,0.3629,NA,0.8692,NA,NA,NA,NA,3.4853,28.7936,NA,11.5046,NA,NA,NA,3.3009,0.3996,false,0
+Q-CALIB,100000,256,32,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),28.3896,2.0655,4.8255,NA,11.5747,NA,NA,NA,NA,3.5224,48.4140,NA,8.6395,NA,NA,NA,2.4527,0.1785,false,0
+Q-CALIB,100000,1000,32,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),28.9271,2.2121,4.8811,NA,11.6039,NA,NA,NA,NA,3.4570,45.2057,NA,8.6178,NA,NA,NA,2.4929,0.1906,false,0
+Q-CALIB,500000,1000,64,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),144.4977,11.4108,26.8962,NA,65.9592,NA,NA,NA,NA,3.4603,43.8180,NA,7.5804,NA,NA,NA,2.1907,0.1730,false,0
+Q-CALIB,1000000,4096,64,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),289.6949,22.9740,53.8835,NA,171.0513,NA,NA,NA,NA,3.4519,43.5275,NA,5.8462,NA,NA,NA,1.6936,0.1343,false,0
+Q-CALIB,1000000,10000,64,AMD Ryzen 9 5950X 16-Core Processor,16,none (CpuSimBackend),290.6083,23.9276,53.7212,NA,167.5113,NA,NA,NA,NA,3.4411,41.7927,NA,5.9697,NA,NA,NA,1.7349,0.1428,false,0

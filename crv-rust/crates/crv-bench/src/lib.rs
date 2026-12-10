@@ -7,4 +7,5 @@ pub mod dogwood_compare;
 pub mod dogwood_oracle;
 pub mod generators;
 pub mod provenance;
+pub(crate) mod source_hash;
 pub mod z3_oracle;
