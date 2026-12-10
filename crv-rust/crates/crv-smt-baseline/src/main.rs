@@ -1,18 +1,14 @@
 #![forbid(unsafe_code)]
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
+use crv_bench::claim12::{ManifestPolicy, load_core_formula, load_core_trace, load_manifest_file};
 use crv_bench::generators::try_gen_helly_batch;
 use crv_bench::provenance::{
     collect_provenance, try_alloc_vec, write_csv_with_provenance, write_json_pretty,
 };
-use crv_bench::z3_oracle::{
-    Z3Status, core_formula_to_smt_queries_batch, parse_core_formula_spec_iter, run_z3_queries,
-};
-use crv_cli::schema::{CoreFormulaSpec, parse_core_trace_str};
-use crv_core::iter_json::IterJsonValue;
+use crv_bench::z3_oracle::{Z3Status, core_formula_to_smt_queries_batch, run_z3_queries};
 use crv_core::{CoreFormula, ExactRat, Interval, RightBound, compile_lra, try_eval_plan_trace};
 use crv_smt_baseline::gpu_cpu_eval::{
     CsrCpuConfig, Suite2GpuConfig, Suite2GpuMode, run_bench_csr_cpu, run_bench_suite2_gpu,
@@ -22,154 +18,90 @@ use crv_smt_baseline::paper_eval::{
     Rq2Config, Rq3Config, Rq4Config, run_bench_rq2_with_bin, run_bench_rq3_with_bin,
     run_bench_rq4_with_bin, run_rq2_mem_cell, run_rq3_mem_cell, run_rq4_rss_cell,
 };
-use crv_smt_baseline::suite2::{cmd_gen_dataset, run_suite2_parity};
+use crv_smt_baseline::suite2::{
+    cmd_gen_dataset, has_nested_or_negated_quantifier, run_suite2_parity,
+};
 use crv_smt_baseline::{IncrementalZ3Monitor, Z3BaselineConfig, Z3Logic, Z3Mode};
 
-#[derive(Debug)]
-struct ManifestFile {
-    policies: Vec<ManifestPolicy>,
+struct ArgParser<'a> {
+    cmd: &'static str,
+    args: &'a [String],
+    idx: usize,
 }
 
-#[derive(Debug)]
-struct ManifestPolicy {
-    id: String,
-    engine: String,
-    policy_path: String,
-    micro_traces: Vec<ManifestTrace>,
-}
-
-#[derive(Debug)]
-struct ManifestTrace {
-    trace_path: String,
-    expected_verdicts: Option<Vec<bool>>,
-}
-
-fn parse_manifest_file_iter(raw: &str) -> Result<ManifestFile, String> {
-    let root = IterJsonValue::parse_unique(raw, "ManifestFile")?;
-    let pols_arr = root
-        .get("policies")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "parse manifest: missing `policies` array".to_string())?;
-    let mut policies = Vec::with_capacity(pols_arr.len());
-    for pol_val in pols_arr {
-        let id = pol_val
-            .get("id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "parse manifest: policy missing string `id`".to_string())?
-            .to_string();
-        let engine = pol_val
-            .get("engine")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "parse manifest: policy missing string `engine`".to_string())?
-            .to_string();
-        let policy_path = pol_val
-            .get("policy_path")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "parse manifest: policy missing string `policy_path`".to_string())?
-            .to_string();
-        let micro_arr = pol_val
-            .get("micro_traces")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| "parse manifest: policy missing `micro_traces` array".to_string())?;
-        let mut micro_traces = Vec::with_capacity(micro_arr.len());
-        for tr_val in micro_arr {
-            let trace_path = tr_val
-                .get("trace_path")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "parse manifest: trace missing string `trace_path`".to_string())?
-                .to_string();
-            let expected_verdicts = match tr_val.get("expected_verdicts") {
-                None | Some(IterJsonValue::Null) => None,
-                Some(arr_v) => {
-                    let arr = arr_v.as_array().ok_or_else(|| {
-                        "parse manifest: `expected_verdicts` must be array".to_string()
-                    })?;
-                    let mut out = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let b = item.as_bool().ok_or_else(|| {
-                            "parse manifest: `expected_verdicts` element must be bool".to_string()
-                        })?;
-                        out.push(b);
-                    }
-                    Some(out)
-                }
-            };
-            micro_traces.push(ManifestTrace {
-                trace_path,
-                expected_verdicts,
-            });
-        }
-        policies.push(ManifestPolicy {
-            id,
-            engine,
-            policy_path,
-            micro_traces,
-        });
+impl<'a> ArgParser<'a> {
+    fn new(cmd: &'static str, args: &'a [String]) -> Self {
+        Self { cmd, args, idx: 0 }
     }
-    Ok(ManifestFile { policies })
-}
 
-fn has_nested_or_negated_quantifier(f: &CoreFormula) -> bool {
-    match f {
-        CoreFormula::Atom(_) | CoreFormula::Rel { .. } | CoreFormula::Tp(_) => false,
-        CoreFormula::ExR(inner) => has_any_ex_r(inner) || contains_neg_or_temporal(inner),
-        CoreFormula::Neg(p)
-        | CoreFormula::Prev(_, p)
-        | CoreFormula::Once(_, p)
-        | CoreFormula::Next(_, p)
-        | CoreFormula::Eventually(_, p)
-        | CoreFormula::ExAdom(p) => has_any_ex_r(p),
-        CoreFormula::Conj(p, q)
-        | CoreFormula::Disj(p, q)
-        | CoreFormula::Since(_, p, q)
-        | CoreFormula::Until(_, p, q) => has_any_ex_r(p) || has_any_ex_r(q),
+    fn next_flag(&mut self) -> Option<&'a str> {
+        let s = self.args.get(self.idx)?;
+        self.idx += 1;
+        Some(s.as_str())
+    }
+
+    fn next_val(&mut self, flag: &str, what: &str) -> Result<&'a str, String> {
+        let v = self
+            .args
+            .get(self.idx)
+            .ok_or_else(|| format!("{flag} requires {what}"))?;
+        self.idx += 1;
+        Ok(v.as_str())
+    }
+
+    fn path(&mut self, flag: &str) -> Result<PathBuf, String> {
+        Ok(PathBuf::from(self.next_val(flag, "path")?))
+    }
+
+    fn string(&mut self, flag: &str, what: &str) -> Result<String, String> {
+        Ok(self.next_val(flag, what)?.to_string())
+    }
+
+    fn parse<T: std::str::FromStr>(&mut self, flag: &str) -> Result<T, String>
+    where
+        T::Err: std::fmt::Display,
+    {
+        self.next_val(flag, "value")?
+            .parse::<T>()
+            .map_err(|e| format!("invalid {flag}: {e}"))
+    }
+
+    fn unknown(&self, flag: &str) -> String {
+        format!("unknown {} flag `{flag}`", self.cmd)
     }
 }
 
-fn has_any_ex_r(f: &CoreFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            CoreFormula::ExR(_) => return true,
-            CoreFormula::Atom(_) | CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {}
-            CoreFormula::Neg(p)
-            | CoreFormula::Prev(_, p)
-            | CoreFormula::Once(_, p)
-            | CoreFormula::Next(_, p)
-            | CoreFormula::Eventually(_, p)
-            | CoreFormula::ExAdom(p) => stack.push(p),
-            CoreFormula::Conj(p, q)
-            | CoreFormula::Disj(p, q)
-            | CoreFormula::Since(_, p, q)
-            | CoreFormula::Until(_, p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-        }
+fn require_pos(name: &str, val: usize) -> Result<usize, String> {
+    if val == 0 {
+        return Err(format!("{name} must be > 0"));
     }
-    false
+    Ok(val)
 }
 
-fn contains_neg_or_temporal(f: &CoreFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            CoreFormula::Atom(_) | CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {}
-            CoreFormula::Neg(_)
-            | CoreFormula::Prev(_, _)
-            | CoreFormula::Once(_, _)
-            | CoreFormula::Since(_, _, _)
-            | CoreFormula::Next(_, _)
-            | CoreFormula::Eventually(_, _)
-            | CoreFormula::Until(_, _, _) => return true,
-            CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-            CoreFormula::ExAdom(p) | CoreFormula::ExR(p) => stack.push(p),
-        }
+fn require_pos_i64(name: &str, val: usize) -> Result<usize, String> {
+    require_pos(name, val)?;
+    i64::try_from(val).map_err(|_| format!("{name} ({val}) overflows i64"))?;
+    Ok(val)
+}
+
+fn validate_rq4_rss(ctx: &str, rss_events: usize, rss_checkpoints: usize) -> Result<(), String> {
+    require_pos_i64(&format!("{ctx} --rss-events"), rss_events)?;
+    let max_ck = rss_events.min(500_000);
+    if rss_checkpoints == 0 || rss_checkpoints > max_ck {
+        return Err(format!(
+            "{ctx} requires 1 <= --rss-checkpoints <= --rss-events.min(500_000) (got rss_checkpoints={rss_checkpoints}, rss_events={rss_events}, max={max_ck})"
+        ));
     }
-    false
+    Ok(())
+}
+
+fn helly_horizon(window_size: usize) -> Interval {
+    Interval {
+        left: ExactRat::zero(),
+        right: RightBound::Finite(ExactRat::from_i128(window_size.saturating_sub(1) as i128)),
+        left_open: false,
+        right_open: false,
+    }
 }
 
 fn parse_mode(raw: &str) -> Result<Z3Mode, String> {
@@ -194,54 +126,75 @@ fn config_for_mode(mode: Z3Mode, rebuild_factor: usize, timeout_ms: u32) -> Z3Ba
     }
 }
 
-fn cmd_parity(args: &[String]) -> Result<(), String> {
-    let mut manifest_path = PathBuf::from("../benchmarks/policies/manifest.json");
-    if !manifest_path.exists() {
-        manifest_path = PathBuf::from("benchmarks/policies/manifest.json");
+fn default_manifest_path(rel: &str) -> PathBuf {
+    let p = PathBuf::from(format!("../benchmarks/policies/{rel}"));
+    if p.exists() {
+        p
+    } else {
+        PathBuf::from(format!("benchmarks/policies/{rel}"))
     }
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--manifest" => {
-                i += 1;
-                manifest_path = PathBuf::from(args.get(i).ok_or("--manifest requires a path")?);
-            }
-            other => return Err(format!("unknown parity flag `{other}`")),
-        }
-        i += 1;
-    }
+}
 
+fn parse_manifest_flag(cmd: &'static str, args: &[String], default_rel: &str) -> Result<PathBuf, String> {
+    let mut manifest_path = default_manifest_path(default_rel);
+    let mut p = ArgParser::new(cmd, args);
+    while let Some(flag) = p.next_flag() {
+        match flag {
+            "--manifest" => manifest_path = p.path(flag)?,
+            other => return Err(p.unknown(other)),
+        }
+    }
+    Ok(manifest_path)
+}
+
+fn print_parity_summary(
+    label: &str,
+    cases: usize,
+    points: usize,
+    mismatches: usize,
+) -> Result<(), String> {
+    if cases == 0 || points == 0 {
+        return Err(format!(
+            "{label} evaluated 0 cases/points (cases={cases}, points={points})"
+        ));
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "cases": cases,
+            "points": points,
+            "parity_mismatch": mismatches,
+        }))
+        .map_err(|e| e.to_string())?
+    );
+    if mismatches > 0 {
+        return Err(format!("{label} failed with {mismatches} mismatches"));
+    }
+    Ok(())
+}
+
+fn cmd_parity(args: &[String]) -> Result<(), String> {
+    let manifest_path = parse_manifest_flag("parity", args, "manifest.json")?;
     let bench_root = manifest_path
         .parent()
         .and_then(|p| p.parent())
         .ok_or_else(|| format!("cannot resolve benchmark root from `{}`", manifest_path.display()))?;
-    let raw = fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("read `{}`: {e}", manifest_path.display()))?;
-    let manifest: ManifestFile = parse_manifest_file_iter(&raw)?;
-    if manifest.policies.is_empty() {
-        return Err("manifest contains 0 policies".to_string());
-    }
-
-    let mut total_cases = 0usize;
-    let mut total_points = 0usize;
-    let mut total_mismatches = 0usize;
-
+    let manifest = load_manifest_file(&manifest_path)?;
     let core_policies: Vec<&ManifestPolicy> =
         manifest.policies.iter().filter(|p| p.engine == "core").collect();
     if core_policies.is_empty() {
         return Err("manifest contains 0 core policies".to_string());
     }
 
+    let mut total_cases = 0usize;
+    let mut total_points = 0usize;
+    let mut total_mismatches = 0usize;
+
     for pol in core_policies {
         if pol.micro_traces.is_empty() {
             return Err(format!("policy `{}` contains 0 micro_traces", pol.id));
         }
-        let p_path = bench_root.join(&pol.policy_path);
-        let p_raw = fs::read_to_string(&p_path)
-            .map_err(|e| format!("read `{}`: {e}", p_path.display()))?;
-        let spec: CoreFormulaSpec = parse_core_formula_spec_iter(&p_raw)
-            .map_err(|e| format!("parse `{}`: {e}", p_path.display()))?;
-        let formula = spec.to_core_formula()?;
+        let formula = load_core_formula(&bench_root.join(&pol.policy_path))?;
         let plan = compile_lra(&formula).map_err(|e| format!("compile `{}`: {e:?}", pol.id))?;
         let mode = if has_nested_or_negated_quantifier(&formula) {
             Z3Mode::IncQe
@@ -250,10 +203,7 @@ fn cmd_parity(args: &[String]) -> Result<(), String> {
         };
 
         for tr_spec in &pol.micro_traces {
-            let t_path = bench_root.join(&tr_spec.trace_path);
-            let t_raw = fs::read_to_string(&t_path)
-                .map_err(|e| format!("read `{}`: {e}", t_path.display()))?;
-            let trace = parse_core_trace_str(&t_raw)?;
+            let trace = load_core_trace(&bench_root.join(&tr_spec.trace_path))?;
             let mut monitor = IncrementalZ3Monitor::new(config_for_mode(mode, 2, 1000));
             let queries = core_formula_to_smt_queries_batch(&formula, &trace, &[])?;
             let oracle_res = run_z3_queries(&queries, 1000)?;
@@ -314,25 +264,7 @@ fn cmd_parity(args: &[String]) -> Result<(), String> {
         }
     }
 
-    if total_cases == 0 || total_points == 0 {
-        return Err(format!(
-            "parity check evaluated 0 cases/points (cases={total_cases}, points={total_points})"
-        ));
-    }
-
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "cases": total_cases,
-            "points": total_points,
-            "parity_mismatch": total_mismatches,
-        }))
-        .map_err(|e| e.to_string())?
-    );
-    if total_mismatches > 0 {
-        return Err(format!("parity gate failed with {total_mismatches} mismatches"));
-    }
-    Ok(())
+    print_parity_summary("parity", total_cases, total_points, total_mismatches)
 }
 
 fn emit_metrics(out_path: Option<&Path>, rows: &[MonitorMetrics], seed: u64) -> Result<(), String> {
@@ -372,80 +304,32 @@ fn cmd_bench_window(args: &[String]) -> Result<(), String> {
     let mut out_path: Option<PathBuf> = None;
     let seed = 42u64;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--mode" => {
-                i += 1;
-                mode = parse_mode(args.get(i).ok_or("--mode requires value")?)?;
-            }
-            "--window" => {
-                i += 1;
-                window_size = args
-                    .get(i)
-                    .ok_or("--window requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --window: {e}"))?;
-            }
-            "--events" => {
-                i += 1;
-                events = args
-                    .get(i)
-                    .ok_or("--events requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --events: {e}"))?;
-            }
-            "--rebuild-factor" => {
-                i += 1;
-                rebuild_factor = args
-                    .get(i)
-                    .ok_or("--rebuild-factor requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --rebuild-factor: {e}"))?;
-            }
-            "--timeout-ms" => {
-                i += 1;
-                timeout_ms = args
-                    .get(i)
-                    .ok_or("--timeout-ms requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
-            }
-            "--out" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
-            }
-            other => return Err(format!("unknown bench-window flag `{other}`")),
+    let mut p = ArgParser::new("bench-window", args);
+    while let Some(flag) = p.next_flag() {
+        match flag {
+            "--mode" => mode = parse_mode(p.next_val(flag, "value")?)?,
+            "--window" => window_size = p.parse(flag)?,
+            "--events" => events = p.parse(flag)?,
+            "--rebuild-factor" => rebuild_factor = p.parse(flag)?,
+            "--timeout-ms" => timeout_ms = p.parse(flag)?,
+            "--out" => out_path = Some(p.path(flag)?),
+            other => return Err(p.unknown(other)),
         }
-        i += 1;
     }
 
-    if window_size == 0 || events == 0 || rebuild_factor == 0 || timeout_ms == 0 {
-        return Err(
-            "bench-window --window, --events, --rebuild-factor, and --timeout-ms must all be > 0"
-                .to_string(),
-        );
-    }
-    i64::try_from(events)
-        .map_err(|_| format!("bench-window --events ({events}) overflows i64"))?;
-    i64::try_from(window_size)
-        .map_err(|_| format!("bench-window --window ({window_size}) overflows i64"))?;
+    require_pos_i64("bench-window --window", window_size)?;
+    require_pos_i64("bench-window --events", events)?;
+    require_pos("bench-window --rebuild-factor", rebuild_factor)?;
+    require_pos("bench-window --timeout-ms", timeout_ms as usize)?;
 
     let cfg = config_for_mode(mode, rebuild_factor, timeout_ms);
     cfg.validate(events)?;
 
     let (_seg, stream, _qs) = try_gen_helly_batch(seed, events, 1, window_size)?;
-    let span = window_size.saturating_sub(1) as i128;
-    let horizon = Interval {
-        left: ExactRat::zero(),
-        right: RightBound::Finite(ExactRat::from_i128(span)),
-        left_open: false,
-        right_open: false,
-    };
+    let horizon = helly_horizon(window_size);
     let mut monitor = IncrementalZ3Monitor::try_new(cfg)?;
     for (idx, ev) in stream.iter().enumerate() {
-        let ts = ExactRat::from_i64(idx as i64);
-        let _ = monitor.step_helly_event(ts, &horizon, ev)?;
+        let _ = monitor.step_helly_event(ExactRat::from_i64(idx as i64), &horizon, ev)?;
     }
     let m = monitor.metrics_snapshot("helly_1d_window", window_size);
     emit_metrics(out_path.as_deref(), &[m], seed)
@@ -461,91 +345,33 @@ fn cmd_bench_multitenant(args: &[String]) -> Result<(), String> {
     let mut out_path: Option<PathBuf> = None;
     let seed = 42u64;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--tenants" => {
-                i += 1;
-                tenants = args
-                    .get(i)
-                    .ok_or("--tenants requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --tenants: {e}"))?;
-            }
-            "--events" => {
-                i += 1;
-                events_per_tenant = args
-                    .get(i)
-                    .ok_or("--events requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --events: {e}"))?;
-            }
-            "--window" => {
-                i += 1;
-                window_size = args
-                    .get(i)
-                    .ok_or("--window requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --window: {e}"))?;
-            }
-            "--mode" => {
-                i += 1;
-                mode = parse_mode(args.get(i).ok_or("--mode requires value")?)?;
-            }
-            "--rebuild-factor" => {
-                i += 1;
-                rebuild_factor = args
-                    .get(i)
-                    .ok_or("--rebuild-factor requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --rebuild-factor: {e}"))?;
-            }
-            "--timeout-ms" => {
-                i += 1;
-                timeout_ms = args
-                    .get(i)
-                    .ok_or("--timeout-ms requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
-            }
-            "--out" => {
-                i += 1;
-                out_path = Some(PathBuf::from(args.get(i).ok_or("--out requires path")?));
-            }
-            other => return Err(format!("unknown bench-multitenant flag `{other}`")),
+    let mut p = ArgParser::new("bench-multitenant", args);
+    while let Some(flag) = p.next_flag() {
+        match flag {
+            "--tenants" => tenants = p.parse(flag)?,
+            "--events" => events_per_tenant = p.parse(flag)?,
+            "--window" => window_size = p.parse(flag)?,
+            "--mode" => mode = parse_mode(p.next_val(flag, "value")?)?,
+            "--rebuild-factor" => rebuild_factor = p.parse(flag)?,
+            "--timeout-ms" => timeout_ms = p.parse(flag)?,
+            "--out" => out_path = Some(p.path(flag)?),
+            other => return Err(p.unknown(other)),
         }
-        i += 1;
     }
 
-    if tenants == 0
-        || events_per_tenant == 0
-        || window_size == 0
-        || rebuild_factor == 0
-        || timeout_ms == 0
-    {
-        return Err(
-            "bench-multitenant --tenants, --events, --window, --rebuild-factor, and --timeout-ms must all be > 0"
-                .to_string(),
-        );
-    }
-    let _total_events = tenants.checked_mul(events_per_tenant).ok_or_else(|| {
+    require_pos_i64("bench-multitenant --tenants", tenants)?;
+    require_pos_i64("bench-multitenant --events", events_per_tenant)?;
+    require_pos_i64("bench-multitenant --window", window_size)?;
+    require_pos("bench-multitenant --rebuild-factor", rebuild_factor)?;
+    require_pos("bench-multitenant --timeout-ms", timeout_ms as usize)?;
+    tenants.checked_mul(events_per_tenant).ok_or_else(|| {
         format!("bench-multitenant tenants ({tenants}) * events ({events_per_tenant}) overflows usize")
     })?;
-    i64::try_from(events_per_tenant)
-        .map_err(|_| format!("bench-multitenant --events ({events_per_tenant}) overflows i64"))?;
-    i64::try_from(window_size)
-        .map_err(|_| format!("bench-multitenant --window ({window_size}) overflows i64"))?;
 
     let cfg = config_for_mode(mode, rebuild_factor, timeout_ms);
     cfg.validate(events_per_tenant)?;
     let (_seg, stream, _qs) = try_gen_helly_batch(seed, events_per_tenant, 1, window_size)?;
-    let span = window_size.saturating_sub(1) as i128;
-    let horizon = Interval {
-        left: ExactRat::zero(),
-        right: RightBound::Finite(ExactRat::from_i128(span)),
-        left_open: false,
-        right_open: false,
-    };
+    let horizon = helly_horizon(window_size);
 
     let mut monitors =
         try_alloc_vec::<IncrementalZ3Monitor>(tenants, "bench_multitenant.monitors")?;
@@ -595,44 +421,21 @@ fn cmd_eval_policy(args: &[String]) -> Result<(), String> {
     let mut mode_opt: Option<Z3Mode> = None;
     let mut timeout_ms = 1000u32;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--policy" => {
-                i += 1;
-                policy_path = Some(PathBuf::from(args.get(i).ok_or("--policy requires path")?));
-            }
-            "--trace" => {
-                i += 1;
-                trace_path = Some(PathBuf::from(args.get(i).ok_or("--trace requires path")?));
-            }
-            "--mode" => {
-                i += 1;
-                mode_opt = Some(parse_mode(args.get(i).ok_or("--mode requires value")?)?);
-            }
-            "--timeout-ms" => {
-                i += 1;
-                timeout_ms = args
-                    .get(i)
-                    .ok_or("--timeout-ms requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
-            }
-            other => return Err(format!("unknown eval-policy flag `{other}`")),
+    let mut p = ArgParser::new("eval-policy", args);
+    while let Some(flag) = p.next_flag() {
+        match flag {
+            "--policy" => policy_path = Some(p.path(flag)?),
+            "--trace" => trace_path = Some(p.path(flag)?),
+            "--mode" => mode_opt = Some(parse_mode(p.next_val(flag, "value")?)?),
+            "--timeout-ms" => timeout_ms = p.parse(flag)?,
+            other => return Err(p.unknown(other)),
         }
-        i += 1;
     }
 
-    if timeout_ms == 0 {
-        return Err("eval-policy --timeout-ms must be > 0".to_string());
-    }
+    require_pos("eval-policy --timeout-ms", timeout_ms as usize)?;
     let p_path = policy_path.ok_or("--policy is required")?;
     let t_path = trace_path.ok_or("--trace is required")?;
-    let spec: CoreFormulaSpec = parse_core_formula_spec_iter(
-        &fs::read_to_string(&p_path).map_err(|e| format!("read `{}`: {e}", p_path.display()))?,
-    )
-    .map_err(|e| format!("parse policy: {e}"))?;
-    let formula = spec.to_core_formula()?;
+    let formula = load_core_formula(&p_path)?;
     let needs_qe = has_nested_or_negated_quantifier(&formula);
     let mode = match mode_opt {
         Some(Z3Mode::IncQf) if needs_qe => {
@@ -642,17 +445,10 @@ fn cmd_eval_policy(args: &[String]) -> Result<(), String> {
             );
         }
         Some(m) => m,
-        None => {
-            if needs_qe {
-                Z3Mode::IncQe
-            } else {
-                Z3Mode::IncQf
-            }
-        }
+        None if needs_qe => Z3Mode::IncQe,
+        None => Z3Mode::IncQf,
     };
-    let trace = parse_core_trace_str(
-        &fs::read_to_string(&t_path).map_err(|e| format!("read `{}`: {e}", t_path.display()))?,
-    )?;
+    let trace = load_core_trace(&t_path)?;
 
     let mut monitor = IncrementalZ3Monitor::new(config_for_mode(mode, 2, timeout_ms));
     let verdicts = monitor.try_eval_core_trace(&formula, &trace, &[])?;
@@ -676,77 +472,55 @@ fn parse_usize_list(raw: &str) -> Result<Vec<usize>, String> {
         .collect()
 }
 
-fn cmd_suite2_parity(args: &[String]) -> Result<(), String> {
-    let mut manifest_path = PathBuf::from("../benchmarks/policies/suite2/manifest.json");
-    if !manifest_path.exists() {
-        manifest_path = PathBuf::from("benchmarks/policies/suite2/manifest.json");
-    }
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--manifest" => {
-                i += 1;
-                manifest_path = PathBuf::from(args.get(i).ok_or("--manifest requires a path")?);
+fn parse_config_tuples<T>(
+    raw: &str,
+    arity: usize,
+    kind: &str,
+    map: impl Fn(&[usize]) -> T,
+) -> Result<Vec<T>, String> {
+    let items: Vec<T> = raw
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|item| {
+            let parts: Vec<&str> = item.trim().split(':').collect();
+            if parts.len() != arity {
+                return Err(format!("invalid {kind} config `{item}`"));
             }
-            other => return Err(format!("unknown suite2-parity flag `{other}`")),
-        }
-        i += 1;
+            let nums = parts
+                .iter()
+                .map(|p| p.parse::<usize>().map_err(|e| format!("{kind} `{item}`: {e}")))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(map(&nums))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if items.is_empty() {
+        return Err(format!("--configs must contain at least one {kind} entry"));
     }
+    Ok(items)
+}
+
+fn cmd_suite2_parity(args: &[String]) -> Result<(), String> {
+    let manifest_path = parse_manifest_flag("suite2-parity", args, "suite2/manifest.json")?;
     let (cases, points, parity_mismatch) = run_suite2_parity(&manifest_path)?;
-    if cases == 0 || points == 0 {
-        return Err(format!(
-            "suite2-parity evaluated 0 cases/points (cases={cases}, points={points})"
-        ));
-    }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "cases": cases,
-            "points": points,
-            "parity_mismatch": parity_mismatch,
-        }))
-        .map_err(|e| e.to_string())?
-    );
-    if parity_mismatch > 0 {
-        return Err(format!("suite2-parity failed with {parity_mismatch} mismatches"));
-    }
-    Ok(())
+    print_parity_summary("suite2-parity", cases, points, parity_mismatch)
 }
 
 fn cmd_gen_dataset_cli(args: &[String]) -> Result<(), String> {
     let mut out_dir: Option<PathBuf> = None;
     let mut seed = 42u64;
     let mut n = 200usize;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--out-dir" => {
-                i += 1;
-                out_dir = Some(PathBuf::from(args.get(i).ok_or("--out-dir requires path")?));
-            }
-            "--seed" => {
-                i += 1;
-                seed = args
-                    .get(i)
-                    .ok_or("--seed requires u64")?
-                    .parse()
-                    .map_err(|e| format!("invalid --seed: {e}"))?;
-            }
-            "--n" => {
-                i += 1;
-                n = args
-                    .get(i)
-                    .ok_or("--n requires usize")?
-                    .parse()
-                    .map_err(|e| format!("invalid --n: {e}"))?;
-            }
-            other => return Err(format!("unknown gen-dataset flag `{other}`")),
+    let mut p = ArgParser::new("gen-dataset", args);
+    while let Some(flag) = p.next_flag() {
+        match flag {
+            "--out-dir" => out_dir = Some(p.path(flag)?),
+            "--seed" => seed = p.parse(flag)?,
+            "--n" => n = p.parse(flag)?,
+            other => return Err(p.unknown(other)),
         }
-        i += 1;
     }
-    if n == 0 {
-        return Err("gen-dataset --n must be > 0".to_string());
-    }
+    require_pos("gen-dataset --n", n)?;
+    n.checked_mul(128)
+        .ok_or_else(|| format!("gen-dataset --n ({n}) overflows byte size"))?;
     let dir = out_dir.ok_or("--out-dir is required")?;
     cmd_gen_dataset(&dir, seed, n)
 }
@@ -760,43 +534,28 @@ fn cmd_bench_rq2(args: &[String]) -> Result<(), String> {
         rebuild_factor: 2,
     };
     let mut out_dir = PathBuf::from("../benchmarks/results/paper_pilot");
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--windows" => {
-                i += 1;
-                cfg.windows = parse_usize_list(args.get(i).ok_or("--windows requires list")?)?;
-            }
-            "--events" => {
-                i += 1;
-                cfg.events = args.get(i).ok_or("--events requires value")?.parse().map_err(|e| format!("invalid --events: {e}"))?;
-            }
-            "--tail-events" => {
-                i += 1;
-                cfg.tail_events = args.get(i).ok_or("--tail-events requires value")?.parse().map_err(|e| format!("invalid --tail-events: {e}"))?;
-            }
-            "--timeout-ms" => {
-                i += 1;
-                cfg.timeout_ms = args.get(i).ok_or("--timeout-ms requires value")?.parse().map_err(|e| format!("invalid --timeout-ms: {e}"))?;
-            }
-            "--rebuild-factor" => {
-                i += 1;
-                cfg.rebuild_factor = args.get(i).ok_or("--rebuild-factor requires value")?.parse().map_err(|e| format!("invalid --rebuild-factor: {e}"))?;
-            }
-            "--out-dir" => {
-                i += 1;
-                out_dir = PathBuf::from(args.get(i).ok_or("--out-dir requires path")?);
-            }
-            other => return Err(format!("unknown bench-rq2 flag `{other}`")),
+    let mut p = ArgParser::new("bench-rq2", args);
+    while let Some(flag) = p.next_flag() {
+        match flag {
+            "--windows" => cfg.windows = parse_usize_list(p.next_val(flag, "list")?)?,
+            "--events" => cfg.events = p.parse(flag)?,
+            "--tail-events" => cfg.tail_events = p.parse(flag)?,
+            "--timeout-ms" => cfg.timeout_ms = p.parse(flag)?,
+            "--rebuild-factor" => cfg.rebuild_factor = p.parse(flag)?,
+            "--out-dir" => out_dir = p.path(flag)?,
+            other => return Err(p.unknown(other)),
         }
-        i += 1;
     }
     if cfg.windows.is_empty() || cfg.windows.contains(&0) {
         return Err("--windows must be non-empty and all > 0".to_string());
     }
-    if cfg.events == 0 || cfg.tail_events == 0 || cfg.timeout_ms == 0 || cfg.rebuild_factor == 0 {
-        return Err("--events, --tail-events, --timeout-ms, and --rebuild-factor must all be > 0".to_string());
+    for &w in &cfg.windows {
+        require_pos_i64("bench-rq2 --windows", w)?;
     }
+    require_pos_i64("bench-rq2 --events", cfg.events)?;
+    require_pos_i64("bench-rq2 --tail-events", cfg.tail_events)?;
+    require_pos("bench-rq2 --timeout-ms", cfg.timeout_ms as usize)?;
+    require_pos("bench-rq2 --rebuild-factor", cfg.rebuild_factor)?;
     config_for_mode(Z3Mode::IncQf, cfg.rebuild_factor, cfg.timeout_ms)
         .validate(cfg.events.max(cfg.tail_events))?;
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
@@ -810,73 +569,26 @@ fn cmd_rq2_mem_cell(args: &[String]) -> Result<(), String> {
     let mut events: Option<usize> = None;
     let mut timeout_ms = 100u32;
     let mut rebuild_factor = 2usize;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--workload" => {
-                i += 1;
-                workload = Some(
-                    args.get(i)
-                        .ok_or("--workload requires Q-FX|Q-CALIB")?
-                        .clone(),
-                );
-            }
-            "--engine" => {
-                i += 1;
-                engine = Some(
-                    args.get(i)
-                        .ok_or("--engine requires agentic-rv|Z3-Inc-QF|Z3-Inc-QE")?
-                        .clone(),
-                );
-            }
-            "--window" => {
-                i += 1;
-                window = Some(
-                    args.get(i)
-                        .ok_or("--window requires value")?
-                        .parse()
-                        .map_err(|e| format!("invalid --window: {e}"))?,
-                );
-            }
-            "--events" => {
-                i += 1;
-                events = Some(
-                    args.get(i)
-                        .ok_or("--events requires value")?
-                        .parse()
-                        .map_err(|e| format!("invalid --events: {e}"))?,
-                );
-            }
-            "--timeout-ms" => {
-                i += 1;
-                timeout_ms = args
-                    .get(i)
-                    .ok_or("--timeout-ms requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --timeout-ms: {e}"))?;
-            }
-            "--rebuild-factor" => {
-                i += 1;
-                rebuild_factor = args
-                    .get(i)
-                    .ok_or("--rebuild-factor requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --rebuild-factor: {e}"))?;
-            }
-            other => return Err(format!("unknown rq2-mem-cell flag `{other}`")),
+    let mut p = ArgParser::new("rq2-mem-cell", args);
+    while let Some(flag) = p.next_flag() {
+        match flag {
+            "--workload" => workload = Some(p.string(flag, "Q-FX|Q-CALIB")?),
+            "--engine" => engine = Some(p.string(flag, "agentic-rv|Z3-Inc-QF|Z3-Inc-QE")?),
+            "--window" => window = Some(p.parse(flag)?),
+            "--events" => events = Some(p.parse(flag)?),
+            "--timeout-ms" => timeout_ms = p.parse(flag)?,
+            "--rebuild-factor" => rebuild_factor = p.parse(flag)?,
+            other => return Err(p.unknown(other)),
         }
-        i += 1;
     }
     let workload = workload.ok_or("rq2-mem-cell requires --workload")?;
     let engine = engine.ok_or("rq2-mem-cell requires --engine")?;
     let window = window.ok_or("rq2-mem-cell requires --window")?;
     let events = events.ok_or("rq2-mem-cell requires --events")?;
-    if window == 0 || events == 0 || timeout_ms == 0 || rebuild_factor == 0 {
-        return Err(
-            "rq2-mem-cell --window, --events, --timeout-ms, and --rebuild-factor must all be > 0"
-                .to_string(),
-        );
-    }
+    require_pos_i64("rq2-mem-cell --window", window)?;
+    require_pos_i64("rq2-mem-cell --events", events)?;
+    require_pos("rq2-mem-cell --timeout-ms", timeout_ms as usize)?;
+    require_pos("rq2-mem-cell --rebuild-factor", rebuild_factor)?;
     config_for_mode(Z3Mode::IncQf, rebuild_factor, timeout_ms).validate(events)?;
     let res = run_rq2_mem_cell(&workload, &engine, window, events, timeout_ms, rebuild_factor)?;
     println!("{}", res.to_json_string());
@@ -892,47 +604,38 @@ fn cmd_bench_rq3(args: &[String]) -> Result<(), String> {
         cuda_hw: false,
     };
     let mut out_dir = PathBuf::from("../benchmarks/results/paper_pilot");
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--tenants" => {
-                i += 1;
-                cfg.tenants = parse_usize_list(args.get(i).ok_or("--tenants requires list")?)?;
-            }
-            "--events-per-tenant" => {
-                i += 1;
-                cfg.events_per_tenant = args.get(i).ok_or("--events-per-tenant requires value")?.parse().map_err(|e| format!("invalid --events-per-tenant: {e}"))?;
-            }
-            "--z3-max-tenants" => {
-                i += 1;
-                cfg.z3_max_tenants = args.get(i).ok_or("--z3-max-tenants requires value")?.parse().map_err(|e| format!("invalid --z3-max-tenants: {e}"))?;
-            }
-            "--long-n" => {
-                i += 1;
-                cfg.long_n = args.get(i).ok_or("--long-n requires value")?.parse().map_err(|e| format!("invalid --long-n: {e}"))?;
-            }
+    let mut p = ArgParser::new("bench-rq3", args);
+    while let Some(flag) = p.next_flag() {
+        match flag {
+            "--tenants" => cfg.tenants = parse_usize_list(p.next_val(flag, "list")?)?,
+            "--events-per-tenant" => cfg.events_per_tenant = p.parse(flag)?,
+            "--z3-max-tenants" => cfg.z3_max_tenants = p.parse(flag)?,
+            "--long-n" => cfg.long_n = p.parse(flag)?,
             "--cuda-mode" => {
-                i += 1;
-                let m = args.get(i).ok_or("--cuda-mode requires sim|hw")?;
-                cfg.cuda_hw = match m.as_str() {
+                let m = p.next_val(flag, "sim|hw")?;
+                cfg.cuda_hw = match m {
                     "sim" => false,
                     "hw" => true,
                     _ => return Err(format!("invalid --cuda-mode `{m}`")),
                 };
             }
-            "--out-dir" => {
-                i += 1;
-                out_dir = PathBuf::from(args.get(i).ok_or("--out-dir requires path")?);
-            }
-            other => return Err(format!("unknown bench-rq3 flag `{other}`")),
+            "--out-dir" => out_dir = p.path(flag)?,
+            other => return Err(p.unknown(other)),
         }
-        i += 1;
     }
     if cfg.tenants.is_empty() || cfg.tenants.contains(&0) {
         return Err("--tenants must be non-empty and all > 0".to_string());
     }
-    if cfg.events_per_tenant == 0 || cfg.long_n == 0 {
-        return Err("--events-per-tenant and --long-n must be > 0".to_string());
+    require_pos_i64("bench-rq3 --events-per-tenant", cfg.events_per_tenant)?;
+    require_pos_i64("bench-rq3 --long-n", cfg.long_n)?;
+    for &t in &cfg.tenants {
+        require_pos_i64("bench-rq3 --tenants", t)?;
+        t.checked_mul(cfg.events_per_tenant).ok_or_else(|| {
+            format!(
+                "bench-rq3 tenants ({t}) * events_per_tenant ({}) overflows usize",
+                cfg.events_per_tenant
+            )
+        })?;
     }
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     run_bench_rq3_with_bin(&cfg, &out_dir, Some(&exe))
@@ -942,46 +645,24 @@ fn cmd_rq3_mem_cell(args: &[String]) -> Result<(), String> {
     let mut engine: Option<String> = None;
     let mut tenants: Option<usize> = None;
     let mut events_per_tenant: Option<usize> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--engine" => {
-                i += 1;
-                engine = Some(
-                    args.get(i)
-                        .ok_or("--engine requires agentic-rv-csr|z3-since")?
-                        .clone(),
-                );
-            }
-            "--tenants" => {
-                i += 1;
-                tenants = Some(
-                    args.get(i)
-                        .ok_or("--tenants requires value")?
-                        .parse()
-                        .map_err(|e| format!("invalid --tenants: {e}"))?,
-                );
-            }
-            "--events-per-tenant" => {
-                i += 1;
-                events_per_tenant = Some(
-                    args.get(i)
-                        .ok_or("--events-per-tenant requires value")?
-                        .parse()
-                        .map_err(|e| format!("invalid --events-per-tenant: {e}"))?,
-                );
-            }
-            other => return Err(format!("unknown rq3-mem-cell flag `{other}`")),
+    let mut p = ArgParser::new("rq3-mem-cell", args);
+    while let Some(flag) = p.next_flag() {
+        match flag {
+            "--engine" => engine = Some(p.string(flag, "agentic-rv-csr|z3-since")?),
+            "--tenants" => tenants = Some(p.parse(flag)?),
+            "--events-per-tenant" => events_per_tenant = Some(p.parse(flag)?),
+            other => return Err(p.unknown(other)),
         }
-        i += 1;
     }
     let engine = engine.ok_or("rq3-mem-cell requires --engine")?;
     let tenants = tenants.ok_or("rq3-mem-cell requires --tenants")?;
     let events_per_tenant =
         events_per_tenant.ok_or("rq3-mem-cell requires --events-per-tenant")?;
-    if tenants == 0 || events_per_tenant == 0 {
-        return Err("rq3-mem-cell --tenants and --events-per-tenant must be > 0".to_string());
-    }
+    require_pos_i64("rq3-mem-cell --tenants", tenants)?;
+    require_pos_i64("rq3-mem-cell --events-per-tenant", events_per_tenant)?;
+    tenants.checked_mul(events_per_tenant).ok_or_else(|| {
+        format!("rq3-mem-cell tenants ({tenants}) * events_per_tenant ({events_per_tenant}) overflows usize")
+    })?;
     let res = run_rq3_mem_cell(&engine, tenants, events_per_tenant)?;
     println!("{}", res.to_json_string());
     Ok(())
@@ -994,36 +675,18 @@ fn cmd_bench_rq4(args: &[String]) -> Result<(), String> {
         rss_checkpoints: 40,
     };
     let mut out_dir = PathBuf::from("../benchmarks/results/paper_pilot");
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--events" => {
-                i += 1;
-                cfg.events = args.get(i).ok_or("--events requires value")?.parse().map_err(|e| format!("invalid --events: {e}"))?;
-            }
-            "--rss-events" => {
-                i += 1;
-                cfg.rss_events = args.get(i).ok_or("--rss-events requires value")?.parse().map_err(|e| format!("invalid --rss-events: {e}"))?;
-            }
-            "--rss-checkpoints" => {
-                i += 1;
-                cfg.rss_checkpoints = args.get(i).ok_or("--rss-checkpoints requires value")?.parse().map_err(|e| format!("invalid --rss-checkpoints: {e}"))?;
-            }
-            "--out-dir" => {
-                i += 1;
-                out_dir = PathBuf::from(args.get(i).ok_or("--out-dir requires path")?);
-            }
-            other => return Err(format!("unknown bench-rq4 flag `{other}`")),
+    let mut p = ArgParser::new("bench-rq4", args);
+    while let Some(flag) = p.next_flag() {
+        match flag {
+            "--events" => cfg.events = p.parse(flag)?,
+            "--rss-events" => cfg.rss_events = p.parse(flag)?,
+            "--rss-checkpoints" => cfg.rss_checkpoints = p.parse(flag)?,
+            "--out-dir" => out_dir = p.path(flag)?,
+            other => return Err(p.unknown(other)),
         }
-        i += 1;
     }
-    let max_ck = cfg.rss_events.min(500_000);
-    if cfg.events == 0 || cfg.rss_events == 0 || cfg.rss_checkpoints == 0 || cfg.rss_checkpoints > max_ck {
-        return Err(format!(
-            "bench-rq4 requires --events > 0 and 1 <= --rss-checkpoints <= --rss-events.min(500_000) (got rss_checkpoints={}, rss_events={}, max={max_ck})",
-            cfg.rss_checkpoints, cfg.rss_events
-        ));
-    }
+    require_pos_i64("bench-rq4 --events", cfg.events)?;
+    validate_rq4_rss("bench-rq4", cfg.rss_events, cfg.rss_checkpoints)?;
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     run_bench_rq4_with_bin(&cfg, &out_dir, Some(&exe))
 }
@@ -1032,133 +695,59 @@ fn cmd_rq4_rss_cell(args: &[String]) -> Result<(), String> {
     let mut variant: Option<String> = None;
     let mut rss_events: Option<usize> = None;
     let mut rss_checkpoints: Option<usize> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--variant" => {
-                i += 1;
-                variant = Some(
-                    args.get(i)
-                        .ok_or("--variant requires window_buffer_evict|no_evict_baseline")?
-                        .clone(),
-                );
-            }
-            "--rss-events" => {
-                i += 1;
-                rss_events = Some(
-                    args.get(i)
-                        .ok_or("--rss-events requires value")?
-                        .parse()
-                        .map_err(|e| format!("invalid --rss-events: {e}"))?,
-                );
-            }
-            "--rss-checkpoints" => {
-                i += 1;
-                rss_checkpoints = Some(
-                    args.get(i)
-                        .ok_or("--rss-checkpoints requires value")?
-                        .parse()
-                        .map_err(|e| format!("invalid --rss-checkpoints: {e}"))?,
-                );
-            }
-            other => return Err(format!("unknown rq4-rss-cell flag `{other}`")),
+    let mut p = ArgParser::new("rq4-rss-cell", args);
+    while let Some(flag) = p.next_flag() {
+        match flag {
+            "--variant" => variant = Some(p.string(flag, "window_buffer_evict|no_evict_baseline")?),
+            "--rss-events" => rss_events = Some(p.parse(flag)?),
+            "--rss-checkpoints" => rss_checkpoints = Some(p.parse(flag)?),
+            other => return Err(p.unknown(other)),
         }
-        i += 1;
     }
     let variant = variant.ok_or("rq4-rss-cell requires --variant")?;
     let rss_events = rss_events.ok_or("rq4-rss-cell requires --rss-events")?;
     let rss_checkpoints = rss_checkpoints.ok_or("rq4-rss-cell requires --rss-checkpoints")?;
-    let max_ck = rss_events.min(500_000);
-    if rss_events == 0 || rss_checkpoints == 0 || rss_checkpoints > max_ck {
-        return Err(format!(
-            "rq4-rss-cell requires 1 <= --rss-checkpoints <= --rss-events.min(500_000) (got rss_checkpoints={rss_checkpoints}, rss_events={rss_events}, max={max_ck})"
-        ));
-    }
+    validate_rq4_rss("rq4-rss-cell", rss_events, rss_checkpoints)?;
     let res = run_rq4_rss_cell(&variant, rss_events, rss_checkpoints)?;
     println!("{}", res.to_json_string());
     Ok(())
 }
 
-fn parse_nkw_configs(raw: &str) -> Result<Vec<(usize, usize, usize)>, String> {
-    let items: Vec<(usize, usize, usize)> = raw
-        .split(',')
-        .filter(|s| !s.trim().is_empty())
-        .map(|item| {
-            let parts: Vec<&str> = item.trim().split(':').collect();
-            if parts.len() != 3 {
-                return Err(format!("invalid N:K:W config `{item}`"));
-            }
-            Ok((
-                parts[0].parse::<usize>().map_err(|e| format!("N: {e}"))?,
-                parts[1].parse::<usize>().map_err(|e| format!("K: {e}"))?,
-                parts[2].parse::<usize>().map_err(|e| format!("W: {e}"))?,
-            ))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    if items.is_empty() {
-        return Err("--configs must contain at least one N:K:W entry".to_string());
-    }
-    Ok(items)
-}
-
-fn parse_nk_configs(raw: &str) -> Result<Vec<(usize, usize)>, String> {
-    let items: Vec<(usize, usize)> = raw
-        .split(',')
-        .filter(|s| !s.trim().is_empty())
-        .map(|item| {
-            let parts: Vec<&str> = item.trim().split(':').collect();
-            if parts.len() != 2 {
-                return Err(format!("invalid N:K config `{item}`"));
-            }
-            Ok((
-                parts[0].parse::<usize>().map_err(|e| format!("N: {e}"))?,
-                parts[1].parse::<usize>().map_err(|e| format!("K: {e}"))?,
-            ))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    if items.is_empty() {
-        return Err("--configs must contain at least one N:K entry".to_string());
-    }
-    Ok(items)
-}
-
 fn cmd_bench_suite2_gpu(args: &[String]) -> Result<(), String> {
     let mut cfg = Suite2GpuConfig::default();
     let mut out_dir = PathBuf::from("../benchmarks/results/suite2_gpu");
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut p = ArgParser::new("bench-suite2-gpu", args);
+    while let Some(flag) = p.next_flag() {
+        match flag {
             "--mode" => {
-                i += 1;
-                let m = args.get(i).ok_or("--mode requires cpu|cuda-hw")?;
-                cfg.mode = match m.as_str() {
+                let m = p.next_val(flag, "cpu|cuda-hw")?;
+                cfg.mode = match m {
                     "cpu" => Suite2GpuMode::CpuSim,
                     "cuda-hw" => Suite2GpuMode::CudaHw,
                     _ => return Err(format!("invalid --mode `{m}` (expected cpu or cuda-hw)")),
                 };
             }
-            "--threads" => {
-                i += 1;
-                cfg.threads = args
-                    .get(i)
-                    .ok_or("--threads requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --threads: {e}"))?;
-            }
+            "--threads" => cfg.threads = p.parse(flag)?,
             "--configs" => {
-                i += 1;
-                cfg.configs = parse_nkw_configs(args.get(i).ok_or("--configs requires N:K:W,...")?)?;
+                cfg.configs =
+                    parse_config_tuples(p.next_val(flag, "N:K:W,...")?, 3, "N:K:W", |v| {
+                        (v[0], v[1], v[2])
+                    })?;
             }
-            "--out-dir" => {
-                i += 1;
-                out_dir = PathBuf::from(args.get(i).ok_or("--out-dir requires path")?);
-            }
-            other => return Err(format!("unknown bench-suite2-gpu flag `{other}`")),
+            "--out-dir" => out_dir = p.path(flag)?,
+            other => return Err(p.unknown(other)),
         }
-        i += 1;
     }
-    if cfg.threads == 0 || cfg.configs.is_empty() || cfg.configs.iter().any(|&(n, k, w)| n == 0 || k == 0 || w == 0) {
-        return Err("--threads and all N:K:W config dimensions must be > 0".to_string());
+    require_pos("bench-suite2-gpu --threads", cfg.threads)?;
+    if cfg.configs.is_empty() {
+        return Err("--configs must contain at least one N:K:W entry".to_string());
+    }
+    for &(n, k, w) in &cfg.configs {
+        require_pos_i64("bench-suite2-gpu --configs N", n)?;
+        require_pos_i64("bench-suite2-gpu --configs K", k)?;
+        k.checked_add(1)
+            .ok_or_else(|| format!("bench-suite2-gpu --configs K ({k}) + 1 overflows usize"))?;
+        require_pos("bench-suite2-gpu --configs W", w)?;
     }
     run_bench_suite2_gpu(&cfg, &out_dir)
 }
@@ -1166,31 +755,25 @@ fn cmd_bench_suite2_gpu(args: &[String]) -> Result<(), String> {
 fn cmd_bench_csr_cpu(args: &[String]) -> Result<(), String> {
     let mut cfg = CsrCpuConfig::default();
     let mut out_dir = PathBuf::from("../benchmarks/results/local_cpu");
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--threads" => {
-                i += 1;
-                cfg.threads = args
-                    .get(i)
-                    .ok_or("--threads requires value")?
-                    .parse()
-                    .map_err(|e| format!("invalid --threads: {e}"))?;
-            }
+    let mut p = ArgParser::new("bench-csr-cpu", args);
+    while let Some(flag) = p.next_flag() {
+        match flag {
+            "--threads" => cfg.threads = p.parse(flag)?,
             "--configs" => {
-                i += 1;
-                cfg.configs = parse_nk_configs(args.get(i).ok_or("--configs requires N:K,...")?)?;
+                cfg.configs =
+                    parse_config_tuples(p.next_val(flag, "N:K,...")?, 2, "N:K", |v| (v[0], v[1]))?;
             }
-            "--out-dir" => {
-                i += 1;
-                out_dir = PathBuf::from(args.get(i).ok_or("--out-dir requires path")?);
-            }
-            other => return Err(format!("unknown bench-csr-cpu flag `{other}`")),
+            "--out-dir" => out_dir = p.path(flag)?,
+            other => return Err(p.unknown(other)),
         }
-        i += 1;
     }
-    if cfg.threads == 0 || cfg.configs.is_empty() || cfg.configs.iter().any(|&(n, k)| n == 0 || k == 0) {
-        return Err("--threads and all N:K config dimensions must be > 0".to_string());
+    require_pos("bench-csr-cpu --threads", cfg.threads)?;
+    if cfg.configs.is_empty() {
+        return Err("--configs must contain at least one N:K entry".to_string());
+    }
+    for &(n, k) in &cfg.configs {
+        require_pos_i64("bench-csr-cpu --configs N", n)?;
+        require_pos_i64("bench-csr-cpu --configs K", k)?;
     }
     run_bench_csr_cpu(&cfg, &out_dir)
 }

@@ -5,10 +5,9 @@ use std::time::Instant;
 
 use crv_bench::generators::SplitMix64;
 use crv_bench::provenance::{
-    collect_csv_provenance_comment, compute_latency_tails, discover_workspace_root,
+    ProcMemKib, collect_csv_provenance_comment, compute_latency_tails, discover_workspace_root,
     read_host_cpu_model, read_proc_status_kib, try_alloc_vec, write_csv_with_comment,
 };
-use crv_core::iter_json::IterJsonValue;
 use crv_core::rqc::{LowerBound, UpperBound, helly_decide};
 use crv_core::{
     CoreFormula, ExactRat, Interval, RightBound, Snapshot, compile_lia, compile_lra,
@@ -26,6 +25,8 @@ use crv_parallel::{
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use rayon::prelude::*;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{Z3BaselineConfig, Z3Logic, Z3Mode};
 use crate::monitor::{IncrementalZ3Monitor, StepVerdict};
@@ -40,6 +41,88 @@ fn write_csv(
     rows: &[Vec<String>],
 ) -> Result<(), String> {
     write_csv_with_comment(path, Some(prov_comment), header, rows)
+}
+
+fn provenance_comment(gpu_label: &str) -> Result<String, String> {
+    collect_csv_provenance_comment(
+        &discover_workspace_root(),
+        read_host_cpu_model(),
+        gpu_label.to_string(),
+    )
+}
+
+fn kib_to_mib(kib: u64) -> f64 {
+    (kib as f64) / 1024.0
+}
+
+struct ProcMemSummary {
+    process_peak_hwm_mib: f64,
+    baseline_rss_mib: f64,
+    post_rss_mib: f64,
+    hwm_delta_kib: u64,
+    hwm_delta_mib: f64,
+    rss_delta_mib: f64,
+}
+
+fn summarize_proc_mem(mem0: &ProcMemKib, mem1: &ProcMemKib) -> ProcMemSummary {
+    let hwm1 = mem1.vm_hwm_kib.max(mem1.vm_rss_kib);
+    let hwm_delta_kib = hwm1.saturating_sub(mem0.vm_hwm_kib);
+    let rss_delta_kib = mem1.vm_rss_kib.saturating_sub(mem0.vm_rss_kib);
+    ProcMemSummary {
+        process_peak_hwm_mib: kib_to_mib(hwm1),
+        baseline_rss_mib: kib_to_mib(mem0.vm_rss_kib),
+        post_rss_mib: kib_to_mib(mem1.vm_rss_kib),
+        hwm_delta_kib,
+        hwm_delta_mib: kib_to_mib(hwm_delta_kib),
+        rss_delta_mib: kib_to_mib(rss_delta_kib),
+    }
+}
+
+fn invoke_json_cell<T: DeserializeOwned>(
+    worker_bin: &Path,
+    subcmd: &str,
+    desc: &str,
+    args: &[&str],
+) -> Result<T, String> {
+    let out = Command::new(worker_bin)
+        .arg(subcmd)
+        .args(args)
+        .output()
+        .map_err(|e| format!("spawn {subcmd} `{}` ({desc}): {e}", worker_bin.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{subcmd} ({desc}) failed (exit={:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let stdout_s = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str::<T>(stdout_s.trim())
+        .map_err(|e| format!("parse {subcmd} ({desc}) JSON: {e}"))
+}
+
+fn format_tail_cols_and_tput(lats_ns: &[u128]) -> ([String; 5], f64) {
+    let tails = compute_latency_tails(lats_ns);
+    let total_ns: u128 = lats_ns.iter().sum();
+    let n = lats_ns.len();
+    let amortized_us = if n > 0 {
+        (total_ns as f64) / (n as f64) / 1000.0
+    } else {
+        0.0
+    };
+    let tput = if total_ns > 0 {
+        (n as f64) * 1e9 / (total_ns as f64)
+    } else {
+        0.0
+    };
+    let cols = [
+        format!("{:.3}", tails.p50_ns / 1000.0),
+        format!("{:.3}", tails.p99_ns / 1000.0),
+        format!("{:.3}", tails.p99_9_ns / 1000.0),
+        format!("{:.3}", tails.max_ns / 1000.0),
+        format!("{tput:.3}"),
+    ];
+    (cols, amortized_us)
 }
 
 // ============================================================================
@@ -296,19 +379,7 @@ fn format_agentic_lat_row(
     z3_peak_hwm_mib: Option<f64>,
     parity_mismatch: usize,
 ) -> Vec<String> {
-    let tails = compute_latency_tails(lats_ns);
-    let total_ns: u128 = lats_ns.iter().sum();
-    let n = lats_ns.len();
-    let amortized_us = if n > 0 {
-        (total_ns as f64) / (n as f64) / 1000.0
-    } else {
-        0.0
-    };
-    let tput = if total_ns > 0 {
-        (n as f64) * 1e9 / (total_ns as f64)
-    } else {
-        0.0
-    };
+    let ([p50, p99, p999, max, tput], amortized_us) = format_tail_cols_and_tput(lats_ns);
     let z3_hwm_col = match z3_peak_hwm_mib {
         Some(v) => format!("{v:.3}"),
         None => "NA".to_string(),
@@ -317,13 +388,13 @@ fn format_agentic_lat_row(
         workload.to_string(),
         "agentic-rv".to_string(),
         window_size.to_string(),
-        n.to_string(),
+        lats_ns.len().to_string(),
         format!("{amortized_us:.3}"),
-        format!("{:.3}", tails.p50_ns / 1000.0),
-        format!("{:.3}", tails.p99_ns / 1000.0),
-        format!("{:.3}", tails.p99_9_ns / 1000.0),
-        format!("{:.3}", tails.max_ns / 1000.0),
-        format!("{tput:.3}"),
+        p50,
+        p99,
+        p999,
+        max,
+        tput,
         "0.000000".to_string(),
         "0".to_string(),
         format!("{peak_rss_mib:.3}"),
@@ -417,22 +488,7 @@ fn run_helly_z3(
     Ok((summary_row, verdicts, tail_rows, timed_out))
 }
 
-fn json_escape_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rq2MemCellResult {
     pub workload: String,
     pub engine: String,
@@ -449,43 +505,7 @@ pub struct Rq2MemCellResult {
 
 impl Rq2MemCellResult {
     pub fn to_json_string(&self) -> String {
-        let z3_col = match self.z3_peak_hwm_mib {
-            Some(v) if v.is_finite() => format!("{v:.6}"),
-            _ => "null".to_string(),
-        };
-        let prefix_json: Vec<String> = self
-            .metrics_prefix_cols
-            .iter()
-            .map(|c| format!("\"{}\"", json_escape_str(c)))
-            .collect();
-        let verdicts_json: Vec<&'static str> = self
-            .verdicts
-            .iter()
-            .map(|v| match v {
-                Some(true) => "true",
-                Some(false) => "false",
-                None => "null",
-            })
-            .collect();
-        format!(
-            concat!(
-                "{{\"workload\":\"{}\",\"engine\":\"{}\",\"window_size\":{},\"events\":{},",
-                "\"process_peak_hwm_mib\":{:.6},\"z3_peak_hwm_mib\":{},",
-                "\"baseline_rss_mib\":{:.6},\"post_rss_mib\":{:.6},\"timed_out\":{},",
-                "\"metrics_prefix_cols\":[{}],\"verdicts\":[{}]}}"
-            ),
-            json_escape_str(&self.workload),
-            json_escape_str(&self.engine),
-            self.window_size,
-            self.events,
-            self.process_peak_hwm_mib,
-            z3_col,
-            self.baseline_rss_mib,
-            self.post_rss_mib,
-            self.timed_out,
-            prefix_json.join(","),
-            verdicts_json.join(","),
-        )
+        serde_json::to_string(self).expect("serialize Rq2MemCellResult")
     }
 }
 
@@ -499,6 +519,50 @@ fn opt_to_step_verdict(v: Option<bool>) -> StepVerdict {
         Some(false) => StepVerdict::Unsat,
         None => StepVerdict::Timeout,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rq2_mem_cell(
+    workload: &str,
+    engine: &str,
+    window_size: usize,
+    events: usize,
+    mem0: &ProcMemKib,
+    mem1: &ProcMemKib,
+    is_z3: bool,
+    timed_out: bool,
+    row_cols: &[String],
+    verdicts: Vec<Option<bool>>,
+) -> Rq2MemCellResult {
+    let mem = summarize_proc_mem(mem0, mem1);
+    Rq2MemCellResult {
+        workload: workload.to_string(),
+        engine: engine.to_string(),
+        window_size,
+        events,
+        process_peak_hwm_mib: mem.process_peak_hwm_mib,
+        z3_peak_hwm_mib: is_z3.then_some(mem.process_peak_hwm_mib),
+        baseline_rss_mib: mem.baseline_rss_mib,
+        post_rss_mib: mem.post_rss_mib,
+        timed_out,
+        metrics_prefix_cols: row_cols[..12].to_vec(),
+        verdicts,
+    }
+}
+
+fn run_online_steps<F>(n: usize, mut step_fn: F) -> Result<(Vec<u128>, Vec<Option<bool>>), String>
+where
+    F: FnMut(usize) -> Result<bool, String>,
+{
+    let mut lats = Vec::with_capacity(n);
+    let mut verdicts = Vec::with_capacity(n);
+    for i in 0..n {
+        let t0 = Instant::now();
+        let ans = step_fn(i)?;
+        lats.push(t0.elapsed().as_nanos());
+        verdicts.push(Some(ans));
+    }
+    Ok((lats, verdicts))
 }
 
 pub fn run_rq2_mem_cell(
@@ -536,49 +600,28 @@ pub fn run_rq2_mem_cell(
     };
 
     match (workload, z3_mode_opt) {
-        ("Q-FX", None) => {
-            let stream = try_gen_q_fx_helly(101, events, window_size)?;
+        ("Q-FX", None) | ("Q-CALIB", None) => {
+            let stream = if workload == "Q-FX" {
+                try_gen_q_fx_helly(101, events, window_size)?
+            } else {
+                try_gen_q_calib_helly(202, events, window_size)?
+            };
             let mem0 = read_proc_status_kib();
             let (lats, verdicts) = run_helly_agentic(&stream, window_size);
             let mem1 = read_proc_status_kib();
-            let hwm1 = mem1.vm_hwm_kib.max(mem1.vm_rss_kib);
-            let hwm_mib = (hwm1 as f64) / 1024.0;
-            let row = format_agentic_lat_row(workload, window_size, &lats, hwm_mib, None, 0);
-            Ok(Rq2MemCellResult {
-                workload: workload.to_string(),
-                engine: "agentic-rv".to_string(),
+            let row = format_agentic_lat_row(workload, window_size, &lats, 0.0, None, 0);
+            Ok(build_rq2_mem_cell(
+                workload,
+                "agentic-rv",
                 window_size,
-                events: stream.len(),
-                process_peak_hwm_mib: hwm_mib,
-                z3_peak_hwm_mib: None,
-                baseline_rss_mib: (mem0.vm_rss_kib as f64) / 1024.0,
-                post_rss_mib: (mem1.vm_rss_kib as f64) / 1024.0,
-                timed_out: false,
-                metrics_prefix_cols: row[..12].to_vec(),
-                verdicts: verdicts.into_iter().map(Some).collect(),
-            })
-        }
-        ("Q-CALIB", None) => {
-            let stream = try_gen_q_calib_helly(202, events, window_size)?;
-            let mem0 = read_proc_status_kib();
-            let (lats, verdicts) = run_helly_agentic(&stream, window_size);
-            let mem1 = read_proc_status_kib();
-            let hwm1 = mem1.vm_hwm_kib.max(mem1.vm_rss_kib);
-            let hwm_mib = (hwm1 as f64) / 1024.0;
-            let row = format_agentic_lat_row(workload, window_size, &lats, hwm_mib, None, 0);
-            Ok(Rq2MemCellResult {
-                workload: workload.to_string(),
-                engine: "agentic-rv".to_string(),
-                window_size,
-                events: stream.len(),
-                process_peak_hwm_mib: hwm_mib,
-                z3_peak_hwm_mib: None,
-                baseline_rss_mib: (mem0.vm_rss_kib as f64) / 1024.0,
-                post_rss_mib: (mem1.vm_rss_kib as f64) / 1024.0,
-                timed_out: false,
-                metrics_prefix_cols: row[..12].to_vec(),
-                verdicts: verdicts.into_iter().map(Some).collect(),
-            })
+                stream.len(),
+                &mem0,
+                &mem1,
+                false,
+                false,
+                &row,
+                verdicts.into_iter().map(Some).collect(),
+            ))
         }
         ("Q-FX", Some(mode)) | ("Q-CALIB", Some(mode)) => {
             if workload == "Q-CALIB" && mode == Z3Mode::IncQe {
@@ -606,21 +649,18 @@ pub fn run_rq2_mem_cell(
                 &[],
             )?;
             let mem1 = read_proc_status_kib();
-            let hwm1 = mem1.vm_hwm_kib.max(mem1.vm_rss_kib);
-            let hwm_mib = (hwm1 as f64) / 1024.0;
-            Ok(Rq2MemCellResult {
-                workload: workload.to_string(),
-                engine: mode.label().to_string(),
+            Ok(build_rq2_mem_cell(
+                workload,
+                mode.label(),
                 window_size,
-                events: z3_vs.len(),
-                process_peak_hwm_mib: hwm_mib,
-                z3_peak_hwm_mib: Some(hwm_mib),
-                baseline_rss_mib: (mem0.vm_rss_kib as f64) / 1024.0,
-                post_rss_mib: (mem1.vm_rss_kib as f64) / 1024.0,
+                z3_vs.len(),
+                &mem0,
+                &mem1,
+                true,
                 timed_out,
-                metrics_prefix_cols: sum_row[..12].to_vec(),
-                verdicts: z3_vs.into_iter().map(step_verdict_to_opt).collect(),
-            })
+                &sum_row,
+                z3_vs.into_iter().map(step_verdict_to_opt).collect(),
+            ))
         }
         ("Q-CROSS", None) => {
             let cross_n = events.min(300);
@@ -633,35 +673,25 @@ pub fn run_rq2_mem_cell(
             let mem0 = read_proc_status_kib();
             let mut online_lra = compile_online_lra(&full_cross)
                 .map_err(|e| format!("compile_online_lra Q-CROSS: {e:?}"))?;
-            let mut lats = Vec::with_capacity(cross_n);
-            let mut verdicts = Vec::with_capacity(cross_n);
-            for i in 0..cross_n {
-                let ts = cross_trace.ts()[i].clone();
-                let snap = cross_trace.snapshots()[i].clone();
-                let t0 = Instant::now();
-                let ans = online_lra
-                    .step(ts, snap)
-                    .map_err(|e| format!("Q-CROSS online step {i}: {e:?}"))?;
-                lats.push(t0.elapsed().as_nanos());
-                verdicts.push(Some(ans));
-            }
+            let (lats, verdicts) = run_online_steps(cross_n, |i| {
+                online_lra
+                    .step(cross_trace.ts()[i].clone(), cross_trace.snapshots()[i].clone())
+                    .map_err(|e| format!("Q-CROSS online step {i}: {e:?}"))
+            })?;
             let mem1 = read_proc_status_kib();
-            let hwm1 = mem1.vm_hwm_kib.max(mem1.vm_rss_kib);
-            let hwm_mib = (hwm1 as f64) / 1024.0;
-            let row = format_agentic_lat_row(workload, window_size, &lats, hwm_mib, None, 0);
-            Ok(Rq2MemCellResult {
-                workload: workload.to_string(),
-                engine: "agentic-rv".to_string(),
+            let row = format_agentic_lat_row(workload, window_size, &lats, 0.0, None, 0);
+            Ok(build_rq2_mem_cell(
+                workload,
+                "agentic-rv",
                 window_size,
-                events: cross_n,
-                process_peak_hwm_mib: hwm_mib,
-                z3_peak_hwm_mib: None,
-                baseline_rss_mib: (mem0.vm_rss_kib as f64) / 1024.0,
-                post_rss_mib: (mem1.vm_rss_kib as f64) / 1024.0,
-                timed_out: false,
-                metrics_prefix_cols: row[..12].to_vec(),
+                cross_n,
+                &mem0,
+                &mem1,
+                false,
+                false,
+                &row,
                 verdicts,
-            })
+            ))
         }
         ("Q-CROSS", Some(Z3Mode::IncQf)) => {
             let cross_n = events.min(300);
@@ -698,22 +728,19 @@ pub fn run_rq2_mem_cell(
                 }
             }
             let mem1 = read_proc_status_kib();
-            let hwm1 = mem1.vm_hwm_kib.max(mem1.vm_rss_kib);
-            let hwm_mib = (hwm1 as f64) / 1024.0;
             let sum_row = summarize_z3_row(workload, Z3Mode::IncQf, window_size, &mon_cross);
-            Ok(Rq2MemCellResult {
-                workload: workload.to_string(),
-                engine: Z3Mode::IncQf.label().to_string(),
+            Ok(build_rq2_mem_cell(
+                workload,
+                Z3Mode::IncQf.label(),
                 window_size,
-                events: z3_vs.len(),
-                process_peak_hwm_mib: hwm_mib,
-                z3_peak_hwm_mib: Some(hwm_mib),
-                baseline_rss_mib: (mem0.vm_rss_kib as f64) / 1024.0,
-                post_rss_mib: (mem1.vm_rss_kib as f64) / 1024.0,
+                z3_vs.len(),
+                &mem0,
+                &mem1,
+                true,
                 timed_out,
-                metrics_prefix_cols: sum_row[..12].to_vec(),
-                verdicts: z3_vs.into_iter().map(step_verdict_to_opt).collect(),
-            })
+                &sum_row,
+                z3_vs.into_iter().map(step_verdict_to_opt).collect(),
+            ))
         }
         ("Q-SPLIT", None) => {
             let split_n = events.min(200);
@@ -721,35 +748,25 @@ pub fn run_rq2_mem_cell(
             let mem0 = read_proc_status_kib();
             let mut online_lia = compile_online_lia(&lia_f)
                 .map_err(|e| format!("compile_online_lia Q-SPLIT: {e:?}"))?;
-            let mut lats = Vec::with_capacity(split_n);
-            let mut verdicts = Vec::with_capacity(split_n);
-            for i in 0..split_n {
-                let ts = lia_trace.ts()[i].clone();
-                let snap = lia_trace.snapshots()[i].clone();
-                let t0 = Instant::now();
-                let ans = online_lia
-                    .step(ts, snap)
-                    .map_err(|e| format!("Q-SPLIT online step {i}: {e:?}"))?;
-                lats.push(t0.elapsed().as_nanos());
-                verdicts.push(Some(ans));
-            }
+            let (lats, verdicts) = run_online_steps(split_n, |i| {
+                online_lia
+                    .step(lia_trace.ts()[i].clone(), lia_trace.snapshots()[i].clone())
+                    .map_err(|e| format!("Q-SPLIT online step {i}: {e:?}"))
+            })?;
             let mem1 = read_proc_status_kib();
-            let hwm1 = mem1.vm_hwm_kib.max(mem1.vm_rss_kib);
-            let hwm_mib = (hwm1 as f64) / 1024.0;
-            let row = format_agentic_lat_row(workload, window_size, &lats, hwm_mib, None, 0);
-            Ok(Rq2MemCellResult {
-                workload: workload.to_string(),
-                engine: "agentic-rv".to_string(),
+            let row = format_agentic_lat_row(workload, window_size, &lats, 0.0, None, 0);
+            Ok(build_rq2_mem_cell(
+                workload,
+                "agentic-rv",
                 window_size,
-                events: split_n,
-                process_peak_hwm_mib: hwm_mib,
-                z3_peak_hwm_mib: None,
-                baseline_rss_mib: (mem0.vm_rss_kib as f64) / 1024.0,
-                post_rss_mib: (mem1.vm_rss_kib as f64) / 1024.0,
-                timed_out: false,
-                metrics_prefix_cols: row[..12].to_vec(),
+                split_n,
+                &mem0,
+                &mem1,
+                false,
+                false,
+                &row,
                 verdicts,
-            })
+            ))
         }
         ("Q-SPLIT", Some(Z3Mode::IncQe)) => {
             let split_n = events.min(200);
@@ -777,22 +794,19 @@ pub fn run_rq2_mem_cell(
                 }
             }
             let mem1 = read_proc_status_kib();
-            let hwm1 = mem1.vm_hwm_kib.max(mem1.vm_rss_kib);
-            let hwm_mib = (hwm1 as f64) / 1024.0;
             let sum_row = summarize_z3_row(workload, Z3Mode::IncQe, window_size, &mon_lia);
-            Ok(Rq2MemCellResult {
-                workload: workload.to_string(),
-                engine: Z3Mode::IncQe.label().to_string(),
+            Ok(build_rq2_mem_cell(
+                workload,
+                Z3Mode::IncQe.label(),
                 window_size,
-                events: z3_vs.len(),
-                process_peak_hwm_mib: hwm_mib,
-                z3_peak_hwm_mib: Some(hwm_mib),
-                baseline_rss_mib: (mem0.vm_rss_kib as f64) / 1024.0,
-                post_rss_mib: (mem1.vm_rss_kib as f64) / 1024.0,
+                z3_vs.len(),
+                &mem0,
+                &mem1,
+                true,
                 timed_out,
-                metrics_prefix_cols: sum_row[..12].to_vec(),
-                verdicts: z3_vs.into_iter().map(step_verdict_to_opt).collect(),
-            })
+                &sum_row,
+                z3_vs.into_iter().map(step_verdict_to_opt).collect(),
+            ))
         }
         (w, eng) => Err(format!(
             "unsupported rq2-mem-cell combination workload=`{w}` engine=`{eng:?}`"
@@ -809,111 +823,36 @@ fn invoke_rq2_mem_subprocess(
     timeout_ms: u32,
     rebuild_factor: usize,
 ) -> Result<Rq2MemCellResult, String> {
-    let out = Command::new(worker_bin)
-        .args([
-            "rq2-mem-cell",
+    let w_str = window_size.to_string();
+    let ev_str = events.to_string();
+    let to_str = timeout_ms.to_string();
+    let rf_str = rebuild_factor.to_string();
+    let res: Rq2MemCellResult = invoke_json_cell(
+        worker_bin,
+        "rq2-mem-cell",
+        &format!("{workload}/{engine}, w={window_size}"),
+        &[
             "--workload",
             workload,
             "--engine",
             engine,
             "--window",
-            &window_size.to_string(),
+            &w_str,
             "--events",
-            &events.to_string(),
+            &ev_str,
             "--timeout-ms",
-            &timeout_ms.to_string(),
+            &to_str,
             "--rebuild-factor",
-            &rebuild_factor.to_string(),
-        ])
-        .output()
-        .map_err(|e| {
-            format!(
-                "spawn rq2-mem-cell `{}` ({workload}/{engine}, w={window_size}): {e}",
-                worker_bin.display()
-            )
-        })?;
-    if !out.status.success() {
-        return Err(format!(
-            "rq2-mem-cell ({workload}/{engine}, w={window_size}) failed (exit={:?}): {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let stdout_s = String::from_utf8_lossy(&out.stdout);
-    let val = IterJsonValue::parse_unique(stdout_s.trim(), "Rq2MemCellResult")?;
-    let req_str = |k: &str| -> Result<String, String> {
-        val.get(k)
-            .and_then(IterJsonValue::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| format!("missing string `{k}` in rq2-mem-cell output"))
-    };
-    let req_f64 = |k: &str| -> Result<f64, String> {
-        val.get(k)
-            .and_then(IterJsonValue::as_f64)
-            .ok_or_else(|| format!("missing finite float `{k}` in rq2-mem-cell output"))
-    };
-    let req_bool = |k: &str| -> Result<bool, String> {
-        val.get(k)
-            .and_then(IterJsonValue::as_bool)
-            .ok_or_else(|| format!("missing bool `{k}` in rq2-mem-cell output"))
-    };
-    let req_usize = |k: &str| -> Result<usize, String> {
-        let u = val
-            .get(k)
-            .and_then(IterJsonValue::as_u64)
-            .ok_or_else(|| format!("missing u64 `{k}` in rq2-mem-cell output"))?;
-        usize::try_from(u).map_err(|_| format!("`{k}` overflows usize"))
-    };
-    let z3_peak_hwm_mib = match val.get("z3_peak_hwm_mib") {
-        Some(IterJsonValue::Null) | None => None,
-        Some(v) => Some(
-            v.as_f64()
-                .ok_or("invalid float `z3_peak_hwm_mib` in rq2-mem-cell output")?,
-        ),
-    };
-    let prefix_arr = val
-        .get("metrics_prefix_cols")
-        .and_then(IterJsonValue::as_array)
-        .ok_or("missing `metrics_prefix_cols` array in rq2-mem-cell output")?;
-    let mut metrics_prefix_cols = Vec::with_capacity(prefix_arr.len());
-    for item in prefix_arr {
-        metrics_prefix_cols.push(
-            item.as_str()
-                .ok_or("non-string element in `metrics_prefix_cols`")?
-                .to_string(),
-        );
-    }
-    if metrics_prefix_cols.len() != 12 {
+            &rf_str,
+        ],
+    )?;
+    if res.metrics_prefix_cols.len() != 12 {
         return Err(format!(
             "expected 12 `metrics_prefix_cols`, got {}",
-            metrics_prefix_cols.len()
+            res.metrics_prefix_cols.len()
         ));
     }
-    let verdicts_arr = val
-        .get("verdicts")
-        .and_then(IterJsonValue::as_array)
-        .ok_or("missing `verdicts` array in rq2-mem-cell output")?;
-    let mut verdicts = Vec::with_capacity(verdicts_arr.len());
-    for item in verdicts_arr {
-        match item {
-            IterJsonValue::Null => verdicts.push(None),
-            IterJsonValue::Bool(b) => verdicts.push(Some(*b)),
-            _ => return Err("unexpected element type in `verdicts`".to_string()),
-        }
-    }
-    Ok(Rq2MemCellResult {
-        workload: req_str("workload")?,
-        engine: req_str("engine")?,
-        window_size: req_usize("window_size")?,
-        events: req_usize("events")?,
-        process_peak_hwm_mib: req_f64("process_peak_hwm_mib")?,
-        z3_peak_hwm_mib,
-        baseline_rss_mib: req_f64("baseline_rss_mib")?,
-        post_rss_mib: req_f64("post_rss_mib")?,
-        timed_out: req_bool("timed_out")?,
-        metrics_prefix_cols,
-        verdicts,
-    })
+    Ok(res)
 }
 
 fn assemble_rq2_scaling_row(cell: &Rq2MemCellResult, parity_mismatch: usize) -> Vec<String> {
@@ -925,6 +864,80 @@ fn assemble_rq2_scaling_row(cell: &Rq2MemCellResult, parity_mismatch: usize) -> 
     });
     row.push(parity_mismatch.to_string());
     row
+}
+
+fn eval_rq2_z3_cell(
+    worker_bin: &Path,
+    workload: &str,
+    engine: &str,
+    window_size: usize,
+    cfg: &Rq2Config,
+    ref_slice: &[bool],
+) -> Result<(Vec<StepVerdict>, bool, Vec<String>), String> {
+    let cell = invoke_rq2_mem_subprocess(
+        worker_bin,
+        workload,
+        engine,
+        window_size,
+        cfg.events,
+        cfg.timeout_ms,
+        cfg.rebuild_factor,
+    )?;
+    let sv: Vec<StepVerdict> = cell.verdicts.iter().copied().map(opt_to_step_verdict).collect();
+    let mm = count_z3_parity_mismatches(&sv, ref_slice, !cell.timed_out);
+    let row = assemble_rq2_scaling_row(&cell, mm);
+    Ok((sv, cell.timed_out, row))
+}
+
+fn run_rq2_workload_cells(
+    worker_bin: &Path,
+    workload: &str,
+    window_size: usize,
+    cfg: &Rq2Config,
+    ref_verdicts: &[bool],
+    primary_z3: Option<(&str, usize)>,
+    scaling_rows: &mut Vec<Vec<String>>,
+) -> Result<(), String> {
+    let ag_cell = invoke_rq2_mem_subprocess(
+        worker_bin,
+        workload,
+        "agentic-rv",
+        window_size,
+        cfg.events,
+        cfg.timeout_ms,
+        cfg.rebuild_factor,
+    )?;
+    let ag_verdicts: Vec<bool> = ag_cell
+        .verdicts
+        .iter()
+        .map(|o| o.ok_or_else(|| format!("missing bool verdict from {workload} agentic-rv")))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if let Some((z3_engine, z3_budget)) = primary_z3 {
+        let (z3_sv, z3_timed_out, z3_row) = eval_rq2_z3_cell(
+            worker_bin,
+            workload,
+            z3_engine,
+            window_size,
+            cfg,
+            &ref_verdicts[..z3_budget],
+        )?;
+        let ag_mm = count_online_vs_ref_and_z3(
+            &ag_verdicts[..z3_budget],
+            &ref_verdicts[..z3_budget],
+            &z3_sv,
+            !z3_timed_out,
+        ) + count_bool_parity_mismatches(
+            &ag_verdicts[z3_budget..],
+            &ref_verdicts[z3_budget..],
+        );
+        scaling_rows.push(assemble_rq2_scaling_row(&ag_cell, ag_mm));
+        scaling_rows.push(z3_row);
+    } else {
+        let ag_mm = count_bool_parity_mismatches(&ag_verdicts, ref_verdicts);
+        scaling_rows.push(assemble_rq2_scaling_row(&ag_cell, ag_mm));
+    }
+    Ok(())
 }
 
 pub fn run_bench_rq2(cfg: &Rq2Config, out_dir: &Path) -> Result<(), String> {
@@ -963,11 +976,7 @@ pub fn run_bench_rq2_with_bin(
     let _ = try_alloc_vec::<(ExactRat, HellyEventInput)>(cfg.tail_events, "Rq2Config.tail_events")?;
 
     let resolved_worker = resolve_worker_bin(worker_bin)?;
-    let prov_comment = collect_csv_provenance_comment(
-        &discover_workspace_root(),
-        read_host_cpu_model(),
-        "cpu".to_string(),
-    )?;
+    let prov_comment = provenance_comment("cpu")?;
     let mut scaling_rows = Vec::new();
     let mut tail_rows = Vec::new();
 
@@ -975,104 +984,40 @@ pub fn run_bench_rq2_with_bin(
         let fx_stream = try_gen_q_fx_helly(101, cfg.events, w)?;
         let fx_events: Vec<HellyEventInput> = fx_stream.iter().map(|(_, ev)| ev.clone()).collect();
         let fx_naive = eval_naive_event_stream_rescan(&fx_events, w);
-        let fx_ag_cell = invoke_rq2_mem_subprocess(
+        run_rq2_workload_cells(
             &resolved_worker,
             "Q-FX",
-            "agentic-rv",
             w,
-            cfg.events,
-            cfg.timeout_ms,
-            cfg.rebuild_factor,
-        )?;
-        let fx_qf_cell = invoke_rq2_mem_subprocess(
-            &resolved_worker,
-            "Q-FX",
-            "Z3-Inc-QF",
-            w,
-            cfg.events,
-            cfg.timeout_ms,
-            cfg.rebuild_factor,
-        )?;
-        let fx_ag_verdicts: Vec<bool> = fx_ag_cell
-            .verdicts
-            .iter()
-            .map(|o| o.ok_or("missing bool verdict from agentic-rv"))
-            .collect::<Result<Vec<_>, _>>()?;
-        let fx_qf_sv: Vec<StepVerdict> =
-            fx_qf_cell.verdicts.iter().copied().map(opt_to_step_verdict).collect();
-        let fx_ag_mismatch = count_online_vs_ref_and_z3(
-            &fx_ag_verdicts,
+            cfg,
             &fx_naive,
-            &fx_qf_sv,
-            !fx_qf_cell.timed_out,
-        );
-        let fx_qf_mismatch =
-            count_z3_parity_mismatches(&fx_qf_sv, &fx_naive, !fx_qf_cell.timed_out);
-        scaling_rows.push(assemble_rq2_scaling_row(&fx_ag_cell, fx_ag_mismatch));
-        scaling_rows.push(assemble_rq2_scaling_row(&fx_qf_cell, fx_qf_mismatch));
+            Some(("Z3-Inc-QF", fx_naive.len())),
+            &mut scaling_rows,
+        )?;
         if w <= 100 {
             let qe_len = cfg.events.min(120);
-            let fx_qe_cell = invoke_rq2_mem_subprocess(
+            let (_, _, qe_row) = eval_rq2_z3_cell(
                 &resolved_worker,
                 "Q-FX",
                 "Z3-Inc-QE",
                 w,
-                cfg.events,
-                cfg.timeout_ms,
-                cfg.rebuild_factor,
-            )?;
-            let fx_qe_sv: Vec<StepVerdict> =
-                fx_qe_cell.verdicts.iter().copied().map(opt_to_step_verdict).collect();
-            let fx_qe_mismatch = count_z3_parity_mismatches(
-                &fx_qe_sv,
+                cfg,
                 &fx_naive[..qe_len],
-                !fx_qe_cell.timed_out,
-            );
-            scaling_rows.push(assemble_rq2_scaling_row(&fx_qe_cell, fx_qe_mismatch));
+            )?;
+            scaling_rows.push(qe_row);
         }
 
         let cal_stream = try_gen_q_calib_helly(202, cfg.events, w)?;
         let cal_events: Vec<HellyEventInput> = cal_stream.iter().map(|(_, ev)| ev.clone()).collect();
         let cal_naive = eval_naive_event_stream_rescan(&cal_events, w);
-        let cal_ag_cell = invoke_rq2_mem_subprocess(
+        run_rq2_workload_cells(
             &resolved_worker,
             "Q-CALIB",
-            "agentic-rv",
             w,
-            cfg.events,
-            cfg.timeout_ms,
-            cfg.rebuild_factor,
-        )?;
-        let cal_qf_cell = invoke_rq2_mem_subprocess(
-            &resolved_worker,
-            "Q-CALIB",
-            "Z3-Inc-QF",
-            w,
-            cfg.events,
-            cfg.timeout_ms,
-            cfg.rebuild_factor,
-        )?;
-        let cal_ag_verdicts: Vec<bool> = cal_ag_cell
-            .verdicts
-            .iter()
-            .map(|o| o.ok_or("missing bool verdict from agentic-rv"))
-            .collect::<Result<Vec<_>, _>>()?;
-        let cal_qf_sv: Vec<StepVerdict> = cal_qf_cell
-            .verdicts
-            .iter()
-            .copied()
-            .map(opt_to_step_verdict)
-            .collect();
-        let cal_ag_mismatch = count_online_vs_ref_and_z3(
-            &cal_ag_verdicts,
+            cfg,
             &cal_naive,
-            &cal_qf_sv,
-            !cal_qf_cell.timed_out,
-        );
-        let cal_qf_mismatch =
-            count_z3_parity_mismatches(&cal_qf_sv, &cal_naive, !cal_qf_cell.timed_out);
-        scaling_rows.push(assemble_rq2_scaling_row(&cal_ag_cell, cal_ag_mismatch));
-        scaling_rows.push(assemble_rq2_scaling_row(&cal_qf_cell, cal_qf_mismatch));
+            Some(("Z3-Inc-QF", cal_naive.len())),
+            &mut scaling_rows,
+        )?;
 
         let cross_n = cfg.events.min(300);
         let (iv, lhs, rhs, cross_trace) = try_gen_q_cross_since(303, cross_n, w)?;
@@ -1090,52 +1035,15 @@ pub fn run_bench_rq2_with_bin(
                 .map_err(|e| format!("Q-CROSS try_eval_plan {i}: {e:?}"))?;
             cross_ref_verdicts.push(v);
         }
-        let cross_z3_budget = cross_n.min(150);
-        let cross_ag_cell = invoke_rq2_mem_subprocess(
+        run_rq2_workload_cells(
             &resolved_worker,
             "Q-CROSS",
-            "agentic-rv",
             w,
-            cfg.events,
-            cfg.timeout_ms,
-            cfg.rebuild_factor,
+            cfg,
+            &cross_ref_verdicts,
+            Some(("Z3-Inc-QF", cross_n.min(150))),
+            &mut scaling_rows,
         )?;
-        let cross_qf_cell = invoke_rq2_mem_subprocess(
-            &resolved_worker,
-            "Q-CROSS",
-            "Z3-Inc-QF",
-            w,
-            cfg.events,
-            cfg.timeout_ms,
-            cfg.rebuild_factor,
-        )?;
-        let cross_ag_verdicts: Vec<bool> = cross_ag_cell
-            .verdicts
-            .iter()
-            .map(|o| o.ok_or("missing bool verdict from Q-CROSS agentic-rv"))
-            .collect::<Result<Vec<_>, _>>()?;
-        let cross_qf_sv: Vec<StepVerdict> = cross_qf_cell
-            .verdicts
-            .iter()
-            .copied()
-            .map(opt_to_step_verdict)
-            .collect();
-        let cross_ag_mismatch = count_online_vs_ref_and_z3(
-            &cross_ag_verdicts[..cross_z3_budget],
-            &cross_ref_verdicts[..cross_z3_budget],
-            &cross_qf_sv,
-            !cross_qf_cell.timed_out,
-        ) + count_bool_parity_mismatches(
-            &cross_ag_verdicts[cross_z3_budget..],
-            &cross_ref_verdicts[cross_z3_budget..],
-        );
-        let cross_qf_mismatch = count_z3_parity_mismatches(
-            &cross_qf_sv,
-            &cross_ref_verdicts[..cross_z3_budget],
-            !cross_qf_cell.timed_out,
-        );
-        scaling_rows.push(assemble_rq2_scaling_row(&cross_ag_cell, cross_ag_mismatch));
-        scaling_rows.push(assemble_rq2_scaling_row(&cross_qf_cell, cross_qf_mismatch));
 
         let split_n = cfg.events.min(200);
         let (lia_f, lia_trace) = try_gen_q_split_lia(404, split_n, w)?;
@@ -1147,61 +1055,15 @@ pub fn run_bench_rq2_with_bin(
                 .map_err(|e| format!("Q-SPLIT try_eval_lia_plan {i}: {e:?}"))?;
             split_ref_verdicts.push(v);
         }
-        let split_ag_cell = invoke_rq2_mem_subprocess(
+        run_rq2_workload_cells(
             &resolved_worker,
             "Q-SPLIT",
-            "agentic-rv",
             w,
-            cfg.events,
-            cfg.timeout_ms,
-            cfg.rebuild_factor,
+            cfg,
+            &split_ref_verdicts,
+            (w <= 500).then_some(("Z3-Inc-QE", split_n.min(80))),
+            &mut scaling_rows,
         )?;
-        let split_ag_verdicts: Vec<bool> = split_ag_cell
-            .verdicts
-            .iter()
-            .map(|o| o.ok_or("missing bool verdict from Q-SPLIT agentic-rv"))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut split_z3_row: Option<Vec<String>> = None;
-        let split_ag_mismatch = if w <= 500 {
-            let split_z3_budget = split_n.min(80);
-            let split_qe_cell = invoke_rq2_mem_subprocess(
-                &resolved_worker,
-                "Q-SPLIT",
-                "Z3-Inc-QE",
-                w,
-                cfg.events,
-                cfg.timeout_ms,
-                cfg.rebuild_factor,
-            )?;
-            let split_qe_sv: Vec<StepVerdict> = split_qe_cell
-                .verdicts
-                .iter()
-                .copied()
-                .map(opt_to_step_verdict)
-                .collect();
-            let split_qe_mismatch = count_z3_parity_mismatches(
-                &split_qe_sv,
-                &split_ref_verdicts[..split_z3_budget],
-                !split_qe_cell.timed_out,
-            );
-            split_z3_row = Some(assemble_rq2_scaling_row(&split_qe_cell, split_qe_mismatch));
-            count_online_vs_ref_and_z3(
-                &split_ag_verdicts[..split_z3_budget],
-                &split_ref_verdicts[..split_z3_budget],
-                &split_qe_sv,
-                !split_qe_cell.timed_out,
-            ) + count_bool_parity_mismatches(
-                &split_ag_verdicts[split_z3_budget..],
-                &split_ref_verdicts[split_z3_budget..],
-            )
-        } else {
-            count_bool_parity_mismatches(&split_ag_verdicts, &split_ref_verdicts)
-        };
-        scaling_rows.push(assemble_rq2_scaling_row(&split_ag_cell, split_ag_mismatch));
-        if let Some(row) = split_z3_row {
-            scaling_rows.push(row);
-        }
     }
 
     // Fig 2(b) Per-Event Tail Trajectory over tail_events
@@ -1363,7 +1225,7 @@ fn build_partitioned_trace(
     Ok((ptrace, iv, observed_tenants))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rq3MemCellResult {
     pub engine: String,
     pub tenants: usize,
@@ -1381,45 +1243,59 @@ pub struct Rq3MemCellResult {
 
 impl Rq3MemCellResult {
     pub fn to_json_string(&self) -> String {
-        format!(
-            concat!(
-                "{{\"engine\":\"{}\",\"tenants\":{},\"observed_tenants\":{},\"events_per_tenant\":{},",
-                "\"process_peak_hwm_mib\":{:.6},\"baseline_rss_mib\":{:.6},\"post_rss_mib\":{:.6},",
-                "\"hwm_delta_mib\":{:.6},\"rss_delta_mib\":{:.6},\"bytes_per_tenant_hwm_delta\":{:.2},",
-                "\"verdict_parity\":\"{}\",\"status\":\"{}\"}}"
-            ),
-            self.engine,
-            self.tenants,
-            self.observed_tenants,
-            self.events_per_tenant,
-            self.process_peak_hwm_mib,
-            self.baseline_rss_mib,
-            self.post_rss_mib,
-            self.hwm_delta_mib,
-            self.rss_delta_mib,
-            self.bytes_per_tenant_hwm_delta,
-            self.verdict_parity,
-            self.status,
-        )
+        serde_json::to_string(self).expect("serialize Rq3MemCellResult")
     }
 }
 
-fn partition_trace_by_tenant(ptrace: &PartitionedTrace) -> Vec<Vec<(usize, ExactRat, bool, bool)>> {
+fn build_rq3_mem_cell(
+    engine: &str,
+    tenants: usize,
+    observed_tenants: usize,
+    events_per_tenant: usize,
+    mem0: &ProcMemKib,
+    mem1: &ProcMemKib,
+) -> Rq3MemCellResult {
+    let mem = summarize_proc_mem(mem0, mem1);
+    let bytes_delta = (u128::from(mem.hwm_delta_kib) * 1024) as f64 / (observed_tenants as f64);
+    Rq3MemCellResult {
+        engine: engine.to_string(),
+        tenants,
+        observed_tenants,
+        events_per_tenant,
+        process_peak_hwm_mib: mem.process_peak_hwm_mib,
+        baseline_rss_mib: mem.baseline_rss_mib,
+        post_rss_mib: mem.post_rss_mib,
+        hwm_delta_mib: mem.hwm_delta_mib,
+        rss_delta_mib: mem.rss_delta_mib,
+        bytes_per_tenant_hwm_delta: bytes_delta,
+        verdict_parity: "ok".to_string(),
+        status: "ok".to_string(),
+    }
+}
+
+fn prepare_z3_since_shards(ptrace: &PartitionedTrace) -> Vec<Vec<(usize, ExactRat, Snapshot)>> {
     let mut key_to_pid: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut per_tenant: Vec<Vec<(usize, ExactRat, bool, bool)>> = Vec::new();
+    let mut shards: Vec<Vec<(usize, ExactRat, Snapshot)>> = Vec::new();
     for idx in 0..ptrace.keys.len() {
         let k_str = ptrace.keys[idx].0[0].as_str();
         let pid = if let Some(&id) = key_to_pid.get(k_str) {
             id
         } else {
-            let id = per_tenant.len();
-            per_tenant.push(Vec::new());
+            let id = shards.len();
+            shards.push(Vec::new());
             key_to_pid.insert(k_str, id);
             id
         };
-        per_tenant[pid].push((idx, ptrace.ts[idx].clone(), ptrace.theta[idx], ptrace.eta[idx]));
+        let mut snap = Snapshot::new();
+        if ptrace.theta[idx] {
+            snap.insert("theta", vec![vec![]]);
+        }
+        if ptrace.eta[idx] {
+            snap.insert("eta", vec![vec![]]);
+        }
+        shards[pid].push((idx, ptrace.ts[idx].clone(), snap));
     }
-    per_tenant
+    shards
 }
 
 fn eval_cpu_1t_partitioned_since(ptrace: &PartitionedTrace, iv: &Interval) -> Vec<bool> {
@@ -1442,17 +1318,6 @@ fn eval_cpu_1t_partitioned_since(ptrace: &PartitionedTrace, iv: &Interval) -> Ve
     out
 }
 
-fn make_since_bool_snapshot(theta: bool, eta: bool) -> Snapshot {
-    let mut snap = Snapshot::new();
-    if theta {
-        snap.insert("theta", vec![vec![]]);
-    }
-    if eta {
-        snap.insert("eta", vec![vec![]]);
-    }
-    snap
-}
-
 fn since_bool_lhs_rhs() -> (CoreFormula, CoreFormula) {
     (
         CoreFormula::Rel {
@@ -1466,109 +1331,19 @@ fn since_bool_lhs_rhs() -> (CoreFormula, CoreFormula) {
     )
 }
 
-fn verify_ts_helly_stream_parity(
-    stream: &[(ExactRat, HellyEventInput)],
-    window_size: usize,
-    got: &[bool],
-) -> Result<(), String> {
-    if stream.len() != got.len() {
-        return Err(format!(
-            "q_calib_long_stream length mismatch: expected {}, got {}",
-            stream.len(),
-            got.len()
-        ));
+fn eval_z3_shard_since(
+    events: &[(usize, ExactRat, Snapshot)],
+    iv: &Interval,
+    lhs: &CoreFormula,
+    rhs: &CoreFormula,
+) -> Result<Vec<(usize, Option<bool>)>, String> {
+    let mut mon = IncrementalZ3Monitor::new(Z3BaselineConfig::qf_lra());
+    let mut out = Vec::with_capacity(events.len());
+    for (orig_idx, ts, snap) in events {
+        let zv = mon.step_since_shared(ts.clone(), iv, lhs, rhs, snap, &[], &[])?;
+        out.push((*orig_idx, zv.as_bool()));
     }
-    let w_rat = window_span_rat(window_size);
-    let mut active_indices: VecDeque<usize> = VecDeque::new();
-    let mut false_guards: usize = 0;
-    let mut lowers_map: BTreeMap<(ExactRat, bool), usize> = BTreeMap::new();
-    let mut uppers_map: BTreeMap<(ExactRat, bool), usize> = BTreeMap::new();
-    let mut excls_map: BTreeMap<ExactRat, usize> = BTreeMap::new();
-
-    for (i, (ts, ev)) in stream.iter().enumerate() {
-        while let Some(&front_idx) = active_indices.front() {
-            if ts.sub(&stream[front_idx].0).le_rat(&w_rat) {
-                break;
-            }
-            active_indices.pop_front();
-            let old_ev = &stream[front_idx].1;
-            if !old_ev.guard_ok {
-                false_guards -= 1;
-            }
-            for lb in &old_ev.lowers {
-                if let LowerBound::Finite { val, strict } = lb {
-                    let key = (val.clone(), *strict);
-                    if let Some(cnt) = lowers_map.get_mut(&key) {
-                        *cnt -= 1;
-                        if *cnt == 0 {
-                            lowers_map.remove(&key);
-                        }
-                    }
-                }
-            }
-            for ub in &old_ev.uppers {
-                if let UpperBound::Finite { val, strict } = ub {
-                    let key = (val.clone(), *strict);
-                    if let Some(cnt) = uppers_map.get_mut(&key) {
-                        *cnt -= 1;
-                        if *cnt == 0 {
-                            uppers_map.remove(&key);
-                        }
-                    }
-                }
-            }
-            for ex in &old_ev.excluded {
-                if let Some(cnt) = excls_map.get_mut(ex) {
-                    *cnt -= 1;
-                    if *cnt == 0 {
-                        excls_map.remove(ex);
-                    }
-                }
-            }
-        }
-
-        active_indices.push_back(i);
-        if !ev.guard_ok {
-            false_guards += 1;
-        }
-        for lb in &ev.lowers {
-            if let LowerBound::Finite { val, strict } = lb {
-                *lowers_map.entry((val.clone(), *strict)).or_insert(0) += 1;
-            }
-        }
-        for ub in &ev.uppers {
-            if let UpperBound::Finite { val, strict } = ub {
-                *uppers_map.entry((val.clone(), *strict)).or_insert(0) += 1;
-            }
-        }
-        for ex in &ev.excluded {
-            *excls_map.entry(ex.clone()).or_insert(0) += 1;
-        }
-
-        let lowers_vec: Vec<LowerBound> = lowers_map
-            .keys()
-            .map(|(val, strict)| LowerBound::Finite {
-                val: val.clone(),
-                strict: *strict,
-            })
-            .collect();
-        let uppers_vec: Vec<UpperBound> = uppers_map
-            .keys()
-            .map(|(val, strict)| UpperBound::Finite {
-                val: val.clone(),
-                strict: *strict,
-            })
-            .collect();
-        let excls_vec: Vec<ExactRat> = excls_map.keys().cloned().collect();
-        let expected = helly_decide(false_guards == 0, &lowers_vec, &uppers_vec, &excls_vec).0;
-        if got[i] != expected {
-            return Err(format!(
-                "q_calib_long_stream parity mismatch @ {i}: got {}, expected {expected}",
-                got[i]
-            ));
-        }
-    }
-    Ok(())
+    Ok(out)
 }
 
 fn format_throughput_meps(total_ev: usize, ms: f64) -> String {
@@ -1633,7 +1408,7 @@ pub fn run_rq3_mem_cell(
             let got = CpuSimBackend::new(256, GpuBoundsMode::MergePath)
                 .launch_segmented_since(&csr, iv_gpu)
                 .map_err(|e| format!("rq3-mem-cell csr eval: {e:?}"))?;
-            let mem1 = read_proc_status_kib();
+            let hwm_mem = read_proc_status_kib();
             drop(csr);
 
             let ref_verdicts = eval_cpu_1t_partitioned_since(&ptrace, &iv);
@@ -1643,38 +1418,18 @@ pub fn run_rq3_mem_cell(
                 ));
             }
 
-            let hwm1 = mem1.vm_hwm_kib.max(mem1.vm_rss_kib);
-            let hwm_delta_kib = hwm1.saturating_sub(mem0.vm_hwm_kib);
-            let rss_delta_kib = mem1.vm_rss_kib.saturating_sub(mem0.vm_rss_kib);
-            let bytes_delta = (u128::from(hwm_delta_kib) * 1024) as f64 / (observed_tenants as f64);
-            Ok(Rq3MemCellResult {
-                engine: engine.to_string(),
+            Ok(build_rq3_mem_cell(
+                engine,
                 tenants,
                 observed_tenants,
                 events_per_tenant,
-                process_peak_hwm_mib: (hwm1 as f64) / 1024.0,
-                baseline_rss_mib: (mem0.vm_rss_kib as f64) / 1024.0,
-                post_rss_mib: (mem1.vm_rss_kib as f64) / 1024.0,
-                hwm_delta_mib: (hwm_delta_kib as f64) / 1024.0,
-                rss_delta_mib: (rss_delta_kib as f64) / 1024.0,
-                bytes_per_tenant_hwm_delta: bytes_delta,
-                verdict_parity: "ok".to_string(),
-                status: "ok".to_string(),
-            })
+                &mem0,
+                &hwm_mem,
+            ))
         }
         "z3-since" => {
-            let shards = partition_trace_by_tenant(&ptrace);
+            let shard_snaps = prepare_z3_since_shards(&ptrace);
             let (lhs, rhs) = since_bool_lhs_rhs();
-            let shard_snaps: Vec<Vec<(usize, ExactRat, Snapshot)>> = shards
-                .iter()
-                .map(|evs| {
-                    evs.iter()
-                        .map(|&(idx, ref ts, th, et)| {
-                            (idx, ts.clone(), make_since_bool_snapshot(th, et))
-                        })
-                        .collect()
-                })
-                .collect();
 
             let mem0 = read_proc_status_kib();
             let mut live_monitors: Vec<IncrementalZ3Monitor> = (0..shard_snaps.len())
@@ -1709,24 +1464,14 @@ pub fn run_rq3_mem_cell(
                 }
             }
 
-            let hwm1 = mem1.vm_hwm_kib.max(mem1.vm_rss_kib);
-            let hwm_delta_kib = hwm1.saturating_sub(mem0.vm_hwm_kib);
-            let rss_delta_kib = mem1.vm_rss_kib.saturating_sub(mem0.vm_rss_kib);
-            let bytes_delta = (u128::from(hwm_delta_kib) * 1024) as f64 / (observed_tenants as f64);
-            Ok(Rq3MemCellResult {
-                engine: engine.to_string(),
+            Ok(build_rq3_mem_cell(
+                engine,
                 tenants,
                 observed_tenants,
                 events_per_tenant,
-                process_peak_hwm_mib: (hwm1 as f64) / 1024.0,
-                baseline_rss_mib: (mem0.vm_rss_kib as f64) / 1024.0,
-                post_rss_mib: (mem1.vm_rss_kib as f64) / 1024.0,
-                hwm_delta_mib: (hwm_delta_kib as f64) / 1024.0,
-                rss_delta_mib: (rss_delta_kib as f64) / 1024.0,
-                bytes_per_tenant_hwm_delta: bytes_delta,
-                verdict_parity: "ok".to_string(),
-                status: "ok".to_string(),
-            })
+                &mem0,
+                &mem1,
+            ))
         }
         other => Err(format!(
             "unsupported rq3-mem-cell engine `{other}`; expected `agentic-rv-csr` or `z3-since`"
@@ -1766,64 +1511,68 @@ fn invoke_rq3_mem_subprocess(
     tenants: usize,
     events_per_tenant: usize,
 ) -> Result<Rq3MemCellResult, String> {
-    let out = Command::new(worker_bin)
-        .args([
-            "rq3-mem-cell",
+    let p_str = tenants.to_string();
+    let e_str = events_per_tenant.to_string();
+    invoke_json_cell(
+        worker_bin,
+        "rq3-mem-cell",
+        &format!("{engine}, p={tenants}"),
+        &[
             "--engine",
             engine,
             "--tenants",
-            &tenants.to_string(),
+            &p_str,
             "--events-per-tenant",
-            &events_per_tenant.to_string(),
-        ])
-        .output()
-        .map_err(|e| {
-            format!(
-                "spawn rq3-mem-cell `{}` ({engine}, p={tenants}): {e}",
-                worker_bin.display()
-            )
-        })?;
-    if !out.status.success() {
-        return Err(format!(
-            "rq3-mem-cell ({engine}, p={tenants}) failed (exit={:?}): {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let stdout_s = String::from_utf8_lossy(&out.stdout);
-    let val = IterJsonValue::parse_unique(stdout_s.trim(), "Rq3MemCellResult")?;
-    let req_f64 = |k: &str| -> Result<f64, String> {
-        val.get(k)
-            .and_then(IterJsonValue::as_f64)
-            .ok_or_else(|| format!("missing finite float `{k}` in rq3-mem-cell output"))
-    };
-    let req_str = |k: &str| -> Result<String, String> {
-        val.get(k)
-            .and_then(IterJsonValue::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| format!("missing string `{k}` in rq3-mem-cell output"))
-    };
-    let req_usize = |k: &str| -> Result<usize, String> {
-        let u = val
-            .get(k)
-            .and_then(IterJsonValue::as_u64)
-            .ok_or_else(|| format!("missing u64 `{k}` in rq3-mem-cell output"))?;
-        usize::try_from(u).map_err(|_| format!("`{k}` overflows usize"))
-    };
-    Ok(Rq3MemCellResult {
-        engine: req_str("engine")?,
-        tenants,
-        observed_tenants: req_usize("observed_tenants")?,
-        events_per_tenant,
-        process_peak_hwm_mib: req_f64("process_peak_hwm_mib")?,
-        baseline_rss_mib: req_f64("baseline_rss_mib")?,
-        post_rss_mib: req_f64("post_rss_mib")?,
-        hwm_delta_mib: req_f64("hwm_delta_mib")?,
-        rss_delta_mib: req_f64("rss_delta_mib")?,
-        bytes_per_tenant_hwm_delta: req_f64("bytes_per_tenant_hwm_delta")?,
-        verdict_parity: req_str("verdict_parity")?,
-        status: req_str("status")?,
-    })
+            &e_str,
+        ],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_rq3_tput_row(
+    rows: &mut Vec<Vec<String>>,
+    benchmark: &str,
+    backend: &str,
+    tenants: usize,
+    observed_tenants: usize,
+    total_ev: usize,
+    elapsed_ms: f64,
+    phase_timings: Option<(f64, f64, f64)>,
+    gpu_device: String,
+) {
+    let (k_col, h2d_col, d2h_col, k_tput_col) = format_cuda_phase_cols(total_ev, phase_timings);
+    rows.push(vec![
+        benchmark.to_string(),
+        backend.to_string(),
+        tenants.to_string(),
+        observed_tenants.to_string(),
+        total_ev.to_string(),
+        format!("{elapsed_ms:.3}"),
+        k_col,
+        h2d_col,
+        d2h_col,
+        format_throughput_meps(total_ev, elapsed_ms),
+        k_tput_col,
+        "ok".to_string(),
+        gpu_device,
+    ]);
+}
+
+fn rq3_mem_row(cell: Rq3MemCellResult) -> Vec<String> {
+    vec![
+        cell.engine,
+        cell.tenants.to_string(),
+        cell.observed_tenants.to_string(),
+        cell.events_per_tenant.to_string(),
+        format!("{:.3}", cell.process_peak_hwm_mib),
+        format!("{:.3}", cell.baseline_rss_mib),
+        format!("{:.3}", cell.post_rss_mib),
+        format!("{:.3}", cell.hwm_delta_mib),
+        format!("{:.3}", cell.rss_delta_mib),
+        format!("{:.1}", cell.bytes_per_tenant_hwm_delta),
+        cell.verdict_parity,
+        cell.status,
+    ]
 }
 
 pub fn run_bench_rq3(cfg: &Rq3Config, out_dir: &Path) -> Result<(), String> {
@@ -1863,11 +1612,7 @@ pub fn run_bench_rq3_with_bin(
     } else {
         "none (CpuSimBackend)".to_string()
     };
-    let prov_comment = collect_csv_provenance_comment(
-        &discover_workspace_root(),
-        read_host_cpu_model(),
-        rq3_gpu_label,
-    )?;
+    let prov_comment = provenance_comment(&rq3_gpu_label)?;
     let mut tput_rows = Vec::new();
     let mut mem_rows = Vec::new();
 
@@ -1881,22 +1626,17 @@ pub fn run_bench_rq3_with_bin(
         let t0 = Instant::now();
         let ref_verdicts = eval_cpu_1t_partitioned_since(&ptrace, &iv);
         let e_1t_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let (na_k, na_h2d, na_d2h, na_ktput) = format_cuda_phase_cols(total_ev, None);
-        tput_rows.push(vec![
-            "multitenant_since".to_string(),
-            "cpu-1t".to_string(),
-            p.to_string(),
-            observed_p.to_string(),
-            total_ev.to_string(),
-            format!("{e_1t_ms:.3}"),
-            na_k,
-            na_h2d,
-            na_d2h,
-            format_throughput_meps(total_ev, e_1t_ms),
-            na_ktput,
-            "ok".to_string(),
+        push_rq3_tput_row(
+            &mut tput_rows,
+            "multitenant_since",
+            "cpu-1t",
+            p,
+            observed_p,
+            total_ev,
+            e_1t_ms,
+            None,
             "cpu".to_string(),
-        ]);
+        );
 
         // 2. CPU-Rayon (same multitenant_since trace & interval, per-event parity verified)
         let t1 = Instant::now();
@@ -1905,22 +1645,17 @@ pub fn run_bench_rq3_with_bin(
         if ray_verdicts != ref_verdicts {
             return Err(format!("RQ3 cpu-rayon parity mismatch for p={p}"));
         }
-        let (na_k, na_h2d, na_d2h, na_ktput) = format_cuda_phase_cols(total_ev, None);
-        tput_rows.push(vec![
-            "multitenant_since".to_string(),
+        push_rq3_tput_row(
+            &mut tput_rows,
+            "multitenant_since",
+            "cpu-rayon",
+            p,
+            observed_p,
+            total_ev,
+            e_ray_ms,
+            None,
             "cpu-rayon".to_string(),
-            p.to_string(),
-            observed_p.to_string(),
-            total_ev.to_string(),
-            format!("{e_ray_ms:.3}"),
-            na_k,
-            na_h2d,
-            na_d2h,
-            format_throughput_meps(total_ev, e_ray_ms),
-            na_ktput,
-            "ok".to_string(),
-            "cpu-rayon".to_string(),
-        ]);
+        );
 
         // 3. CUDA Sim or Hardware via AdaptiveDispatcher (strict fallback & phase_timings check)
         let t_cuda = Instant::now();
@@ -1964,63 +1699,30 @@ pub fn run_bench_rq3_with_bin(
             ExecutionTarget::CpuSim => "none (CpuSimBackend)".to_string(),
             ExecutionTarget::CpuFallback(reason) => format!("cpu-fallback ({reason:?})"),
         };
-        let (k_col, h2d_col, d2h_col, k_tput_col) = format_cuda_phase_cols(
+        push_rq3_tput_row(
+            &mut tput_rows,
+            "multitenant_since",
+            backend_label,
+            p,
+            observed_p,
             total_ev,
+            e_cuda_ms,
             cuda_stats
                 .phase_timings
                 .filter(|_| matches!(cuda_stats.target, ExecutionTarget::CudaHardware))
                 .map(|pt| (pt.h2d_ms, pt.kernel_ms, pt.d2h_ms)),
-        );
-        tput_rows.push(vec![
-            "multitenant_since".to_string(),
-            backend_label.to_string(),
-            p.to_string(),
-            observed_p.to_string(),
-            total_ev.to_string(),
-            format!("{e_cuda_ms:.3}"),
-            k_col,
-            h2d_col,
-            d2h_col,
-            format_throughput_meps(total_ev, e_cuda_ms),
-            k_tput_col,
-            "ok".to_string(),
             gpu_device_label,
-        ]);
+        );
 
         // 4. Z3 Rayon Pool on the SAME multitenant_since workload (for p <= z3_max_tenants),
         // timing the full PartitionedTrace -> original-order Vec<bool> E2E path symmetrically.
         if p <= cfg.z3_max_tenants {
             let (lhs, rhs) = since_bool_lhs_rhs();
             let t_z3 = Instant::now();
-            let shards = partition_trace_by_tenant(&ptrace);
-            let shard_snaps: Vec<Vec<(usize, ExactRat, Snapshot)>> = shards
-                .into_iter()
-                .map(|evs| {
-                    evs.into_iter()
-                        .map(|(idx, ts, th, et)| (idx, ts, make_since_bool_snapshot(th, et)))
-                        .collect()
-                })
-                .collect();
-
+            let shard_snaps = prepare_z3_since_shards(&ptrace);
             let per_shard_res: Vec<Vec<(usize, Option<bool>)>> = shard_snaps
                 .par_iter()
-                .map(|events| -> Result<Vec<(usize, Option<bool>)>, String> {
-                    let mut m = IncrementalZ3Monitor::new(Z3BaselineConfig::qf_lra());
-                    let mut ans = Vec::with_capacity(events.len());
-                    for (orig_idx, ts, snap) in events {
-                        let zv = m.step_since_shared(
-                            ts.clone(),
-                            &iv,
-                            &lhs,
-                            &rhs,
-                            snap,
-                            &[],
-                            &[],
-                        )?;
-                        ans.push((*orig_idx, zv.as_bool()));
-                    }
-                    Ok(ans)
-                })
+                .map(|events| eval_z3_shard_since(events, &iv, &lhs, &rhs))
                 .collect::<Result<Vec<_>, String>>()?;
 
             let mut z3_verdicts: Vec<Option<bool>> = vec![None; ptrace.keys.len()];
@@ -2048,41 +1750,23 @@ pub fn run_bench_rq3_with_bin(
                 }
             }
 
-            let (na_k, na_h2d, na_d2h, na_ktput) = format_cuda_phase_cols(total_ev, None);
-            tput_rows.push(vec![
-                "multitenant_since".to_string(),
-                "z3-rayon-pool".to_string(),
-                p.to_string(),
-                observed_p.to_string(),
-                total_ev.to_string(),
-                format!("{e_z3_ms:.3}"),
-                na_k,
-                na_h2d,
-                na_d2h,
-                format_throughput_meps(total_ev, e_z3_ms),
-                na_ktput,
-                "ok".to_string(),
+            push_rq3_tput_row(
+                &mut tput_rows,
+                "multitenant_since",
+                "z3-rayon-pool",
+                p,
+                observed_p,
+                total_ev,
+                e_z3_ms,
+                None,
                 "cpu-rayon".to_string(),
-            ]);
+            );
         }
 
         // 5. Subprocess-isolated Memory Cells (separate VmHWM & VmRSS columns in MiB)
         let csr_mem =
             invoke_rq3_mem_subprocess(&resolved_worker, "agentic-rv-csr", p, cfg.events_per_tenant)?;
-        mem_rows.push(vec![
-            csr_mem.engine,
-            csr_mem.tenants.to_string(),
-            csr_mem.observed_tenants.to_string(),
-            csr_mem.events_per_tenant.to_string(),
-            format!("{:.3}", csr_mem.process_peak_hwm_mib),
-            format!("{:.3}", csr_mem.baseline_rss_mib),
-            format!("{:.3}", csr_mem.post_rss_mib),
-            format!("{:.3}", csr_mem.hwm_delta_mib),
-            format!("{:.3}", csr_mem.rss_delta_mib),
-            format!("{:.1}", csr_mem.bytes_per_tenant_hwm_delta),
-            csr_mem.verdict_parity,
-            csr_mem.status,
-        ]);
+        mem_rows.push(rq3_mem_row(csr_mem));
 
         if p <= cfg.z3_max_tenants {
             let z3_mem = invoke_rq3_mem_subprocess(
@@ -2091,20 +1775,7 @@ pub fn run_bench_rq3_with_bin(
                 p,
                 cfg.events_per_tenant,
             )?;
-            mem_rows.push(vec![
-                z3_mem.engine,
-                z3_mem.tenants.to_string(),
-                z3_mem.observed_tenants.to_string(),
-                z3_mem.events_per_tenant.to_string(),
-                format!("{:.3}", z3_mem.process_peak_hwm_mib),
-                format!("{:.3}", z3_mem.baseline_rss_mib),
-                format!("{:.3}", z3_mem.post_rss_mib),
-                format!("{:.3}", z3_mem.hwm_delta_mib),
-                format!("{:.3}", z3_mem.rss_delta_mib),
-                format!("{:.1}", z3_mem.bytes_per_tenant_hwm_delta),
-                z3_mem.verdict_parity,
-                z3_mem.status,
-            ]);
+            mem_rows.push(rq3_mem_row(z3_mem));
         } else {
             mem_rows.push(vec![
                 "z3-since".to_string(),
@@ -2128,23 +1799,21 @@ pub fn run_bench_rq3_with_bin(
     let t_long = Instant::now();
     let (_, long_verdicts) = run_helly_agentic(&long_stream, 100);
     let e_long_ms = t_long.elapsed().as_secs_f64() * 1000.0;
-    verify_ts_helly_stream_parity(&long_stream, 100, &long_verdicts)?;
-    let (na_k, na_h2d, na_d2h, na_ktput) = format_cuda_phase_cols(cfg.long_n, None);
-    tput_rows.push(vec![
-        "q_calib_long_stream".to_string(),
-        "cpu-1t".to_string(),
-        "1".to_string(),
-        "1".to_string(),
-        cfg.long_n.to_string(),
-        format!("{e_long_ms:.3}"),
-        na_k,
-        na_h2d,
-        na_d2h,
-        format_throughput_meps(cfg.long_n, e_long_ms),
-        na_ktput,
-        "ok".to_string(),
+    let long_ref = eval_naive_ts_event_stream_rescan(&long_stream, 100);
+    if count_bool_parity_mismatches(&long_verdicts, &long_ref) != 0 {
+        return Err("q_calib_long_stream parity mismatch against naive ts rescan".to_string());
+    }
+    push_rq3_tput_row(
+        &mut tput_rows,
+        "q_calib_long_stream",
+        "cpu-1t",
+        1,
+        1,
+        cfg.long_n,
+        e_long_ms,
+        None,
         "cpu".to_string(),
-    ]);
+    );
 
     write_csv(
         &out_dir.join("rq3_throughput.csv"),
@@ -2291,7 +1960,7 @@ pub fn eval_naive_window_rescan(
     (verdicts, lats)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rq4RssCheckpoint {
     pub event_idx: usize,
     pub vm_rss_mib: f64,
@@ -2299,7 +1968,7 @@ pub struct Rq4RssCheckpoint {
     pub active_slots: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rq4RssCellResult {
     pub variant: String,
     pub rss_events: usize,
@@ -2313,31 +1982,46 @@ pub struct Rq4RssCellResult {
 
 impl Rq4RssCellResult {
     pub fn to_json_string(&self) -> String {
-        let ck_json: Vec<String> = self
-            .checkpoints
-            .iter()
-            .map(|c| {
-                format!(
-                    "{{\"event_idx\":{},\"vm_rss_mib\":{:.6},\"vm_hwm_mib\":{:.6},\"active_slots\":{}}}",
-                    c.event_idx, c.vm_rss_mib, c.vm_hwm_mib, c.active_slots
-                )
-            })
-            .collect();
-        format!(
-            concat!(
-                "{{\"variant\":\"{}\",\"rss_events\":{},\"rss_checkpoints\":{},",
-                "\"process_peak_hwm_mib\":{:.6},\"baseline_rss_mib\":{:.6},\"post_rss_mib\":{:.6},",
-                "\"hwm_delta_mib\":{:.6},\"checkpoints\":[{}]}}"
-            ),
-            json_escape_str(&self.variant),
-            self.rss_events,
-            self.rss_checkpoints,
-            self.process_peak_hwm_mib,
-            self.baseline_rss_mib,
-            self.post_rss_mib,
-            self.hwm_delta_mib,
-            ck_json.join(","),
-        )
+        serde_json::to_string(self).expect("serialize Rq4RssCellResult")
+    }
+}
+
+fn maybe_record_rss_checkpoint(
+    checkpoints: &mut Vec<Rq4RssCheckpoint>,
+    i: usize,
+    total: usize,
+    step: usize,
+    active_slots: usize,
+) {
+    if i % step == 0 || i + 1 == total {
+        let m = read_proc_status_kib();
+        checkpoints.push(Rq4RssCheckpoint {
+            event_idx: i,
+            vm_rss_mib: kib_to_mib(m.vm_rss_kib),
+            vm_hwm_mib: kib_to_mib(m.vm_hwm_kib),
+            active_slots,
+        });
+    }
+}
+
+fn build_rq4_rss_cell(
+    variant: &str,
+    rss_events: usize,
+    rss_checkpoints: usize,
+    mem0: &ProcMemKib,
+    mem1: &ProcMemKib,
+    checkpoints: Vec<Rq4RssCheckpoint>,
+) -> Rq4RssCellResult {
+    let mem = summarize_proc_mem(mem0, mem1);
+    Rq4RssCellResult {
+        variant: variant.to_string(),
+        rss_events,
+        rss_checkpoints,
+        process_peak_hwm_mib: mem.process_peak_hwm_mib,
+        baseline_rss_mib: mem.baseline_rss_mib,
+        post_rss_mib: mem.post_rss_mib,
+        hwm_delta_mib: mem.hwm_delta_mib,
+        checkpoints,
     }
 }
 
@@ -2367,60 +2051,36 @@ pub fn run_rq4_rss_cell(
                 wb.push(ts.clone(), i);
                 let cutoff = ts.sub(&win_len);
                 wb.evict(&cutoff, &ts, &win_len);
-                if i % step_ck == 0 || i + 1 == rss_events {
-                    let m = read_proc_status_kib();
-                    checkpoints.push(Rq4RssCheckpoint {
-                        event_idx: i,
-                        vm_rss_mib: (m.vm_rss_kib as f64) / 1024.0,
-                        vm_hwm_mib: (m.vm_hwm_kib as f64) / 1024.0,
-                        active_slots: wb.len(),
-                    });
-                }
+                maybe_record_rss_checkpoint(&mut checkpoints, i, rss_events, step_ck, wb.len());
             }
             let mem1 = read_proc_status_kib();
             drop(wb);
-            let hwm1 = mem1.vm_hwm_kib.max(mem1.vm_rss_kib);
-            let hwm_delta_kib = hwm1.saturating_sub(mem0.vm_hwm_kib);
-            Ok(Rq4RssCellResult {
-                variant: variant.to_string(),
+            Ok(build_rq4_rss_cell(
+                variant,
                 rss_events,
                 rss_checkpoints,
-                process_peak_hwm_mib: (hwm1 as f64) / 1024.0,
-                baseline_rss_mib: (mem0.vm_rss_kib as f64) / 1024.0,
-                post_rss_mib: (mem1.vm_rss_kib as f64) / 1024.0,
-                hwm_delta_mib: (hwm_delta_kib as f64) / 1024.0,
+                &mem0,
+                &mem1,
                 checkpoints,
-            })
+            ))
         }
         "no_evict_baseline" => {
             let step_ne = cap / rss_checkpoints;
             let mut no_evict: Vec<(ExactRat, usize)> = Vec::new();
             for i in 0..cap {
                 no_evict.push((ExactRat::from_i64(i as i64), i));
-                if i % step_ne == 0 || i + 1 == cap {
-                    let m = read_proc_status_kib();
-                    checkpoints.push(Rq4RssCheckpoint {
-                        event_idx: i,
-                        vm_rss_mib: (m.vm_rss_kib as f64) / 1024.0,
-                        vm_hwm_mib: (m.vm_hwm_kib as f64) / 1024.0,
-                        active_slots: no_evict.len(),
-                    });
-                }
+                maybe_record_rss_checkpoint(&mut checkpoints, i, cap, step_ne, no_evict.len());
             }
             let mem1 = read_proc_status_kib();
             drop(no_evict);
-            let hwm1 = mem1.vm_hwm_kib.max(mem1.vm_rss_kib);
-            let hwm_delta_kib = hwm1.saturating_sub(mem0.vm_hwm_kib);
-            Ok(Rq4RssCellResult {
-                variant: variant.to_string(),
-                rss_events: cap,
+            Ok(build_rq4_rss_cell(
+                variant,
+                cap,
                 rss_checkpoints,
-                process_peak_hwm_mib: (hwm1 as f64) / 1024.0,
-                baseline_rss_mib: (mem0.vm_rss_kib as f64) / 1024.0,
-                post_rss_mib: (mem1.vm_rss_kib as f64) / 1024.0,
-                hwm_delta_mib: (hwm_delta_kib as f64) / 1024.0,
+                &mem0,
+                &mem1,
                 checkpoints,
-            })
+            ))
         }
         other => Err(format!(
             "unsupported rq4-rss-cell variant `{other}`; expected `window_buffer_evict` or `no_evict_baseline`"
@@ -2434,73 +2094,21 @@ fn invoke_rq4_rss_subprocess(
     rss_events: usize,
     rss_checkpoints: usize,
 ) -> Result<Rq4RssCellResult, String> {
-    let out = Command::new(worker_bin)
-        .args([
-            "rq4-rss-cell",
+    let ev_str = rss_events.to_string();
+    let ck_str = rss_checkpoints.to_string();
+    invoke_json_cell(
+        worker_bin,
+        "rq4-rss-cell",
+        variant,
+        &[
             "--variant",
             variant,
             "--rss-events",
-            &rss_events.to_string(),
+            &ev_str,
             "--rss-checkpoints",
-            &rss_checkpoints.to_string(),
-        ])
-        .output()
-        .map_err(|e| {
-            format!(
-                "spawn rq4-rss-cell `{}` ({variant}): {e}",
-                worker_bin.display()
-            )
-        })?;
-    if !out.status.success() {
-        return Err(format!(
-            "rq4-rss-cell ({variant}) failed (exit={:?}): {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let stdout_s = String::from_utf8_lossy(&out.stdout);
-    let val = IterJsonValue::parse_unique(stdout_s.trim(), "Rq4RssCellResult")?;
-    let req_str = |obj: &IterJsonValue, k: &str| -> Result<String, String> {
-        obj.get(k)
-            .and_then(IterJsonValue::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| format!("missing string `{k}` in rq4-rss-cell output"))
-    };
-    let req_f64 = |obj: &IterJsonValue, k: &str| -> Result<f64, String> {
-        obj.get(k)
-            .and_then(IterJsonValue::as_f64)
-            .ok_or_else(|| format!("missing finite float `{k}` in rq4-rss-cell output"))
-    };
-    let req_usize = |obj: &IterJsonValue, k: &str| -> Result<usize, String> {
-        let u = obj
-            .get(k)
-            .and_then(IterJsonValue::as_u64)
-            .ok_or_else(|| format!("missing u64 `{k}` in rq4-rss-cell output"))?;
-        usize::try_from(u).map_err(|_| format!("`{k}` overflows usize"))
-    };
-    let ck_arr = val
-        .get("checkpoints")
-        .and_then(IterJsonValue::as_array)
-        .ok_or("missing `checkpoints` array in rq4-rss-cell output")?;
-    let mut checkpoints = Vec::with_capacity(ck_arr.len());
-    for item in ck_arr {
-        checkpoints.push(Rq4RssCheckpoint {
-            event_idx: req_usize(item, "event_idx")?,
-            vm_rss_mib: req_f64(item, "vm_rss_mib")?,
-            vm_hwm_mib: req_f64(item, "vm_hwm_mib")?,
-            active_slots: req_usize(item, "active_slots")?,
-        });
-    }
-    Ok(Rq4RssCellResult {
-        variant: req_str(&val, "variant")?,
-        rss_events: req_usize(&val, "rss_events")?,
-        rss_checkpoints: req_usize(&val, "rss_checkpoints")?,
-        process_peak_hwm_mib: req_f64(&val, "process_peak_hwm_mib")?,
-        baseline_rss_mib: req_f64(&val, "baseline_rss_mib")?,
-        post_rss_mib: req_f64(&val, "post_rss_mib")?,
-        hwm_delta_mib: req_f64(&val, "hwm_delta_mib")?,
-        checkpoints,
-    })
+            &ck_str,
+        ],
+    )
 }
 
 pub fn run_bench_rq4(cfg: &Rq4Config, out_dir: &Path) -> Result<(), String> {
@@ -2530,11 +2138,7 @@ pub fn run_bench_rq4_with_bin(
     let _ = try_alloc_vec::<(ExactRat, ExactRat)>(cfg.events, "Rq4Config.events")?;
 
     let resolved_worker = resolve_worker_bin(worker_bin)?;
-    let prov_comment = collect_csv_provenance_comment(
-        &discover_workspace_root(),
-        read_host_cpu_model(),
-        "cpu".to_string(),
-    )?;
+    let prov_comment = provenance_comment("cpu")?;
 
     // 1. Bit-width ablation: i64_unsafe vs i128_exact vs big_rational
     // Symmetric loops: precompute `exact_ref` and preallocate identical `vec![false; cfg.events]`
@@ -2671,22 +2275,16 @@ pub fn run_bench_rq4_with_bin(
         ("since_queue_in_place", &sq_in_lats),
         ("since_queue_clone_pure", &sq_clone_lats),
     ] {
-        let t = compute_latency_tails(lats);
-        let tot: u128 = lats.iter().sum();
-        let tput = if tot > 0 {
-            (lats.len() as f64) * 1e9 / (tot as f64)
-        } else {
-            0.0
-        };
+        let ([p50, p99, p999, max, tput], _) = format_tail_cols_and_tput(lats);
         struct_rows.push(vec![
             name.to_string(),
             w.to_string(),
             lats.len().to_string(),
-            format!("{:.3}", t.p50_ns / 1000.0),
-            format!("{:.3}", t.p99_ns / 1000.0),
-            format!("{:.3}", t.p99_9_ns / 1000.0),
-            format!("{:.3}", t.max_ns / 1000.0),
-            format!("{tput:.3}"),
+            p50,
+            p99,
+            p999,
+            max,
+            tput,
         ]);
     }
 

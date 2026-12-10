@@ -8,7 +8,7 @@ use std::fmt;
 use vstd::prelude::*;
 
 use crate::formula::{ArithAtom, CoreFormula, Poly, VarId, var_req_at_depth};
-use crate::interval::{Interval, RightBound};
+use crate::interval::Interval;
 use crate::num::ExactRat;
 use crate::rqc::{BoolLRA, CmpOp, LinearAtom1D, RqcTierUsed, tiered_decide_1};
 use crate::trace::{IndexedTrace, exact_rat_is_wf};
@@ -22,173 +22,17 @@ pub enum ConstAffineExpr {
     Smul(ExactRat, Box<ConstAffineExpr>),
 }
 
-impl Drop for ConstAffineExpr {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &ConstAffineExpr) -> bool {
-            matches!(n, ConstAffineExpr::Const(_) | ConstAffineExpr::Var(_))
-        }
-        #[inline]
-        fn all_children_leaves(n: &ConstAffineExpr) -> bool {
-            match n {
-                ConstAffineExpr::Const(_) | ConstAffineExpr::Var(_) => true,
-                ConstAffineExpr::Add(a, b) | ConstAffineExpr::Sub(a, b) => is_leaf(a) && is_leaf(b),
-                ConstAffineExpr::Smul(_, a) => is_leaf(a),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut ConstAffineExpr, stack: &mut Vec<ConstAffineExpr>) {
-            match n {
-                ConstAffineExpr::Const(_) | ConstAffineExpr::Var(_) => {}
-                ConstAffineExpr::Add(a, b) | ConstAffineExpr::Sub(a, b) => {
-                    if !is_leaf(b) {
-                        stack.push(std::mem::replace(b.as_mut(), ConstAffineExpr::Var(0)));
-                    }
-                    if !is_leaf(a) {
-                        stack.push(std::mem::replace(a.as_mut(), ConstAffineExpr::Var(0)));
-                    }
-                }
-                ConstAffineExpr::Smul(_, a) => {
-                    if !is_leaf(a) {
-                        stack.push(std::mem::replace(a.as_mut(), ConstAffineExpr::Var(0)));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<ConstAffineExpr> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
+impl_iter_ast! {
+    ty: ConstAffineExpr,
+    eq: true,
+    dummy: ConstAffineExpr::Var(0),
+    leaves_tuple: [Const, Var],
+    leaves_struct: [],
+    unary: [],
+    unary_scalar: [Smul],
+    binary: [Add, Sub],
+    binary_scalar: [],
 }
-
-impl core::fmt::Debug for ConstAffineExpr {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a ConstAffineExpr),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    ConstAffineExpr::Const(q) => f.debug_tuple("Const").field(q).finish()?,
-                    ConstAffineExpr::Var(v) => f.debug_tuple("Var").field(v).finish()?,
-                    ConstAffineExpr::Add(a, b) => {
-                        f.write_str("Add(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(b));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(a));
-                    }
-                    ConstAffineExpr::Sub(a, b) => {
-                        f.write_str("Sub(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(b));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(a));
-                    }
-                    ConstAffineExpr::Smul(q, a) => {
-                        write!(f, "Smul({q:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(a));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Clone for ConstAffineExpr {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a ConstAffineExpr),
-            ExitAdd,
-            ExitSub,
-            ExitSmul(ExactRat),
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<ConstAffineExpr> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    ConstAffineExpr::Const(q) => vals.push(ConstAffineExpr::Const(q.clone())),
-                    ConstAffineExpr::Var(v) => vals.push(ConstAffineExpr::Var(*v)),
-                    ConstAffineExpr::Add(a, b) => {
-                        ops.push(Op::ExitAdd);
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                    ConstAffineExpr::Sub(a, b) => {
-                        ops.push(Op::ExitSub);
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                    ConstAffineExpr::Smul(q, a) => {
-                        ops.push(Op::ExitSmul(q.clone()));
-                        ops.push(Op::Enter(a));
-                    }
-                },
-                Op::ExitAdd => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(ConstAffineExpr::Add(Box::new(a), Box::new(b)));
-                }
-                Op::ExitSub => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(ConstAffineExpr::Sub(Box::new(a), Box::new(b)));
-                }
-                Op::ExitSmul(q) => {
-                    let a = vals.pop().unwrap();
-                    vals.push(ConstAffineExpr::Smul(q, Box::new(a)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl PartialEq for ConstAffineExpr {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (ConstAffineExpr::Const(a), ConstAffineExpr::Const(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (ConstAffineExpr::Var(a), ConstAffineExpr::Var(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (ConstAffineExpr::Add(a1, b1), ConstAffineExpr::Add(a2, b2))
-                | (ConstAffineExpr::Sub(a1, b1), ConstAffineExpr::Sub(a2, b2)) => {
-                    stack.push((b1, b2));
-                    stack.push((a1, a2));
-                }
-                (ConstAffineExpr::Smul(q1, a1), ConstAffineExpr::Smul(q2, a2)) => {
-                    if q1 != q2 {
-                        return false;
-                    }
-                    stack.push((a1, a2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for ConstAffineExpr {}
 
 impl ConstAffineExpr {
     pub fn all_rats_wf(&self) -> bool {
@@ -523,12 +367,9 @@ impl ConstAffineExpr {
         vals.pop().unwrap()
     }
 
-    /// Split variable `0` out as `(coeff_of_0, rest_shifted_down)` (`QFLinearFormula.split`).
-    /// Returns `None` if any rational constant in `self` is malformed (`den <= 0`).
-    pub fn split_zero(&self) -> Option<(ExactRat, ConstAffineExpr)> {
-        if !self.all_rats_wf() {
-            return None;
-        }
+    /// Split variable `0` out as `(coeff_of_0, rest_shifted_down)` (`QFLinearFormula.split`),
+    /// assuming all rational constants in `self` are already well-formed.
+    pub(crate) fn split_zero_wf(&self) -> Option<(ExactRat, ConstAffineExpr)> {
         enum Op<'a> {
             Enter(&'a ConstAffineExpr),
             ExitAdd,
@@ -581,6 +422,15 @@ impl ConstAffineExpr {
             }
         }
         vals.pop()
+    }
+
+    /// Split variable `0` out as `(coeff_of_0, rest_shifted_down)` (`QFLinearFormula.split`).
+    /// Returns `None` if any rational constant in `self` is malformed (`den <= 0`).
+    pub fn split_zero(&self) -> Option<(ExactRat, ConstAffineExpr)> {
+        if !self.all_rats_wf() {
+            return None;
+        }
+        self.split_zero_wf()
     }
 }
 
@@ -677,19 +527,26 @@ impl ConstAffineAtom {
         }
     }
 
-    pub fn try_linearize(&self, outer_env: &[ExactRat]) -> Option<LinearAtom1D> {
-        if !outer_env.iter().all(exact_rat_is_wf) || outer_env.len() < self.min_outer_env_len() {
-            return None;
-        }
-        let (ax, rx) = self.lhs.split_zero()?;
-        let (ay, ry) = self.rhs.split_zero()?;
-        let ry_val = ry.try_eval_rat(outer_env)?;
-        let rx_val = rx.try_eval_rat(outer_env)?;
+    pub(crate) fn linearize_wf(&self, outer_env: &[ExactRat]) -> Option<LinearAtom1D> {
+        let (ax, rx) = self.lhs.split_zero_wf()?;
+        let (ay, ry) = self.rhs.split_zero_wf()?;
+        let ry_val = ry.eval_rat_wf(outer_env)?;
+        let rx_val = rx.eval_rat_wf(outer_env)?;
         Some(LinearAtom1D {
             a: ax.sub(&ay),
             b: ry_val.sub(&rx_val),
             op: self.op,
         })
+    }
+
+    pub fn try_linearize(&self, outer_env: &[ExactRat]) -> Option<LinearAtom1D> {
+        if !self.all_rats_wf()
+            || !outer_env.iter().all(exact_rat_is_wf)
+            || outer_env.len() < self.min_outer_env_len()
+        {
+            return None;
+        }
+        self.linearize_wf(outer_env)
     }
 
     pub fn linearize(&self, outer_env: &[ExactRat]) -> Option<LinearAtom1D> {
@@ -713,161 +570,17 @@ fn trivial_qf_linear_leaf() -> QFLinearFormula {
     })
 }
 
-impl Drop for QFLinearFormula {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &QFLinearFormula) -> bool {
-            matches!(n, QFLinearFormula::Atom(_))
-        }
-        #[inline]
-        fn all_children_leaves(n: &QFLinearFormula) -> bool {
-            match n {
-                QFLinearFormula::Atom(_) => true,
-                QFLinearFormula::Neg(p) => is_leaf(p),
-                QFLinearFormula::Conj(p, q) | QFLinearFormula::Disj(p, q) => is_leaf(p) && is_leaf(q),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut QFLinearFormula, stack: &mut Vec<QFLinearFormula>) {
-            match n {
-                QFLinearFormula::Atom(_) => {}
-                QFLinearFormula::Neg(p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_qf_linear_leaf()));
-                    }
-                }
-                QFLinearFormula::Conj(p, q) | QFLinearFormula::Disj(p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), trivial_qf_linear_leaf()));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_qf_linear_leaf()));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<QFLinearFormula> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
+impl_iter_ast! {
+    ty: QFLinearFormula,
+    eq: true,
+    dummy: trivial_qf_linear_leaf(),
+    leaves_tuple: [Atom],
+    leaves_struct: [],
+    unary: [Neg],
+    unary_scalar: [],
+    binary: [Conj, Disj],
+    binary_scalar: [],
 }
-
-impl core::fmt::Debug for QFLinearFormula {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a QFLinearFormula),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    QFLinearFormula::Atom(a) => f.debug_tuple("Atom").field(a).finish()?,
-                    QFLinearFormula::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QFLinearFormula::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QFLinearFormula::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Clone for QFLinearFormula {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a QFLinearFormula),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<QFLinearFormula> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    QFLinearFormula::Atom(a) => vals.push(QFLinearFormula::Atom(a.clone())),
-                    QFLinearFormula::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    QFLinearFormula::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    QFLinearFormula::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(QFLinearFormula::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(QFLinearFormula::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(QFLinearFormula::Disj(Box::new(p), Box::new(q)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl PartialEq for QFLinearFormula {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (QFLinearFormula::Atom(a), QFLinearFormula::Atom(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (QFLinearFormula::Neg(p1), QFLinearFormula::Neg(p2)) => stack.push((p1, p2)),
-                (QFLinearFormula::Conj(p1, q1), QFLinearFormula::Conj(p2, q2))
-                | (QFLinearFormula::Disj(p1, q1), QFLinearFormula::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for QFLinearFormula {}
 
 fn qf_neg(mut p: QFLinearFormula) -> QFLinearFormula {
     if !p.all_rats_wf() {
@@ -884,24 +597,46 @@ fn qf_neg(mut p: QFLinearFormula) -> QFLinearFormula {
     }
 }
 
-fn qf_conj(p: QFLinearFormula, q: QFLinearFormula) -> QFLinearFormula {
-    if !p.all_rats_wf() || !q.all_rats_wf() {
-        return QFLinearFormula::Conj(Box::new(p), Box::new(q));
-    }
-    match p.as_const_bool() {
+fn qf_conj_wf(p: QFLinearFormula, q: QFLinearFormula) -> QFLinearFormula {
+    match p.as_const_bool_wf() {
         Some(false) => return QFLinearFormula::falsum(),
         Some(true) => {
-            return match q.as_const_bool() {
+            return match q.as_const_bool_wf() {
                 Some(b) => QFLinearFormula::from_bool(b),
                 None => q,
             };
         }
         None => {}
     }
-    match q.as_const_bool() {
+    match q.as_const_bool_wf() {
         Some(false) => QFLinearFormula::falsum(),
         Some(true) => p,
         None => QFLinearFormula::Conj(Box::new(p), Box::new(q)),
+    }
+}
+
+fn qf_conj(p: QFLinearFormula, q: QFLinearFormula) -> QFLinearFormula {
+    if !p.all_rats_wf() || !q.all_rats_wf() {
+        return QFLinearFormula::Conj(Box::new(p), Box::new(q));
+    }
+    qf_conj_wf(p, q)
+}
+
+fn qf_disj_wf(p: QFLinearFormula, q: QFLinearFormula) -> QFLinearFormula {
+    match p.as_const_bool_wf() {
+        Some(true) => return QFLinearFormula::verum(),
+        Some(false) => {
+            return match q.as_const_bool_wf() {
+                Some(b) => QFLinearFormula::from_bool(b),
+                None => q,
+            };
+        }
+        None => {}
+    }
+    match q.as_const_bool_wf() {
+        Some(true) => QFLinearFormula::verum(),
+        Some(false) => p,
+        None => QFLinearFormula::Disj(Box::new(p), Box::new(q)),
     }
 }
 
@@ -909,21 +644,7 @@ fn qf_disj(p: QFLinearFormula, q: QFLinearFormula) -> QFLinearFormula {
     if !p.all_rats_wf() || !q.all_rats_wf() {
         return QFLinearFormula::Disj(Box::new(p), Box::new(q));
     }
-    match p.as_const_bool() {
-        Some(true) => return QFLinearFormula::verum(),
-        Some(false) => {
-            return match q.as_const_bool() {
-                Some(b) => QFLinearFormula::from_bool(b),
-                None => q,
-            };
-        }
-        None => {}
-    }
-    match q.as_const_bool() {
-        Some(true) => QFLinearFormula::verum(),
-        Some(false) => p,
-        None => QFLinearFormula::Disj(Box::new(p), Box::new(q)),
-    }
+    qf_disj_wf(p, q)
 }
 
 fn reduce_balanced<T, F>(mut items: Vec<T>, combine: F) -> T
@@ -964,149 +685,17 @@ enum LraNormNNF {
     },
 }
 
-impl Drop for LraNormNNF {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &LraNormNNF) -> bool {
-            matches!(
-                n,
-                LraNormNNF::Const(_) | LraNormNNF::Free(_) | LraNormNNF::Unit { .. }
-            )
-        }
-        #[inline]
-        fn all_children_leaves(n: &LraNormNNF) -> bool {
-            match n {
-                LraNormNNF::Const(_) | LraNormNNF::Free(_) | LraNormNNF::Unit { .. } => true,
-                LraNormNNF::Conj { lhs, rhs, .. } | LraNormNNF::Disj { lhs, rhs, .. } => {
-                    is_leaf(lhs) && is_leaf(rhs)
-                }
-            }
-        }
-        #[inline]
-        fn drain(n: &mut LraNormNNF, stack: &mut Vec<LraNormNNF>) {
-            match n {
-                LraNormNNF::Const(_) | LraNormNNF::Free(_) | LraNormNNF::Unit { .. } => {}
-                LraNormNNF::Conj { lhs, rhs, .. } | LraNormNNF::Disj { lhs, rhs, .. } => {
-                    if !is_leaf(rhs) {
-                        stack.push(std::mem::replace(rhs.as_mut(), LraNormNNF::Const(false)));
-                    }
-                    if !is_leaf(lhs) {
-                        stack.push(std::mem::replace(lhs.as_mut(), LraNormNNF::Const(false)));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<LraNormNNF> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
-}
-
-impl core::fmt::Debug for LraNormNNF {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a LraNormNNF),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    LraNormNNF::Const(b) => f.debug_tuple("Const").field(b).finish()?,
-                    LraNormNNF::Free(a) => f.debug_tuple("Free").field(a).finish()?,
-                    LraNormNNF::Unit { op, bound } => f
-                        .debug_struct("Unit")
-                        .field("op", op)
-                        .field("bound", bound)
-                        .finish()?,
-                    LraNormNNF::Conj { lhs, rhs, has_unit } => {
-                        f.write_str("Conj { lhs: ")?;
-                        stack.push(Tok::Str(" }"));
-                        stack.push(Tok::Str(if *has_unit {
-                            ", has_unit: true"
-                        } else {
-                            ", has_unit: false"
-                        }));
-                        stack.push(Tok::Enter(rhs));
-                        stack.push(Tok::Str(", rhs: "));
-                        stack.push(Tok::Enter(lhs));
-                    }
-                    LraNormNNF::Disj { lhs, rhs, has_unit } => {
-                        f.write_str("Disj { lhs: ")?;
-                        stack.push(Tok::Str(" }"));
-                        stack.push(Tok::Str(if *has_unit {
-                            ", has_unit: true"
-                        } else {
-                            ", has_unit: false"
-                        }));
-                        stack.push(Tok::Enter(rhs));
-                        stack.push(Tok::Str(", rhs: "));
-                        stack.push(Tok::Enter(lhs));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Clone for LraNormNNF {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a LraNormNNF),
-            ExitConj(bool),
-            ExitDisj(bool),
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<LraNormNNF> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    LraNormNNF::Const(b) => vals.push(LraNormNNF::Const(*b)),
-                    LraNormNNF::Free(a) => vals.push(LraNormNNF::Free(a.clone())),
-                    LraNormNNF::Unit { op, bound } => vals.push(LraNormNNF::Unit {
-                        op: *op,
-                        bound: bound.clone(),
-                    }),
-                    LraNormNNF::Conj { lhs, rhs, has_unit } => {
-                        ops.push(Op::ExitConj(*has_unit));
-                        ops.push(Op::Enter(rhs));
-                        ops.push(Op::Enter(lhs));
-                    }
-                    LraNormNNF::Disj { lhs, rhs, has_unit } => {
-                        ops.push(Op::ExitDisj(*has_unit));
-                        ops.push(Op::Enter(rhs));
-                        ops.push(Op::Enter(lhs));
-                    }
-                },
-                Op::ExitConj(has_unit) => {
-                    let rhs = vals.pop().unwrap();
-                    let lhs = vals.pop().unwrap();
-                    vals.push(LraNormNNF::Conj {
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                        has_unit,
-                    });
-                }
-                Op::ExitDisj(has_unit) => {
-                    let rhs = vals.pop().unwrap();
-                    let lhs = vals.pop().unwrap();
-                    vals.push(LraNormNNF::Disj {
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                        has_unit,
-                    });
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
+impl_iter_ast! {
+    ty: LraNormNNF,
+    eq: false,
+    dummy: LraNormNNF::Const(false),
+    leaves_tuple: [Const, Free],
+    leaves_struct: [Unit { op, bound }],
+    unary: [],
+    unary_scalar: [],
+    binary: [],
+    binary_scalar: [],
+    binary_struct_bool: [Conj { lhs, rhs, has_unit }, Disj { lhs, rhs, has_unit }],
 }
 
 impl LraNormNNF {
@@ -1699,6 +1288,10 @@ impl QFLinearFormula {
         if !self.all_rats_wf() {
             return None;
         }
+        self.as_const_bool_wf()
+    }
+
+    pub(crate) fn as_const_bool_wf(&self) -> Option<bool> {
         enum Op<'a> {
             Enter(&'a QFLinearFormula),
             ExitNeg,
@@ -2073,6 +1666,10 @@ impl QFLinearFormula {
         {
             return None;
         }
+        self.linearize_wf(outer_env)
+    }
+
+    pub(crate) fn linearize_wf(&self, outer_env: &[ExactRat]) -> Option<BoolLRA> {
         enum Op<'a> {
             Enter(&'a QFLinearFormula),
             ExitNeg,
@@ -2084,7 +1681,9 @@ impl QFLinearFormula {
         while let Some(op) = ops.pop() {
             match op {
                 Op::Enter(node) => match node {
-                    QFLinearFormula::Atom(a) => vals.push(BoolLRA::Atom(a.linearize(outer_env)?)),
+                    QFLinearFormula::Atom(a) => {
+                        vals.push(BoolLRA::Atom(a.linearize_wf(outer_env)?))
+                    }
                     QFLinearFormula::Neg(p) => {
                         ops.push(Op::ExitNeg);
                         ops.push(Op::Enter(p));
@@ -2130,7 +1729,7 @@ pub fn or_all<I: IntoIterator<Item = QFLinearFormula>>(it: I) -> QFLinearFormula
     }
     let mut items = Vec::new();
     for f in raw_items {
-        match f.as_const_bool() {
+        match f.as_const_bool_wf() {
             Some(true) => return QFLinearFormula::verum(),
             Some(false) => {}
             None => items.push(f),
@@ -2139,7 +1738,7 @@ pub fn or_all<I: IntoIterator<Item = QFLinearFormula>>(it: I) -> QFLinearFormula
     if items.is_empty() {
         QFLinearFormula::falsum()
     } else {
-        reduce_balanced(items, qf_disj)
+        reduce_balanced(items, qf_disj_wf)
     }
 }
 
@@ -2153,7 +1752,7 @@ pub fn and_all<I: IntoIterator<Item = QFLinearFormula>>(it: I) -> QFLinearFormul
     }
     let mut items = Vec::new();
     for f in raw_items {
-        match f.as_const_bool() {
+        match f.as_const_bool_wf() {
             Some(false) => return QFLinearFormula::falsum(),
             Some(true) => {}
             None => items.push(f),
@@ -2162,7 +1761,7 @@ pub fn and_all<I: IntoIterator<Item = QFLinearFormula>>(it: I) -> QFLinearFormul
     if items.is_empty() {
         QFLinearFormula::verum()
     } else {
-        reduce_balanced(items, qf_conj)
+        reduce_balanced(items, qf_conj_wf)
     }
 }
 
@@ -2303,6 +1902,15 @@ impl ParametricAtom {
         self.min_env_len_at_u128(0)
     }
 
+    pub(crate) fn instantiate_wf(&self, env: &[ExactRat]) -> Option<LinearAtom1D> {
+        let a = match &self.slope {
+            Some(p) => p.eval_rat_wf(env)?,
+            None => ExactRat::zero(),
+        };
+        let b = self.bound.eval_rat_wf(env)?;
+        Some(LinearAtom1D { a, b, op: self.op })
+    }
+
     pub fn try_instantiate(&self, env: &[ExactRat]) -> Option<LinearAtom1D> {
         if !self.all_rats_wf()
             || !env.iter().all(exact_rat_is_wf)
@@ -2310,12 +1918,7 @@ impl ParametricAtom {
         {
             return None;
         }
-        let a = match &self.slope {
-            Some(p) => p.eval_rat_wf(env)?,
-            None => ExactRat::zero(),
-        };
-        let b = self.bound.eval_rat_wf(env)?;
-        Some(LinearAtom1D { a, b, op: self.op })
+        self.instantiate_wf(env)
     }
 
     pub fn instantiate(&self, env: &[ExactRat]) -> Option<LinearAtom1D> {
@@ -2338,163 +1941,17 @@ fn trivial_parametric_matrix_leaf() -> ParametricMatrix {
     })
 }
 
-impl Drop for ParametricMatrix {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &ParametricMatrix) -> bool {
-            matches!(n, ParametricMatrix::Atom(_))
-        }
-        #[inline]
-        fn all_children_leaves(n: &ParametricMatrix) -> bool {
-            match n {
-                ParametricMatrix::Atom(_) => true,
-                ParametricMatrix::Neg(p) => is_leaf(p),
-                ParametricMatrix::Conj(p, q) | ParametricMatrix::Disj(p, q) => {
-                    is_leaf(p) && is_leaf(q)
-                }
-            }
-        }
-        #[inline]
-        fn drain(n: &mut ParametricMatrix, stack: &mut Vec<ParametricMatrix>) {
-            match n {
-                ParametricMatrix::Atom(_) => {}
-                ParametricMatrix::Neg(p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_parametric_matrix_leaf()));
-                    }
-                }
-                ParametricMatrix::Conj(p, q) | ParametricMatrix::Disj(p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), trivial_parametric_matrix_leaf()));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_parametric_matrix_leaf()));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<ParametricMatrix> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
+impl_iter_ast! {
+    ty: ParametricMatrix,
+    eq: true,
+    dummy: trivial_parametric_matrix_leaf(),
+    leaves_tuple: [Atom],
+    leaves_struct: [],
+    unary: [Neg],
+    unary_scalar: [],
+    binary: [Conj, Disj],
+    binary_scalar: [],
 }
-
-impl core::fmt::Debug for ParametricMatrix {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a ParametricMatrix),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    ParametricMatrix::Atom(a) => f.debug_tuple("Atom").field(a).finish()?,
-                    ParametricMatrix::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    ParametricMatrix::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    ParametricMatrix::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Clone for ParametricMatrix {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a ParametricMatrix),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<ParametricMatrix> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    ParametricMatrix::Atom(a) => vals.push(ParametricMatrix::Atom(a.clone())),
-                    ParametricMatrix::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    ParametricMatrix::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    ParametricMatrix::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(ParametricMatrix::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(ParametricMatrix::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(ParametricMatrix::Disj(Box::new(p), Box::new(q)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl PartialEq for ParametricMatrix {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (ParametricMatrix::Atom(a), ParametricMatrix::Atom(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (ParametricMatrix::Neg(p1), ParametricMatrix::Neg(p2)) => stack.push((p1, p2)),
-                (ParametricMatrix::Conj(p1, q1), ParametricMatrix::Conj(p2, q2))
-                | (ParametricMatrix::Disj(p1, q1), ParametricMatrix::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for ParametricMatrix {}
 
 impl ParametricMatrix {
     pub fn compile(f: &CoreFormula) -> Option<Self> {
@@ -2593,6 +2050,10 @@ impl ParametricMatrix {
         {
             return None;
         }
+        self.instantiate_wf(env)
+    }
+
+    pub(crate) fn instantiate_wf(&self, env: &[ExactRat]) -> Option<BoolLRA> {
         enum Op<'a> {
             Enter(&'a ParametricMatrix),
             ExitNeg,
@@ -2604,7 +2065,7 @@ impl ParametricMatrix {
         while let Some(op) = ops.pop() {
             match op {
                 Op::Enter(node) => match node {
-                    ParametricMatrix::Atom(a) => vals.push(BoolLRA::Atom(a.try_instantiate(env)?)),
+                    ParametricMatrix::Atom(a) => vals.push(BoolLRA::Atom(a.instantiate_wf(env)?)),
                     ParametricMatrix::Neg(p) => {
                         ops.push(Op::ExitNeg);
                         ops.push(Op::Enter(p));
@@ -2661,339 +2122,17 @@ pub enum QueryPlan {
     Until(Interval, Box<QueryPlan>, Box<QueryPlan>),
 }
 
-impl Drop for QueryPlan {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &QueryPlan) -> bool {
-            matches!(n, QueryPlan::Atom(_) | QueryPlan::Rel { .. } | QueryPlan::Tp(_))
-        }
-        #[inline]
-        fn all_children_leaves(n: &QueryPlan) -> bool {
-            match n {
-                QueryPlan::Atom(_) | QueryPlan::Rel { .. } | QueryPlan::Tp(_) => true,
-                QueryPlan::Neg(p)
-                | QueryPlan::Adom(p)
-                | QueryPlan::Project(p)
-                | QueryPlan::Prev(_, p)
-                | QueryPlan::Once(_, p)
-                | QueryPlan::Next(_, p)
-                | QueryPlan::Eventually(_, p) => is_leaf(p),
-                QueryPlan::Conj(p, q)
-                | QueryPlan::Disj(p, q)
-                | QueryPlan::Since(_, p, q)
-                | QueryPlan::Until(_, p, q) => is_leaf(p) && is_leaf(q),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut QueryPlan, stack: &mut Vec<QueryPlan>) {
-            match n {
-                QueryPlan::Atom(_) | QueryPlan::Rel { .. } | QueryPlan::Tp(_) => {}
-                QueryPlan::Neg(p)
-                | QueryPlan::Adom(p)
-                | QueryPlan::Project(p)
-                | QueryPlan::Prev(_, p)
-                | QueryPlan::Once(_, p)
-                | QueryPlan::Next(_, p)
-                | QueryPlan::Eventually(_, p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), QueryPlan::Tp(0)));
-                    }
-                }
-                QueryPlan::Conj(p, q)
-                | QueryPlan::Disj(p, q)
-                | QueryPlan::Since(_, p, q)
-                | QueryPlan::Until(_, p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), QueryPlan::Tp(0)));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), QueryPlan::Tp(0)));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<QueryPlan> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
+impl_iter_ast! {
+    ty: QueryPlan,
+    eq: true,
+    dummy: QueryPlan::Tp(0),
+    leaves_tuple: [Atom, Tp],
+    leaves_struct: [Rel { rel, args }],
+    unary: [Neg, Adom, Project],
+    unary_scalar: [Prev, Once, Next, Eventually],
+    binary: [Conj, Disj],
+    binary_scalar: [Since, Until],
 }
-
-impl core::fmt::Debug for QueryPlan {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a QueryPlan),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    QueryPlan::Atom(a) => f.debug_tuple("Atom").field(a).finish()?,
-                    QueryPlan::Rel { rel, args } => f
-                        .debug_struct("Rel")
-                        .field("rel", rel)
-                        .field("args", args)
-                        .finish()?,
-                    QueryPlan::Tp(v) => f.debug_tuple("Tp").field(v).finish()?,
-                    QueryPlan::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QueryPlan::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QueryPlan::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QueryPlan::Adom(p) => {
-                        f.write_str("Adom(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QueryPlan::Project(p) => {
-                        f.write_str("Project(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QueryPlan::Prev(iv, p) => {
-                        write!(f, "Prev({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QueryPlan::Once(iv, p) => {
-                        write!(f, "Once({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QueryPlan::Since(iv, p, q) => {
-                        write!(f, "Since({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QueryPlan::Next(iv, p) => {
-                        write!(f, "Next({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QueryPlan::Eventually(iv, p) => {
-                        write!(f, "Eventually({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QueryPlan::Until(iv, p, q) => {
-                        write!(f, "Until({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Clone for QueryPlan {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a QueryPlan),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-            ExitAdom,
-            ExitProject,
-            ExitPrev(Interval),
-            ExitOnce(Interval),
-            ExitSince(Interval),
-            ExitNext(Interval),
-            ExitEventually(Interval),
-            ExitUntil(Interval),
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<QueryPlan> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    QueryPlan::Atom(a) => vals.push(QueryPlan::Atom(a.clone())),
-                    QueryPlan::Rel { rel, args } => vals.push(QueryPlan::Rel {
-                        rel: rel.clone(),
-                        args: args.clone(),
-                    }),
-                    QueryPlan::Tp(v) => vals.push(QueryPlan::Tp(*v)),
-                    QueryPlan::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    QueryPlan::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    QueryPlan::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    QueryPlan::Adom(p) => {
-                        ops.push(Op::ExitAdom);
-                        ops.push(Op::Enter(p));
-                    }
-                    QueryPlan::Project(p) => {
-                        ops.push(Op::ExitProject);
-                        ops.push(Op::Enter(p));
-                    }
-                    QueryPlan::Prev(iv, p) => {
-                        ops.push(Op::ExitPrev(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    QueryPlan::Once(iv, p) => {
-                        ops.push(Op::ExitOnce(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    QueryPlan::Since(iv, p, q) => {
-                        ops.push(Op::ExitSince(iv.clone()));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    QueryPlan::Next(iv, p) => {
-                        ops.push(Op::ExitNext(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    QueryPlan::Eventually(iv, p) => {
-                        ops.push(Op::ExitEventually(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    QueryPlan::Until(iv, p, q) => {
-                        ops.push(Op::ExitUntil(iv.clone()));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(QueryPlan::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(QueryPlan::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(QueryPlan::Disj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitAdom => {
-                    let p = vals.pop().unwrap();
-                    vals.push(QueryPlan::Adom(Box::new(p)));
-                }
-                Op::ExitProject => {
-                    let p = vals.pop().unwrap();
-                    vals.push(QueryPlan::Project(Box::new(p)));
-                }
-                Op::ExitPrev(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(QueryPlan::Prev(iv, Box::new(p)));
-                }
-                Op::ExitOnce(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(QueryPlan::Once(iv, Box::new(p)));
-                }
-                Op::ExitSince(iv) => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(QueryPlan::Since(iv, Box::new(p), Box::new(q)));
-                }
-                Op::ExitNext(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(QueryPlan::Next(iv, Box::new(p)));
-                }
-                Op::ExitEventually(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(QueryPlan::Eventually(iv, Box::new(p)));
-                }
-                Op::ExitUntil(iv) => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(QueryPlan::Until(iv, Box::new(p), Box::new(q)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl PartialEq for QueryPlan {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (QueryPlan::Atom(a), QueryPlan::Atom(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (QueryPlan::Rel { rel: r1, args: a1 }, QueryPlan::Rel { rel: r2, args: a2 }) => {
-                    if r1 != r2 || a1 != a2 {
-                        return false;
-                    }
-                }
-                (QueryPlan::Tp(a), QueryPlan::Tp(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (QueryPlan::Neg(p1), QueryPlan::Neg(p2))
-                | (QueryPlan::Adom(p1), QueryPlan::Adom(p2))
-                | (QueryPlan::Project(p1), QueryPlan::Project(p2)) => stack.push((p1, p2)),
-                (QueryPlan::Conj(p1, q1), QueryPlan::Conj(p2, q2))
-                | (QueryPlan::Disj(p1, q1), QueryPlan::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                (QueryPlan::Prev(i1, p1), QueryPlan::Prev(i2, p2))
-                | (QueryPlan::Once(i1, p1), QueryPlan::Once(i2, p2))
-                | (QueryPlan::Next(i1, p1), QueryPlan::Next(i2, p2))
-                | (QueryPlan::Eventually(i1, p1), QueryPlan::Eventually(i2, p2)) => {
-                    if i1 != i2 {
-                        return false;
-                    }
-                    stack.push((p1, p2));
-                }
-                (QueryPlan::Since(i1, p1, q1), QueryPlan::Since(i2, p2, q2))
-                | (QueryPlan::Until(i1, p1, q1), QueryPlan::Until(i2, p2, q2)) => {
-                    if i1 != i2 {
-                        return false;
-                    }
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for QueryPlan {}
 
 /// Expand a relation occurrence into a finite disjunction over active tuples (`CRV.instantiateRel`).
 pub fn instantiate_rel(
@@ -3140,40 +2279,35 @@ impl QueryPlan {
                         }
                     }
                     QueryPlan::Once(interval, p) => {
-                        let js: Vec<usize> = (0..=cur_i)
-                            .filter(|&j| interval.contains(&trace.ts[cur_i].sub(&trace.ts[j])))
-                            .collect();
-                        if js.is_empty() {
+                        let range = crate::ast_macros::past_window_range(&trace.ts, interval, cur_i);
+                        if range.is_empty() {
                             vals.push(QFLinearFormula::falsum());
                         } else {
-                            ops.push(Op::ExitOnce(js.len()));
-                            for j in js.into_iter().rev() {
+                            ops.push(Op::ExitOnce(range.len()));
+                            for j in range.rev() {
                                 ops.push(Op::Enter(p, j));
                             }
                         }
                     }
                     QueryPlan::Eventually(interval, p) => {
-                        let js: Vec<usize> = (cur_i..trace.ts.len())
-                            .filter(|&j| interval.contains(&trace.ts[j].sub(&trace.ts[cur_i])))
-                            .collect();
-                        if js.is_empty() {
+                        let range =
+                            crate::ast_macros::future_window_range(&trace.ts, interval, cur_i);
+                        if range.is_empty() {
                             vals.push(QFLinearFormula::falsum());
                         } else {
-                            ops.push(Op::ExitEventually(js.len()));
-                            for j in js.into_iter().rev() {
+                            ops.push(Op::ExitEventually(range.len()));
+                            for j in range.rev() {
                                 ops.push(Op::Enter(p, j));
                             }
                         }
                     }
                     QueryPlan::Since(interval, p, q) => {
-                        let js: Vec<usize> = (0..=cur_i)
-                            .filter(|&j| interval.contains(&trace.ts[cur_i].sub(&trace.ts[j])))
-                            .collect();
-                        if js.is_empty() {
+                        let range = crate::ast_macros::past_window_range(&trace.ts, interval, cur_i);
+                        if range.is_empty() {
                             vals.push(QFLinearFormula::falsum());
                         } else {
-                            ops.push(Op::ExitOrAll(js.len()));
-                            for j in js.into_iter().rev() {
+                            ops.push(Op::ExitOrAll(range.len()));
+                            for j in range.rev() {
                                 ops.push(Op::ExitSinceBranch);
                                 ops.push(Op::ExitAndAll(cur_i - j));
                                 for k in ((j + 1)..=cur_i).rev() {
@@ -3184,14 +2318,13 @@ impl QueryPlan {
                         }
                     }
                     QueryPlan::Until(interval, p, q) => {
-                        let js: Vec<usize> = (cur_i..trace.ts.len())
-                            .filter(|&j| interval.contains(&trace.ts[j].sub(&trace.ts[cur_i])))
-                            .collect();
-                        if js.is_empty() {
+                        let range =
+                            crate::ast_macros::future_window_range(&trace.ts, interval, cur_i);
+                        if range.is_empty() {
                             vals.push(QFLinearFormula::falsum());
                         } else {
-                            ops.push(Op::ExitOrAll(js.len()));
-                            for j in js.into_iter().rev() {
+                            ops.push(Op::ExitOrAll(range.len()));
+                            for j in range.rev() {
                                 ops.push(Op::ExitUntilBranch);
                                 ops.push(Op::ExitAndAll(j - cur_i));
                                 for k in (cur_i..j).rev() {
@@ -3305,13 +2438,13 @@ impl QueryPlan {
         }
         match self {
             QueryPlan::Project(inner) => {
-                let lra = inner.instantiate(trace, i).linearize(env)?;
+                let lra = inner.instantiate(trace, i).linearize_wf(env)?;
                 Some(tiered_decide_1(&lra))
             }
             _ => {
                 let qf = self.instantiate(trace, i);
                 Some((
-                    qf.eval_rat(env)?,
+                    qf.eval_rat_wf(env)?,
                     RqcTierUsed::Helly {
                         scanned_excl: false,
                     },
@@ -3340,147 +2473,16 @@ fn trivial_exec_query_leaf() -> ExecutableQuery {
     ExecutableQuery::Affine(QueryPlan::Tp(0))
 }
 
-impl Drop for ExecutableQuery {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &ExecutableQuery) -> bool {
-            matches!(
-                n,
-                ExecutableQuery::Affine(_) | ExecutableQuery::Parametric(_)
-            )
-        }
-        #[inline]
-        fn all_children_leaves(n: &ExecutableQuery) -> bool {
-            match n {
-                ExecutableQuery::Affine(_) | ExecutableQuery::Parametric(_) => true,
-                ExecutableQuery::Neg(p)
-                | ExecutableQuery::Adom(p)
-                | ExecutableQuery::Prev(_, p)
-                | ExecutableQuery::Next(_, p)
-                | ExecutableQuery::Once(_, p)
-                | ExecutableQuery::Eventually(_, p) => is_leaf(p),
-                ExecutableQuery::Conj(p, q)
-                | ExecutableQuery::Disj(p, q)
-                | ExecutableQuery::Since(_, p, q)
-                | ExecutableQuery::Until(_, p, q) => is_leaf(p) && is_leaf(q),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut ExecutableQuery, stack: &mut Vec<ExecutableQuery>) {
-            match n {
-                ExecutableQuery::Affine(_) | ExecutableQuery::Parametric(_) => {}
-                ExecutableQuery::Neg(p)
-                | ExecutableQuery::Adom(p)
-                | ExecutableQuery::Prev(_, p)
-                | ExecutableQuery::Next(_, p)
-                | ExecutableQuery::Once(_, p)
-                | ExecutableQuery::Eventually(_, p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_exec_query_leaf()));
-                    }
-                }
-                ExecutableQuery::Conj(p, q)
-                | ExecutableQuery::Disj(p, q)
-                | ExecutableQuery::Since(_, p, q)
-                | ExecutableQuery::Until(_, p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), trivial_exec_query_leaf()));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_exec_query_leaf()));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<ExecutableQuery> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
-}
-
-impl core::fmt::Debug for ExecutableQuery {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a ExecutableQuery),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    ExecutableQuery::Affine(p) => f.debug_tuple("Affine").field(p).finish()?,
-                    ExecutableQuery::Parametric(m) => {
-                        f.debug_tuple("Parametric").field(m).finish()?
-                    }
-                    ExecutableQuery::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    ExecutableQuery::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    ExecutableQuery::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    ExecutableQuery::Adom(p) => {
-                        f.write_str("Adom(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    ExecutableQuery::Prev(iv, p) => {
-                        write!(f, "Prev({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    ExecutableQuery::Next(iv, p) => {
-                        write!(f, "Next({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    ExecutableQuery::Once(iv, p) => {
-                        write!(f, "Once({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    ExecutableQuery::Eventually(iv, p) => {
-                        write!(f, "Eventually({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    ExecutableQuery::Since(iv, p, q) => {
-                        write!(f, "Since({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    ExecutableQuery::Until(iv, p, q) => {
-                        write!(f, "Until({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
+impl_iter_ast! {
+    ty: ExecutableQuery,
+    eq: true,
+    dummy: trivial_exec_query_leaf(),
+    leaves_tuple: [Affine, Parametric],
+    leaves_struct: [],
+    unary: [Neg, Adom],
+    unary_scalar: [Prev, Next, Once, Eventually],
+    binary: [Conj, Disj],
+    binary_scalar: [Since, Until],
 }
 
 impl ExecutableQuery {
@@ -3517,173 +2519,6 @@ impl ExecutableQuery {
         self.min_env_len_at_u128(0)
     }
 }
-
-impl Clone for ExecutableQuery {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a ExecutableQuery),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-            ExitAdom,
-            ExitPrev(Interval),
-            ExitNext(Interval),
-            ExitOnce(Interval),
-            ExitEventually(Interval),
-            ExitSince(Interval),
-            ExitUntil(Interval),
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<ExecutableQuery> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    ExecutableQuery::Affine(p) => vals.push(ExecutableQuery::Affine(p.clone())),
-                    ExecutableQuery::Parametric(m) => {
-                        vals.push(ExecutableQuery::Parametric(m.clone()));
-                    }
-                    ExecutableQuery::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    ExecutableQuery::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    ExecutableQuery::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    ExecutableQuery::Adom(p) => {
-                        ops.push(Op::ExitAdom);
-                        ops.push(Op::Enter(p));
-                    }
-                    ExecutableQuery::Prev(iv, p) => {
-                        ops.push(Op::ExitPrev(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    ExecutableQuery::Next(iv, p) => {
-                        ops.push(Op::ExitNext(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    ExecutableQuery::Once(iv, p) => {
-                        ops.push(Op::ExitOnce(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    ExecutableQuery::Eventually(iv, p) => {
-                        ops.push(Op::ExitEventually(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    ExecutableQuery::Since(iv, p, q) => {
-                        ops.push(Op::ExitSince(iv.clone()));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    ExecutableQuery::Until(iv, p, q) => {
-                        ops.push(Op::ExitUntil(iv.clone()));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(ExecutableQuery::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(ExecutableQuery::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(ExecutableQuery::Disj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitAdom => {
-                    let p = vals.pop().unwrap();
-                    vals.push(ExecutableQuery::Adom(Box::new(p)));
-                }
-                Op::ExitPrev(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(ExecutableQuery::Prev(iv, Box::new(p)));
-                }
-                Op::ExitNext(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(ExecutableQuery::Next(iv, Box::new(p)));
-                }
-                Op::ExitOnce(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(ExecutableQuery::Once(iv, Box::new(p)));
-                }
-                Op::ExitEventually(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(ExecutableQuery::Eventually(iv, Box::new(p)));
-                }
-                Op::ExitSince(iv) => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(ExecutableQuery::Since(iv, Box::new(p), Box::new(q)));
-                }
-                Op::ExitUntil(iv) => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(ExecutableQuery::Until(iv, Box::new(p), Box::new(q)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl PartialEq for ExecutableQuery {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (ExecutableQuery::Affine(a), ExecutableQuery::Affine(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (ExecutableQuery::Parametric(a), ExecutableQuery::Parametric(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (ExecutableQuery::Neg(p1), ExecutableQuery::Neg(p2))
-                | (ExecutableQuery::Adom(p1), ExecutableQuery::Adom(p2)) => stack.push((p1, p2)),
-                (ExecutableQuery::Conj(p1, q1), ExecutableQuery::Conj(p2, q2))
-                | (ExecutableQuery::Disj(p1, q1), ExecutableQuery::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                (ExecutableQuery::Prev(i1, p1), ExecutableQuery::Prev(i2, p2))
-                | (ExecutableQuery::Next(i1, p1), ExecutableQuery::Next(i2, p2))
-                | (ExecutableQuery::Once(i1, p1), ExecutableQuery::Once(i2, p2))
-                | (ExecutableQuery::Eventually(i1, p1), ExecutableQuery::Eventually(i2, p2)) => {
-                    if i1 != i2 {
-                        return false;
-                    }
-                    stack.push((p1, p2));
-                }
-                (ExecutableQuery::Since(i1, p1, q1), ExecutableQuery::Since(i2, p2, q2))
-                | (ExecutableQuery::Until(i1, p1, q1), ExecutableQuery::Until(i2, p2, q2)) => {
-                    if i1 != i2 {
-                        return false;
-                    }
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for ExecutableQuery {}
 
 impl ExecutableQuery {
     pub fn is_wf(&self) -> bool {
@@ -4246,14 +3081,10 @@ fn compile_lra_impl(f: &CoreFormula) -> Result<CTRAPlan, CompileError> {
     if !f.event_guarded_adom() {
         return Err(CompileError::UnguardedAdom);
     }
-    let h = f.horizon();
+    let h = f.horizon_wf();
     let (Some(dm), Some(dp)) = (h.past, h.future) else {
         return Err(CompileError::UnboundedHorizon);
     };
-    let zero = ExactRat::zero();
-    if dm.lt_rat(&zero) || dp.lt_rat(&zero) {
-        return Err(CompileError::MalformedInterval);
-    }
     let req_env = f.min_env_len();
     let mut body = compile_program(f).ok_or(CompileError::NonAffineProduct)?;
     if body.min_env_len() < req_env && req_env > 0 {
@@ -4334,67 +3165,15 @@ fn eval_program(
     let mut ops = vec![Op::Enter(exec, i)];
     let mut res_stack: Vec<bool> = Vec::new();
     let mut env = init_env.to_vec();
-    let past_range = |iv: &Interval, anchor_i: usize| -> (usize, usize) {
-        let t_i = &trace.ts[anchor_i];
-        let lo = match &iv.right {
-            RightBound::Infinite => 0,
-            RightBound::Finite(u) => {
-                let min_t = t_i.sub(u);
-                trace.ts[..=anchor_i].partition_point(|t| {
-                    if iv.right_open {
-                        t.le_rat(&min_t)
-                    } else {
-                        t.lt_rat(&min_t)
-                    }
-                })
-            }
-        };
-        let max_t = t_i.sub(&iv.left);
-        let hi_rel = trace.ts[lo..=anchor_i].partition_point(|t| {
-            if iv.left_open {
-                t.lt_rat(&max_t)
-            } else {
-                t.le_rat(&max_t)
-            }
-        });
-        (lo, lo + hi_rel)
-    };
-    let future_range = |iv: &Interval, anchor_i: usize| -> (usize, usize) {
-        let t_i = &trace.ts[anchor_i];
-        let min_t = t_i.add(&iv.left);
-        let lo_rel = trace.ts[anchor_i..].partition_point(|t| {
-            if iv.left_open {
-                t.le_rat(&min_t)
-            } else {
-                t.lt_rat(&min_t)
-            }
-        });
-        let lo = anchor_i + lo_rel;
-        let hi = match &iv.right {
-            RightBound::Infinite => trace.ts.len(),
-            RightBound::Finite(u) => {
-                let max_t = t_i.add(u);
-                let hi_rel = trace.ts[lo..].partition_point(|t| {
-                    if iv.right_open {
-                        t.lt_rat(&max_t)
-                    } else {
-                        t.le_rat(&max_t)
-                    }
-                });
-                lo + hi_rel
-            }
-        };
-        (lo, hi)
-    };
     let find_once = |iv: &Interval, anchor_i: usize, start_j: usize| -> Option<usize> {
-        let (lo, hi) = past_range(iv, anchor_i);
-        let s = start_j.max(lo);
-        (s < hi).then_some(s)
+        let range = crate::ast_macros::past_window_range(&trace.ts, iv, anchor_i);
+        let s = start_j.max(range.start);
+        (s < range.end).then_some(s)
     };
     let find_eventually = |iv: &Interval, anchor_i: usize, start_j: usize| -> Option<usize> {
-        let (lo, hi) = future_range(iv, anchor_i);
-        let s = start_j.max(lo);
-        (s < hi).then_some(s)
+        let range = crate::ast_macros::future_window_range(&trace.ts, iv, anchor_i);
+        let s = start_j.max(range.start);
+        (s < range.end).then_some(s)
     };
 
     while let Some(op) = ops.pop() {
@@ -4405,20 +3184,20 @@ fn eval_program(
                         QueryPlan::Project(inner) => {
                             let lra = inner
                                 .instantiate(trace, cur_i)
-                                .try_linearize(&env)
+                                .linearize_wf(&env)
                                 .ok_or(NraEvalError::InvalidPlan)?;
                             tiered_decide_1(&lra).0
                         }
                         _ => plan
                             .instantiate(trace, cur_i)
-                            .eval_rat(&env)
+                            .eval_rat_wf(&env)
                             .ok_or(NraEvalError::InvalidPlan)?,
                     };
                     res_stack.push(ans);
                 }
                 ExecutableQuery::Parametric(matrix) => {
                     let bool_lra = matrix
-                        .instantiate(&env)
+                        .instantiate_wf(&env)
                         .ok_or(NraEvalError::InvalidPlan)?;
                     res_stack.push(tiered_decide_1(&bool_lra).0);
                 }

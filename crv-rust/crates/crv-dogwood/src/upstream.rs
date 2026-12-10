@@ -563,22 +563,11 @@ impl TemporalEngine for DogwoodTemporalEngine {
                 self.needed_logged_paths.len() + self.needed_partition_paths.len(),
             );
             for (key, segs) in &self.needed_logged_paths {
-                if segs.is_empty() {
-                    return Err(DwRejection::Nonconforming {
-                        reason: "logged field path must contain at least one segment".to_string(),
-                    });
-                }
                 if let Some(val_ref) = event.field_path(segs) {
                     extracted.push((key.clone(), convert_value(val_ref)));
                 }
             }
             for (key, segs) in &self.needed_partition_paths {
-                if segs.is_empty() {
-                    return Err(DwRejection::Nonconforming {
-                        reason: "partition key field path must contain at least one segment"
-                            .to_string(),
-                    });
-                }
                 if extracted.iter().all(|(existing, _)| existing != key) {
                     if let Some(val_ref) = event.field_path(segs) {
                         extracted.push((key.clone(), convert_value(val_ref)));
@@ -589,11 +578,6 @@ impl TemporalEngine for DogwoodTemporalEngine {
         };
         let mut context_values = Vec::new();
         for path in &self.needed_context_paths {
-            if path.is_empty() {
-                return Err(DwRejection::Nonconforming {
-                    reason: "context field path must contain at least one segment".to_string(),
-                });
-            }
             if let Some(v) = event.request_context_path(path) {
                 context_values.push((path.clone(), convert_value(v)));
             }

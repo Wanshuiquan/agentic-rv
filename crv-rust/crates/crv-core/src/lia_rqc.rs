@@ -1117,175 +1117,17 @@ pub enum BoolLIA {
     Disj(Box<BoolLIA>, Box<BoolLIA>),
 }
 
-impl Drop for BoolLIA {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &BoolLIA) -> bool {
-            matches!(n, BoolLIA::Cmp(_) | BoolLIA::Congr(_) | BoolLIA::Guard(_))
-        }
-        #[inline]
-        fn all_children_leaves(n: &BoolLIA) -> bool {
-            match n {
-                BoolLIA::Cmp(_) | BoolLIA::Congr(_) | BoolLIA::Guard(_) => true,
-                BoolLIA::Neg(p) => is_leaf(p),
-                BoolLIA::Conj(p, q) | BoolLIA::Disj(p, q) => is_leaf(p) && is_leaf(q),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut BoolLIA, stack: &mut Vec<BoolLIA>) {
-            match n {
-                BoolLIA::Cmp(_) | BoolLIA::Congr(_) | BoolLIA::Guard(_) => {}
-                BoolLIA::Neg(p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), BoolLIA::Guard(false)));
-                    }
-                }
-                BoolLIA::Conj(p, q) | BoolLIA::Disj(p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), BoolLIA::Guard(false)));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), BoolLIA::Guard(false)));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<BoolLIA> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
+impl_iter_ast! {
+    ty: BoolLIA,
+    eq: true,
+    dummy: BoolLIA::Guard(false),
+    leaves_tuple: [Cmp, Congr, Guard],
+    leaves_struct: [],
+    unary: [Neg],
+    unary_scalar: [],
+    binary: [Conj, Disj],
+    binary_scalar: [],
 }
-
-impl core::fmt::Debug for BoolLIA {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a BoolLIA),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    BoolLIA::Cmp(a) => f.debug_tuple("Cmp").field(a).finish()?,
-                    BoolLIA::Congr(c) => f.debug_tuple("Congr").field(c).finish()?,
-                    BoolLIA::Guard(b) => f.debug_tuple("Guard").field(b).finish()?,
-                    BoolLIA::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    BoolLIA::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    BoolLIA::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Clone for BoolLIA {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a BoolLIA),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<BoolLIA> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    BoolLIA::Cmp(a) => vals.push(BoolLIA::Cmp(a.clone())),
-                    BoolLIA::Congr(c) => vals.push(BoolLIA::Congr(c.clone())),
-                    BoolLIA::Guard(b) => vals.push(BoolLIA::Guard(*b)),
-                    BoolLIA::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    BoolLIA::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    BoolLIA::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(BoolLIA::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(BoolLIA::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(BoolLIA::Disj(Box::new(p), Box::new(q)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl PartialEq for BoolLIA {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (BoolLIA::Cmp(a), BoolLIA::Cmp(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (BoolLIA::Congr(a), BoolLIA::Congr(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (BoolLIA::Guard(a), BoolLIA::Guard(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (BoolLIA::Neg(p1), BoolLIA::Neg(p2)) => stack.push((p1, p2)),
-                (BoolLIA::Conj(p1, q1), BoolLIA::Conj(p2, q2))
-                | (BoolLIA::Disj(p1, q1), BoolLIA::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for BoolLIA {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiaRqcTierUsed {
@@ -1414,13 +1256,21 @@ impl BoolLIA {
     }
 
     pub fn period_of(&self) -> Option<usize> {
+        self.period_of_checked(true)
+    }
+
+    fn period_of_positive(&self) -> Option<usize> {
+        self.period_of_checked(false)
+    }
+
+    fn period_of_checked(&self, check_pos: bool) -> Option<usize> {
         let mut acc = 1usize;
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
             match node {
                 BoolLIA::Cmp(_) | BoolLIA::Guard(_) => {}
                 BoolLIA::Congr(c) => {
-                    if c.modulus == 0 {
+                    if check_pos && c.modulus == 0 {
                         return None;
                     }
                     acc = lcm_checked_usize(acc, c.reduced_period())?;
@@ -1457,10 +1307,15 @@ impl LiaConjBounds {
     }
 
     pub fn collect_into(p: &BoolLIA, acc: &mut Self) -> bool {
-        Self::collect_into_inner(p, acc, true)
+        Self::collect_into_inner(p, acc, true, true)
     }
 
-    fn collect_into_inner(p: &BoolLIA, acc: &mut Self, allow_congr: bool) -> bool {
+    fn collect_into_inner(
+        p: &BoolLIA,
+        acc: &mut Self,
+        allow_congr: bool,
+        check_pos: bool,
+    ) -> bool {
         let mut stack = vec![p];
         while let Some(node) = stack.pop() {
             match node {
@@ -1476,7 +1331,7 @@ impl LiaConjBounds {
                     LiaSplitBound::Neq(c) => acc.excluded.push(c),
                 },
                 BoolLIA::Congr(c) => {
-                    if c.modulus == 0 {
+                    if check_pos && c.modulus == 0 {
                         return false;
                     }
                     if c.a.is_zero() {
@@ -1492,7 +1347,8 @@ impl LiaConjBounds {
                     stack.push(lhs);
                 }
                 BoolLIA::Neg(_) | BoolLIA::Disj(_, _) => {
-                    if allow_congr && node.is_z_free() && node.all_moduli_positive() {
+                    if allow_congr && node.is_z_free() && (!check_pos || node.all_moduli_positive())
+                    {
                         acc.guards &= node.eval_int(&ExactInt::zero());
                     } else {
                         return false;
@@ -1505,20 +1361,17 @@ impl LiaConjBounds {
 
     pub fn flatten_no_congr(p: &BoolLIA) -> Option<Self> {
         let mut acc = Self::empty_true();
-        if Self::collect_into_inner(p, &mut acc, false) {
-            Some(acc)
-        } else {
-            None
-        }
+        Self::collect_into_inner(p, &mut acc, false, true).then_some(acc)
     }
 
     pub fn flatten(p: &BoolLIA) -> Option<Self> {
         let mut acc = Self::empty_true();
-        if Self::collect_into_inner(p, &mut acc, true) {
-            Some(acc)
-        } else {
-            None
-        }
+        Self::collect_into_inner(p, &mut acc, true, true).then_some(acc)
+    }
+
+    fn flatten_positive(p: &BoolLIA, allow_congr: bool) -> Option<Self> {
+        let mut acc = Self::empty_true();
+        Self::collect_into_inner(p, &mut acc, allow_congr, false).then_some(acc)
     }
 }
 
@@ -1569,15 +1422,10 @@ fn extended_gcd_signed_pos(a: &BigInt, m: &BigInt) -> (BigInt, BigInt, BigInt) {
     (g, x, y)
 }
 
-fn solve_congr_system_crt(
-    congrs: &[CongrIntAtom1D],
-) -> Result<Option<(BigInt, BigInt)>, LiaCompileError> {
+fn solve_congr_system_crt_positive(congrs: &[CongrIntAtom1D]) -> Option<(BigInt, BigInt)> {
     let mut cur_rem = BigInt::from(0);
     let mut cur_mod = BigInt::from(1);
     for c in congrs {
-        if c.modulus == 0 {
-            return Err(LiaCompileError::InvalidModulus);
-        }
         let m = BigInt::from(c.modulus);
         let a = c.a.to_bigint();
         let b = c.b.to_bigint();
@@ -1585,13 +1433,13 @@ fn solve_congr_system_crt(
         let (_, rhs) = euclid_div_rem_pos_bigint(&(rem - b), &m);
         if a.is_zero() {
             if !rhs.is_zero() {
-                return Ok(None);
+                return None;
             }
             continue;
         }
         let (g, x, _) = extended_gcd_signed_pos(&a, &m);
         if !(&rhs % &g).is_zero() {
-            return Ok(None);
+            return None;
         }
         let m_red = &m / &g;
         let sol_unreduced = (&rhs / &g) * x;
@@ -1600,7 +1448,7 @@ fn solve_congr_system_crt(
         let (g_crt, u_crt, _) = extended_gcd_nonneg(cur_mod.clone(), m_red.clone());
         let diff = &r_new - &cur_rem;
         if !(&diff % &g_crt).is_zero() {
-            return Ok(None);
+            return None;
         }
         let m_step = &m_red / &g_crt;
         let k_crt = euclid_div_rem_pos_bigint(&((&diff / &g_crt) * u_crt), &m_step).1;
@@ -1608,22 +1456,15 @@ fn solve_congr_system_crt(
         cur_rem = euclid_div_rem_pos_bigint(&(&cur_rem + &cur_mod * k_crt), &lcm).1;
         cur_mod = lcm;
     }
-    Ok(Some((cur_rem, cur_mod)))
+    Some((cur_rem, cur_mod))
 }
 
-fn solve_conj_with_congr_crt(
-    conj: &LiaConjBounds,
-) -> Result<(bool, LiaRqcTierUsed), LiaCompileError> {
-    for c in &conj.congrs {
-        if c.modulus == 0 {
-            return Err(LiaCompileError::InvalidModulus);
-        }
-    }
+fn solve_conj_with_congr_crt_positive(conj: &LiaConjBounds) -> (bool, LiaRqcTierUsed) {
     if !conj.guards {
-        return Ok((false, LiaRqcTierUsed::Helly { probed_excl: false }));
+        return (false, LiaRqcTierUsed::Helly { probed_excl: false });
     }
-    let Some((cur_rem, cur_mod)) = solve_congr_system_crt(&conj.congrs)? else {
-        return Ok((false, LiaRqcTierUsed::Helly { probed_excl: false }));
+    let Some((cur_rem, cur_mod)) = solve_congr_system_crt_positive(&conj.congrs) else {
+        return (false, LiaRqcTierUsed::Helly { probed_excl: false });
     };
 
     let mut k_lowers = Vec::with_capacity(conj.lowers.len());
@@ -1645,7 +1486,7 @@ fn solve_conj_with_congr_crt(
     }
 
     let (sat, probed_excl) = lia_helly_decide_with_probe(true, &k_lowers, &k_uppers, &k_excluded);
-    Ok((sat, LiaRqcTierUsed::Helly { probed_excl }))
+    (sat, LiaRqcTierUsed::Helly { probed_excl })
 }
 
 /// Overflow-checked, bounded sample generator enforcing `period <= MAX_LIA_ENUM_PERIOD`
@@ -1676,49 +1517,13 @@ pub fn try_build_lia_sample_points(
     if byte_cap > isize::MAX as usize {
         return Err(LiaCompileError::ModulusPeriodOverflow);
     }
-    let mut probe: Vec<ExactInt> = Vec::new();
-    probe
-        .try_reserve_exact(max_samples)
-        .map_err(|_| LiaCompileError::ModulusPeriodOverflow)?;
-    drop(probe);
     Ok(build_lia_sample_points(cuts, period))
 }
 
-/// 1D Presburger decision procedure routing pure linear conjunctions to
-/// `lia_helly_decide_with_probe`, pure conjunctive congruences with huge/overflowing LCMs
-/// to exact arbitrary-precision `BigInt` Extended-GCD + CRT + Helly, and bounded
-/// Boolean/congruence combinations to `try_build_lia_sample_points` (`CRV.tieredLiaDecide1`).
-pub fn tiered_lia_decide_1(p: &BoolLIA) -> Result<(bool, LiaRqcTierUsed), LiaCompileError> {
-    if !p.all_moduli_positive() {
-        return Err(LiaCompileError::InvalidModulus);
-    }
-    if let Some(conj) = LiaConjBounds::flatten_no_congr(p) {
-        let (sat, probed_excl) =
-            lia_helly_decide_with_probe(conj.guards, &conj.lowers, &conj.uppers, &conj.excluded);
-        return Ok((sat, LiaRqcTierUsed::Helly { probed_excl }));
-    }
-    if let Some(conj) = LiaConjBounds::flatten(p) {
-        if let Some(period) = p.period_of() {
-            if period <= MAX_LIA_ENUM_PERIOD {
-                let cuts = p.cuts_of();
-                if let Ok(samples) = try_build_lia_sample_points(&cuts, period) {
-                    let sample_count = samples.len();
-                    let sat = samples.iter().any(|z| p.eval_int(z));
-                    return Ok((
-                        sat,
-                        LiaRqcTierUsed::CutSample {
-                            sample_count,
-                            period,
-                        },
-                    ));
-                }
-            }
-        }
-        return solve_conj_with_congr_crt(&conj);
-    }
-    let period = p
-        .period_of()
-        .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
+fn eval_cut_sample_points(
+    p: &BoolLIA,
+    period: usize,
+) -> Result<(bool, LiaRqcTierUsed), LiaCompileError> {
     if period > MAX_LIA_ENUM_PERIOD {
         return Err(LiaCompileError::ModulusPeriodOverflow);
     }
@@ -1733,4 +1538,31 @@ pub fn tiered_lia_decide_1(p: &BoolLIA) -> Result<(bool, LiaRqcTierUsed), LiaCom
             period,
         },
     ))
+}
+
+/// 1D Presburger decision procedure routing pure linear conjunctions to
+/// `lia_helly_decide_with_probe`, pure conjunctive congruences with huge/overflowing LCMs
+/// to exact arbitrary-precision `BigInt` Extended-GCD + CRT + Helly, and bounded
+/// Boolean/congruence combinations to `try_build_lia_sample_points` (`CRV.tieredLiaDecide1`).
+pub fn tiered_lia_decide_1(p: &BoolLIA) -> Result<(bool, LiaRqcTierUsed), LiaCompileError> {
+    if !p.all_moduli_positive() {
+        return Err(LiaCompileError::InvalidModulus);
+    }
+    if let Some(conj) = LiaConjBounds::flatten_positive(p, false) {
+        let (sat, probed_excl) =
+            lia_helly_decide_with_probe(conj.guards, &conj.lowers, &conj.uppers, &conj.excluded);
+        return Ok((sat, LiaRqcTierUsed::Helly { probed_excl }));
+    }
+    if let Some(conj) = LiaConjBounds::flatten_positive(p, true) {
+        if let Some(period) = p.period_of_positive() {
+            if let Ok(res) = eval_cut_sample_points(p, period) {
+                return Ok(res);
+            }
+        }
+        return Ok(solve_conj_with_congr_crt_positive(&conj));
+    }
+    let period = p
+        .period_of_positive()
+        .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
+    eval_cut_sample_points(p, period)
 }

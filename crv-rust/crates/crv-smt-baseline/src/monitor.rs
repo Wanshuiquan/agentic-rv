@@ -2,12 +2,14 @@ use std::collections::{BTreeSet, VecDeque};
 use std::time::Instant;
 
 use crv_core::rqc::{LowerBound, UpperBound};
+use crv_core::trace::exact_rat_is_wf;
+#[cfg(test)]
+use crv_core::ArithAtom;
 use crv_core::{
-    ArithAtom, CoreFormula, ExactInt, ExactRat, IndexedTrace, IntArithAtom, IntFormula,
-    IntIndexedTrace, IntPoly, Interval, Poly, RightBound, Snapshot,
+    CoreFormula, ExactInt, ExactRat, IndexedTrace, IntFormula, IntIndexedTrace, Interval,
+    RightBound, Snapshot,
 };
 use crv_cuda::HellyEventInput;
-use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 use z3::ast::{Bool, Real, exists_const};
 use z3::{Params, SatResult, Solver, Tactic};
@@ -52,22 +54,6 @@ pub struct WindowSlot {
     pub beta_ast: Option<Bool>,
 }
 
-fn exact_rat_is_wf(r: &ExactRat) -> bool {
-    match r {
-        ExactRat::Small { den, .. } => *den > 0,
-        ExactRat::Big(big) => big.den_bigint() > &BigInt::from(0),
-    }
-}
-
-fn interval_is_wf(iv: &Interval) -> bool {
-    exact_rat_is_wf(&iv.left)
-        && match &iv.right {
-            RightBound::Finite(u) => exact_rat_is_wf(u),
-            RightBound::Infinite => true,
-        }
-        && iv.is_well_formed()
-}
-
 fn helly_input_is_wf(input: &HellyEventInput) -> bool {
     input.lowers.iter().all(|lb| match lb {
         LowerBound::Finite { val, .. } => exact_rat_is_wf(val),
@@ -76,63 +62,6 @@ fn helly_input_is_wf(input: &HellyEventInput) -> bool {
         UpperBound::Finite { val, .. } => exact_rat_is_wf(val),
         _ => true,
     }) && input.excluded.iter().all(exact_rat_is_wf)
-}
-
-fn poly_rationals_wf(p: &Poly) -> bool {
-    let mut stack = vec![p];
-    while let Some(node) = stack.pop() {
-        match node {
-            Poly::Const(q) => {
-                if !exact_rat_is_wf(q) {
-                    return false;
-                }
-            }
-            Poly::Var(_) => {}
-            Poly::Add(a, b) | Poly::Sub(a, b) | Poly::Mul(a, b) => {
-                stack.push(b);
-                stack.push(a);
-            }
-        }
-    }
-    true
-}
-
-fn core_formula_rationals_wf(f: &CoreFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            CoreFormula::Atom(ArithAtom { lhs, rhs, .. }) => {
-                if !poly_rationals_wf(lhs) || !poly_rationals_wf(rhs) {
-                    return false;
-                }
-            }
-            CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {}
-            CoreFormula::Neg(p) | CoreFormula::ExAdom(p) | CoreFormula::ExR(p) => {
-                stack.push(p);
-            }
-            CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-            CoreFormula::Prev(iv, p)
-            | CoreFormula::Once(iv, p)
-            | CoreFormula::Next(iv, p)
-            | CoreFormula::Eventually(iv, p) => {
-                if !interval_is_wf(iv) {
-                    return false;
-                }
-                stack.push(p);
-            }
-            CoreFormula::Since(iv, p, q) | CoreFormula::Until(iv, p, q) => {
-                if !interval_is_wf(iv) {
-                    return false;
-                }
-                stack.push(q);
-                stack.push(p);
-            }
-        }
-    }
-    true
 }
 
 fn interval_eq(a: &Interval, b: &Interval) -> bool {
@@ -146,149 +75,13 @@ fn interval_eq(a: &Interval, b: &Interval) -> bool {
     a.left_open == b.left_open && a.left.eq_rat(&b.left) && right_eq
 }
 
-fn poly_is_valid_in_env(p: &Poly, env_len: usize) -> bool {
-    let mut stack = vec![p];
-    while let Some(node) = stack.pop() {
-        match node {
-            Poly::Const(q) => {
-                if !exact_rat_is_wf(q) {
-                    return false;
-                }
-            }
-            Poly::Var(v) => {
-                if *v >= env_len {
-                    return false;
-                }
-            }
-            Poly::Add(a, b) | Poly::Sub(a, b) | Poly::Mul(a, b) => {
-                stack.push(b);
-                stack.push(a);
-            }
-        }
-    }
-    true
-}
-
-fn core_formula_is_valid_in_env(f: &CoreFormula, env_len: usize) -> bool {
-    let mut stack = vec![(f, env_len)];
-    while let Some((node, cur_len)) = stack.pop() {
-        match node {
-            CoreFormula::Atom(ArithAtom { lhs, rhs, .. }) => {
-                if !poly_is_valid_in_env(lhs, cur_len) || !poly_is_valid_in_env(rhs, cur_len) {
-                    return false;
-                }
-            }
-            CoreFormula::Rel { args, .. } => {
-                if !args.iter().all(|&v| v < cur_len) {
-                    return false;
-                }
-            }
-            CoreFormula::Tp(v) => {
-                if *v >= cur_len {
-                    return false;
-                }
-            }
-            CoreFormula::Neg(p) => stack.push((p, cur_len)),
-            CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q) => {
-                stack.push((q, cur_len));
-                stack.push((p, cur_len));
-            }
-            CoreFormula::Prev(iv, p)
-            | CoreFormula::Once(iv, p)
-            | CoreFormula::Next(iv, p)
-            | CoreFormula::Eventually(iv, p) => {
-                if !interval_is_wf(iv) {
-                    return false;
-                }
-                stack.push((p, cur_len));
-            }
-            CoreFormula::Since(iv, p, q) | CoreFormula::Until(iv, p, q) => {
-                if !interval_is_wf(iv) {
-                    return false;
-                }
-                stack.push((q, cur_len));
-                stack.push((p, cur_len));
-            }
-            CoreFormula::ExAdom(p) | CoreFormula::ExR(p) => {
-                stack.push((p, cur_len.saturating_add(1)));
-            }
-        }
-    }
-    true
-}
-
-fn int_poly_vars_in_bounds(p: &IntPoly, env_len: usize) -> bool {
-    let mut stack = vec![p];
-    while let Some(node) = stack.pop() {
-        match node {
-            IntPoly::Const(_) => {}
-            IntPoly::Var(v) => {
-                if *v >= env_len {
-                    return false;
-                }
-            }
-            IntPoly::Add(a, b) | IntPoly::Sub(a, b) | IntPoly::Mul(a, b) => {
-                stack.push(b);
-                stack.push(a);
-            }
-        }
-    }
-    true
-}
-
-fn int_formula_is_valid_in_env(f: &IntFormula, env_len: usize) -> bool {
-    let mut stack = vec![(f, env_len)];
-    while let Some((node, cur_len)) = stack.pop() {
-        match node {
-            IntFormula::Atom(IntArithAtom::Cmp { lhs, rhs, .. }) => {
-                if !int_poly_vars_in_bounds(lhs, cur_len)
-                    || !int_poly_vars_in_bounds(rhs, cur_len)
-                {
-                    return false;
-                }
-            }
-            IntFormula::Atom(IntArithAtom::Congr { expr, modulus, .. }) => {
-                if *modulus == 0 || !int_poly_vars_in_bounds(expr, cur_len) {
-                    return false;
-                }
-            }
-            IntFormula::Rel { args, .. } => {
-                if !args.iter().all(|&v| v < cur_len) {
-                    return false;
-                }
-            }
-            IntFormula::Tp(v) => {
-                if *v >= cur_len {
-                    return false;
-                }
-            }
-            IntFormula::Neg(p) => stack.push((p, cur_len)),
-            IntFormula::Conj(p, q) | IntFormula::Disj(p, q) => {
-                stack.push((q, cur_len));
-                stack.push((p, cur_len));
-            }
-            IntFormula::Prev(iv, p)
-            | IntFormula::Once(iv, p)
-            | IntFormula::Next(iv, p)
-            | IntFormula::Eventually(iv, p) => {
-                if !interval_is_wf(iv) {
-                    return false;
-                }
-                stack.push((p, cur_len));
-            }
-            IntFormula::Since(iv, p, q) | IntFormula::Until(iv, p, q) => {
-                if !interval_is_wf(iv) {
-                    return false;
-                }
-                stack.push((q, cur_len));
-                stack.push((p, cur_len));
-            }
-            IntFormula::ExAdom(p) | IntFormula::ExZ(p) => {
-                stack.push((p, cur_len.saturating_add(1)));
-            }
-        }
-    }
-    true
+fn past_horizon_interval(past: Option<ExactRat>) -> Option<Interval> {
+    past.map(|past_h| Interval {
+        left: ExactRat::zero(),
+        right: RightBound::Finite(past_h),
+        left_open: false,
+        right_open: false,
+    })
 }
 
 fn core_formula_has_ex_adom(f: &CoreFormula) -> bool {
@@ -418,6 +211,132 @@ struct SinceRawSlot {
     lhs: CoreFormula,
     rhs: CoreFormula,
     has_ex_adom: bool,
+}
+
+trait TraceFormulaStep {
+    type Trace;
+    type EnvItem;
+    const API_KIND: MonitorApiKind;
+    const STEP_API: &'static str;
+    const EVAL_API: &'static str;
+    const TRACE_NAME: &'static str;
+
+    fn trace_is_wf(trace: &Self::Trace) -> bool;
+    fn trace_ts(trace: &Self::Trace) -> &[ExactRat];
+    fn trace_snapshots_len(trace: &Self::Trace) -> usize;
+    fn trace_base_idx(trace: &Self::Trace) -> usize;
+    fn validate_formula_and_env(&self, env: &[Self::EnvItem], api: &str) -> Result<(), String>;
+    fn past_horizon(&self) -> Option<ExactRat>;
+    fn to_z3_ast_prevalidated(
+        &self,
+        trace: &Self::Trace,
+        i: usize,
+        env: &[Self::EnvItem],
+        skolemize: bool,
+    ) -> Result<Bool, String>;
+}
+
+impl TraceFormulaStep for CoreFormula {
+    type Trace = IndexedTrace;
+    type EnvItem = ExactRat;
+    const API_KIND: MonitorApiKind = MonitorApiKind::CoreTrace;
+    const STEP_API: &'static str = "step_core_at";
+    const EVAL_API: &'static str = "try_eval_core_trace";
+    const TRACE_NAME: &'static str = "IndexedTrace";
+
+    fn trace_is_wf(trace: &IndexedTrace) -> bool {
+        trace.is_wf()
+    }
+
+    fn trace_ts(trace: &IndexedTrace) -> &[ExactRat] {
+        trace.ts()
+    }
+
+    fn trace_snapshots_len(trace: &IndexedTrace) -> usize {
+        trace.snapshots().len()
+    }
+
+    fn trace_base_idx(trace: &IndexedTrace) -> usize {
+        trace.base_idx()
+    }
+
+    fn validate_formula_and_env(&self, env: &[ExactRat], api: &str) -> Result<(), String> {
+        if !env.iter().all(exact_rat_is_wf)
+            || !self.all_rats_wf()
+            || !self.all_intervals_well_formed()
+            || self.min_env_len() > env.len()
+        {
+            return Err(format!(
+                "non-well-formed rational or out-of-bounds variable in {api}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn past_horizon(&self) -> Option<ExactRat> {
+        self.horizon().past
+    }
+
+    fn to_z3_ast_prevalidated(
+        &self,
+        trace: &IndexedTrace,
+        i: usize,
+        env: &[ExactRat],
+        skolemize: bool,
+    ) -> Result<Bool, String> {
+        core_formula_to_z3_ast_prevalidated(self, trace, i, env, skolemize).map(|(_, body)| body)
+    }
+}
+
+impl TraceFormulaStep for IntFormula {
+    type Trace = IntIndexedTrace;
+    type EnvItem = ExactInt;
+    const API_KIND: MonitorApiKind = MonitorApiKind::IntTrace;
+    const STEP_API: &'static str = "step_int_at";
+    const EVAL_API: &'static str = "try_eval_int_trace";
+    const TRACE_NAME: &'static str = "IntIndexedTrace";
+
+    fn trace_is_wf(trace: &IntIndexedTrace) -> bool {
+        trace.is_wf()
+    }
+
+    fn trace_ts(trace: &IntIndexedTrace) -> &[ExactRat] {
+        trace.ts()
+    }
+
+    fn trace_snapshots_len(trace: &IntIndexedTrace) -> usize {
+        trace.snapshots().len()
+    }
+
+    fn trace_base_idx(trace: &IntIndexedTrace) -> usize {
+        trace.base_idx()
+    }
+
+    fn validate_formula_and_env(&self, env: &[ExactInt], api: &str) -> Result<(), String> {
+        if !self.all_moduli_valid()
+            || !self.all_intervals_well_formed()
+            || self.min_env_len() > env.len()
+        {
+            return Err(format!(
+                "invalid modulus, interval, or out-of-bounds variable in {api}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn past_horizon(&self) -> Option<ExactRat> {
+        self.horizon().past
+    }
+
+    fn to_z3_ast_prevalidated(
+        &self,
+        trace: &IntIndexedTrace,
+        i: usize,
+        env: &[ExactInt],
+        skolemize: bool,
+    ) -> Result<Bool, String> {
+        int_formula_to_z3_ast_prevalidated(self, trace, i, env, skolemize).map(|(_, body)| body)
+    }
 }
 
 /// Stateful in-process incremental Z3 monitor using Assumption Literals + Amortized Periodic Rebuild.
@@ -551,6 +470,86 @@ impl IncrementalZ3Monitor {
         }
     }
 
+    fn check_mode(&self, expected: MonitorApiKind, api_name: &str) -> Result<(), String> {
+        if let Some(prev_mode) = self.committed_mode {
+            if prev_mode != expected {
+                return Err(format!(
+                    "IncrementalZ3Monitor cannot mix {api_name} with another step API"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_ts_monotonic(&self, ts: &ExactRat, api_name: &str) -> Result<(), String> {
+        if let Some(prev) = &self.last_ts {
+            if ts.lt_rat(prev) {
+                return Err(format!("out-of-order timestamp in {api_name}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_horizon(&self, iv: &Interval) -> Result<(), String> {
+        if let Some(prev_h) = &self.committed_horizon {
+            if !interval_eq(prev_h, iv) {
+                return Err(
+                    "IncrementalZ3Monitor requires a fixed window horizon across steps".to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check_capacity(&self, count: usize, api_name: &str) -> Result<(usize, usize), String> {
+        let next_id = self
+            .next_event_id
+            .checked_add(count)
+            .ok_or_else(|| format!("event id overflow in {api_name}"))?;
+        let worst_cap = self
+            .active_queue
+            .len()
+            .checked_add(count)
+            .ok_or_else(|| format!("active_queue overflow in {api_name}"))?
+            .max(self.config.min_rebuild_cap);
+        let _ = self.checked_rebuild_threshold(worst_cap)?;
+        Ok((next_id, worst_cap))
+    }
+
+    fn collect_since_clauses(&self) -> Vec<Bool> {
+        let mut clauses = Vec::new();
+        for k in 0..self.active_queue.len() {
+            let slot_k = &self.active_queue[k];
+            if let (Some(h_k), Some(beta_k)) = (&slot_k.anchor_lit, &slot_k.beta_ast) {
+                clauses.push(slot_k.act_lit.implies(&h_k.implies(beta_k)));
+            }
+            if let Some(alpha_k) = &slot_k.alpha_ast {
+                for j in 0..k {
+                    if let Some(h_j) = &self.active_queue[j].anchor_lit {
+                        clauses.push(slot_k.act_lit.implies(&h_j.implies(alpha_k)));
+                    }
+                }
+            }
+        }
+        clauses
+    }
+
+    fn check_guarded_step(
+        &mut self,
+        lit_name: String,
+        guard_rhs: &Bool,
+        mut assumptions: Vec<Bool>,
+    ) -> StepVerdict {
+        let step_lit = Bool::new_const(lit_name);
+        self.solver.assert(step_lit.implies(guard_rhs));
+        assumptions.push(step_lit.clone());
+        let res = self.solver.check_assumptions(&assumptions);
+        let verdict = classify_sat_result(&self.solver, res);
+        self.solver.assert(step_lit.not());
+        self.retired_count += 1;
+        verdict
+    }
+
     fn reset_and_replay_solver(&mut self, is_since_mode: bool, count_as_gc_rebuild: bool) {
         self.solver.reset();
         if self.config.timeout_ms > 0 {
@@ -559,25 +558,15 @@ impl IncrementalZ3Monitor {
             let _ = self.solver.set_params(&params);
         }
 
-        if is_since_mode {
-            if self.config.mode == Z3Mode::IncQf {
-                for k in 0..self.active_queue.len() {
-                    let slot_k = &self.active_queue[k];
-                    if let (Some(h_k), Some(beta_k)) = (&slot_k.anchor_lit, &slot_k.beta_ast) {
-                        self.solver.assert(slot_k.act_lit.implies(&h_k.implies(beta_k)));
-                    }
-                    if let Some(alpha_k) = &slot_k.alpha_ast {
-                        for j in 0..k {
-                            if let Some(h_j) = &self.active_queue[j].anchor_lit {
-                                self.solver.assert(slot_k.act_lit.implies(&h_j.implies(alpha_k)));
-                            }
-                        }
-                    }
+        if self.config.mode == Z3Mode::IncQf {
+            if is_since_mode {
+                for clause in self.collect_since_clauses() {
+                    self.solver.assert(&clause);
                 }
-            }
-        } else if self.config.mode == Z3Mode::IncQf {
-            for slot in &self.active_queue {
-                self.solver.assert(slot.act_lit.implies(&slot.psi));
+            } else {
+                for slot in &self.active_queue {
+                    self.solver.assert(slot.act_lit.implies(&slot.psi));
+                }
             }
         }
 
@@ -606,47 +595,20 @@ impl IncrementalZ3Monitor {
     ) -> Result<StepVerdict, String> {
         let t0 = Instant::now();
         // Atomic pre-validation and pure AST translation BEFORE mutating any state, solver, or metrics.
-        if let Some(prev_mode) = self.committed_mode {
-            if prev_mode != MonitorApiKind::Helly {
-                return Err(
-                    "IncrementalZ3Monitor cannot mix step_helly_event with another step API"
-                        .to_string(),
-                );
-            }
-        }
+        self.check_mode(MonitorApiKind::Helly, "step_helly_event")?;
         if !exact_rat_is_wf(&ts) {
             return Err("non-well-formed timestamp in step_helly_event".to_string());
         }
-        if !interval_is_wf(window_horizon) {
+        if !window_horizon.is_well_formed() {
             return Err("non-well-formed window horizon in step_helly_event".to_string());
         }
         if !helly_input_is_wf(input) {
             return Err("non-well-formed rational in HellyEventInput".to_string());
         }
-        if let Some(prev) = &self.last_ts {
-            if ts.lt_rat(prev) {
-                return Err("out-of-order timestamp in step_helly_event".to_string());
-            }
-        }
-        if let Some(prev_h) = &self.committed_horizon {
-            if !interval_eq(prev_h, window_horizon) {
-                return Err(
-                    "IncrementalZ3Monitor requires a fixed window horizon across steps".to_string(),
-                );
-            }
-        }
+        self.check_ts_monotonic(&ts, "step_helly_event")?;
+        self.check_horizon(window_horizon)?;
 
-        let next_id = self
-            .next_event_id
-            .checked_add(1)
-            .ok_or_else(|| "event id overflow in step_helly_event".to_string())?;
-        let worst_cap = self
-            .active_queue
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| "active_queue overflow in step_helly_event".to_string())?
-            .max(self.config.min_rebuild_cap);
-        let _ = self.checked_rebuild_threshold(worst_cap)?;
+        let (next_id, _) = self.check_capacity(1, "step_helly_event")?;
         let idx = self.next_event_id;
         let act_lit = Bool::new_const(format!("act_{idx}"));
         let psi_new = helly_event_to_bool(input, &self.skolem_z);
@@ -687,11 +649,10 @@ impl IncrementalZ3Monitor {
                 window_horizon.contains(&dt)
             })
             .collect();
+        let assumptions: Vec<Bool> = active_slots.iter().map(|s| s.act_lit.clone()).collect();
 
         let verdict = match self.config.mode {
             Z3Mode::IncQf => {
-                let assumptions: Vec<Bool> =
-                    active_slots.iter().map(|s| s.act_lit.clone()).collect();
                 let res = self.solver.check_assumptions(&assumptions);
                 classify_sat_result(&self.solver, res)
             }
@@ -701,16 +662,7 @@ impl IncrementalZ3Monitor {
                     .map(|s| s.act_lit.implies(&s.psi))
                     .collect();
                 let q = exists_const(&[&self.skolem_z], &[], &bool_and(&guarded));
-                let step_lit = Bool::new_const(format!("qe_step_{idx}"));
-                self.solver.assert(step_lit.implies(&q));
-                let mut assumptions: Vec<Bool> =
-                    active_slots.iter().map(|s| s.act_lit.clone()).collect();
-                assumptions.push(step_lit.clone());
-                let res = self.solver.check_assumptions(&assumptions);
-                let v = classify_sat_result(&self.solver, res);
-                self.solver.assert(step_lit.not());
-                self.retired_count += 1;
-                v
+                self.check_guarded_step(format!("qe_step_{idx}"), &q, assumptions)
             }
         };
 
@@ -736,18 +688,11 @@ impl IncrementalZ3Monitor {
         let t0 = Instant::now();
 
         // Atomic pre-validation and pure AST translation BEFORE mutating any state, solver, or metrics.
-        if let Some(prev_mode) = self.committed_mode {
-            if prev_mode != MonitorApiKind::SinceShared {
-                return Err(
-                    "IncrementalZ3Monitor cannot mix step_since_shared with another step API"
-                        .to_string(),
-                );
-            }
-        }
+        self.check_mode(MonitorApiKind::SinceShared, "step_since_shared")?;
         if !exact_rat_is_wf(&ts) {
             return Err("non-well-formed timestamp in step_since_shared".to_string());
         }
-        if !interval_is_wf(iv) {
+        if !iv.is_well_formed() {
             return Err("non-well-formed interval in step_since_shared".to_string());
         }
         if !snap.is_wf() {
@@ -756,33 +701,13 @@ impl IncrementalZ3Monitor {
         if !adom.iter().all(exact_rat_is_wf) || !env.iter().all(exact_rat_is_wf) {
             return Err("non-well-formed rational in adom/env in step_since_shared".to_string());
         }
-        if !core_formula_rationals_wf(lhs) || !core_formula_rationals_wf(rhs) {
+        if !lhs.all_rats_wf() || !rhs.all_rats_wf() {
             return Err("non-well-formed rational in formula in step_since_shared".to_string());
         }
-        if let Some(prev) = &self.last_ts {
-            if ts.lt_rat(prev) {
-                return Err("out-of-order timestamp in step_since_shared".to_string());
-            }
-        }
-        if let Some(prev_h) = &self.committed_horizon {
-            if !interval_eq(prev_h, iv) {
-                return Err(
-                    "IncrementalZ3Monitor requires a fixed window horizon across steps".to_string(),
-                );
-            }
-        }
+        self.check_ts_monotonic(&ts, "step_since_shared")?;
+        self.check_horizon(iv)?;
 
-        let next_id = self
-            .next_event_id
-            .checked_add(1)
-            .ok_or_else(|| "event id overflow in step_since_shared".to_string())?;
-        let worst_cap = self
-            .active_queue
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| "active_queue overflow in step_since_shared".to_string())?
-            .max(self.config.min_rebuild_cap);
-        let _ = self.checked_rebuild_threshold(worst_cap)?;
+        let (next_id, _) = self.check_capacity(1, "step_since_shared")?;
         let idx = self.next_event_id;
 
         // O(|adom| log |D|) filtering of genuinely new domain values without touching `since_adom_set`.
@@ -842,17 +767,27 @@ impl IncrementalZ3Monitor {
             ext_env.push(exact_rat_to_real(r));
         }
 
-        let mut depth = 0usize;
-        let alpha_ast =
-            translate_core_snapshot(lhs, snap, idx, adom_for_translation, &ext_env, &mut depth)
+        let translate_pair = |lhs_f: &CoreFormula,
+                              rhs_f: &CoreFormula,
+                              s: &Snapshot,
+                              ev_idx: usize,
+                              adom_slice: &[ExactRat],
+                              prefix: &str|
+         -> Result<(Bool, Bool), String> {
+            let mut depth = 0usize;
+            let a = translate_core_snapshot(lhs_f, s, ev_idx, adom_slice, &ext_env, &mut depth)
                 .ok_or_else(|| {
-                    "Since lhs contains nested temporal operator or invalid AST".to_string()
+                    format!("{prefix} lhs contains nested temporal operator or invalid AST")
                 })?;
-        let beta_ast =
-            translate_core_snapshot(rhs, snap, idx, adom_for_translation, &ext_env, &mut depth)
+            let b = translate_core_snapshot(rhs_f, s, ev_idx, adom_slice, &ext_env, &mut depth)
                 .ok_or_else(|| {
-                    "Since rhs contains nested temporal operator or invalid AST".to_string()
+                    format!("{prefix} rhs contains nested temporal operator or invalid AST")
                 })?;
+            Ok((a, b))
+        };
+
+        let (alpha_ast, beta_ast) =
+            translate_pair(lhs, rhs, snap, idx, adom_for_translation, "Since")?;
 
         let env_changed = has_surviving && !env_same(self.last_since_env.as_deref(), env);
         let needs_retroactive_retranslate =
@@ -868,32 +803,14 @@ impl IncrementalZ3Monitor {
                 } else {
                     &[]
                 };
-                let mut slot_depth = 0usize;
-                let new_alpha = translate_core_snapshot(
+                updated.push(translate_pair(
                     &raw.lhs,
-                    &raw.snap,
-                    slot.event_idx,
-                    slot_adom,
-                    &ext_env,
-                    &mut slot_depth,
-                )
-                .ok_or_else(|| {
-                    "Since historical lhs contains nested temporal operator or invalid AST"
-                        .to_string()
-                })?;
-                let new_beta = translate_core_snapshot(
                     &raw.rhs,
                     &raw.snap,
                     slot.event_idx,
                     slot_adom,
-                    &ext_env,
-                    &mut slot_depth,
-                )
-                .ok_or_else(|| {
-                    "Since historical rhs contains nested temporal operator or invalid AST"
-                        .to_string()
-                })?;
-                updated.push((new_alpha, new_beta));
+                    "Since historical",
+                )?);
             }
             Some(updated)
         } else {
@@ -978,39 +895,17 @@ impl IncrementalZ3Monitor {
             })
             .collect();
 
-        let step_lit = Bool::new_const(format!("since_step_{idx}"));
-        match self.config.mode {
-            Z3Mode::IncQf => {
-                self.solver.assert(step_lit.implies(&bool_or(&valid_anchors)));
-            }
+        let guard_rhs = match self.config.mode {
+            Z3Mode::IncQf => bool_or(&valid_anchors),
             Z3Mode::IncQe => {
-                let mut conj = Vec::new();
-                for k in 0..self.active_queue.len() {
-                    let slot_k = &self.active_queue[k];
-                    if let (Some(h_k), Some(beta_k)) = (&slot_k.anchor_lit, &slot_k.beta_ast) {
-                        conj.push(slot_k.act_lit.implies(&h_k.implies(beta_k)));
-                    }
-                    if let Some(alpha_k) = &slot_k.alpha_ast {
-                        for j in 0..k {
-                            if let Some(h_j) = &self.active_queue[j].anchor_lit {
-                                conj.push(slot_k.act_lit.implies(&h_j.implies(alpha_k)));
-                            }
-                        }
-                    }
-                }
+                let mut conj = self.collect_since_clauses();
                 conj.push(bool_or(&valid_anchors));
-                let q = exists_const(&[&self.skolem_z], &[], &bool_and(&conj));
-                self.solver.assert(step_lit.implies(&q));
+                exists_const(&[&self.skolem_z], &[], &bool_and(&conj))
             }
-        }
-        let mut assumptions: Vec<Bool> =
+        };
+        let assumptions: Vec<Bool> =
             self.active_queue.iter().map(|s| s.act_lit.clone()).collect();
-        assumptions.push(step_lit.clone());
-
-        let res = self.solver.check_assumptions(&assumptions);
-        let verdict = classify_sat_result(&self.solver, res);
-        self.solver.assert(step_lit.not());
-        self.retired_count += 1;
+        let verdict = self.check_guarded_step(format!("since_step_{idx}"), &guard_rhs, assumptions);
 
         // Step 4: Amortized periodic rebuild
         self.maybe_periodic_rebuild(true)?;
@@ -1020,39 +915,25 @@ impl IncrementalZ3Monitor {
         Ok(verdict)
     }
 
-    /// Checked variant of [`step_core_at`](Self::step_core_at) rejecting cross-API reuse,
-    /// invalid/out-of-range trace anchors, out-of-order timestamps, malformed rationals, and
-    /// event-ID overflow cleanly with zero mutation to monitor state, solver, or metrics.
-    fn step_core_at_prevalidated(
+    fn step_trace_at_prevalidated<F: TraceFormulaStep>(
         &mut self,
-        f: &CoreFormula,
-        trace: &IndexedTrace,
+        f: &F,
+        trace: &F::Trace,
         i: usize,
-        env: &[ExactRat],
+        env: &[F::EnvItem],
         past_horizon_iv: Option<&Interval>,
         t0: Instant,
     ) -> Result<StepVerdict, String> {
         let skolemize = self.config.mode == Z3Mode::IncQf;
-        let (_sk, psi) = core_formula_to_z3_ast_prevalidated(f, trace, i, env, skolemize)?;
-        let ts = trace.ts()[i].clone();
-        let next_id = self
-            .next_event_id
-            .checked_add(1)
-            .ok_or_else(|| "event id overflow in step_core_at".to_string())?;
-        let worst_cap = self
-            .active_queue
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| "active_queue overflow in step_core_at".to_string())?
-            .max(self.config.min_rebuild_cap);
-        let _ = self.checked_rebuild_threshold(worst_cap)?;
+        let psi = f.to_z3_ast_prevalidated(trace, i, env, skolemize)?;
+        let ts = F::trace_ts(trace)[i].clone();
+        let (next_id, _) = self.check_capacity(1, F::STEP_API)?;
         let idx = self.next_event_id;
         let act_lit = Bool::new_const(format!("act_{idx}"));
-        let q_lit = Bool::new_const(format!("q_{idx}"));
         let slot_psi = Bool::from_bool(true);
 
         if self.committed_mode.is_none() {
-            self.committed_mode = Some(MonitorApiKind::CoreTrace);
+            self.committed_mode = Some(F::API_KIND);
         }
         self.next_event_id = next_id;
         self.last_ts = Some(ts.clone());
@@ -1072,16 +953,9 @@ impl IncrementalZ3Monitor {
             beta_ast: None,
         });
 
-        self.solver.assert(q_lit.implies(&psi));
-
-        let mut assumptions: Vec<Bool> =
+        let assumptions: Vec<Bool> =
             self.active_queue.iter().map(|s| s.act_lit.clone()).collect();
-        assumptions.push(q_lit.clone());
-
-        let res = self.solver.check_assumptions(&assumptions);
-        let verdict = classify_sat_result(&self.solver, res);
-        self.solver.assert(q_lit.not());
-        self.retired_count += 1;
+        let verdict = self.check_guarded_step(format!("q_{idx}"), &psi, assumptions);
 
         self.maybe_periodic_rebuild(false)?;
 
@@ -1090,6 +964,71 @@ impl IncrementalZ3Monitor {
         Ok(verdict)
     }
 
+    fn try_step_trace_at<F: TraceFormulaStep>(
+        &mut self,
+        f: &F,
+        trace: &F::Trace,
+        i: usize,
+        env: &[F::EnvItem],
+    ) -> Result<StepVerdict, String> {
+        let t0 = Instant::now();
+        // Atomic pre-validation BEFORE mutating `committed_mode`, `next_event_id`, `last_ts`,
+        // `active_queue`, `solver`, or `metrics`.
+        self.check_mode(F::API_KIND, F::STEP_API)?;
+        let ts = F::trace_ts(trace);
+        if i >= ts.len() || i >= F::trace_snapshots_len(trace) || !F::trace_is_wf(trace) {
+            return Err(format!("invalid or out-of-range trace anchor in {}", F::STEP_API));
+        }
+        f.validate_formula_and_env(env, F::STEP_API)?;
+        self.check_ts_monotonic(&ts[i], F::STEP_API)?;
+        let past_horizon_iv = past_horizon_interval(f.past_horizon());
+        self.step_trace_at_prevalidated(f, trace, i, env, past_horizon_iv.as_ref(), t0)
+    }
+
+    fn try_eval_trace<F: TraceFormulaStep>(
+        &mut self,
+        f: &F,
+        trace: &F::Trace,
+        env: &[F::EnvItem],
+    ) -> Result<Vec<StepVerdict>, String> {
+        self.check_mode(F::API_KIND, F::EVAL_API)?;
+        let ts = F::trace_ts(trace);
+        if !F::trace_is_wf(trace) || ts.len() != F::trace_snapshots_len(trace) {
+            return Err(format!(
+                "invalid or non-well-formed {} in {}",
+                F::TRACE_NAME,
+                F::EVAL_API
+            ));
+        }
+        f.validate_formula_and_env(env, F::EVAL_API)?;
+        let n = ts.len();
+        if let Some(first_ts) = ts.first() {
+            self.check_ts_monotonic(first_ts, F::EVAL_API)?;
+        }
+        let (_, max_cap) = self.check_capacity(n, F::EVAL_API)?;
+        self.config.validate(max_cap)?;
+        if (F::trace_base_idx(trace) as u128).checked_add(n as u128).is_none() {
+            return Err(format!("trace global index overflow in {}", F::EVAL_API));
+        }
+        let past_horizon_iv = past_horizon_interval(f.past_horizon());
+        let mut verdicts = Vec::with_capacity(n);
+        for i in 0..n {
+            let t0 = Instant::now();
+            verdicts.push(self.step_trace_at_prevalidated(
+                f,
+                trace,
+                i,
+                env,
+                past_horizon_iv.as_ref(),
+                t0,
+            )?);
+        }
+        Ok(verdicts)
+    }
+
+    /// Checked variant of [`step_core_at`](Self::step_core_at) rejecting cross-API reuse,
+    /// invalid/out-of-range trace anchors, out-of-order timestamps, malformed rationals, and
+    /// event-ID overflow cleanly with zero mutation to monitor state, solver, or metrics.
     pub fn try_step_core_at(
         &mut self,
         f: &CoreFormula,
@@ -1097,42 +1036,7 @@ impl IncrementalZ3Monitor {
         i: usize,
         env: &[ExactRat],
     ) -> Result<StepVerdict, String> {
-        let t0 = Instant::now();
-        // Atomic pre-validation BEFORE mutating `committed_mode`, `next_event_id`, `last_ts`,
-        // `active_queue`, `solver`, or `metrics`.
-        if let Some(prev_mode) = self.committed_mode {
-            if prev_mode != MonitorApiKind::CoreTrace {
-                return Err(
-                    "IncrementalZ3Monitor cannot mix step_core_at with another step API"
-                        .to_string(),
-                );
-            }
-        }
-        if i >= trace.ts().len() || i >= trace.snapshots().len() || !trace.is_wf() {
-            return Err("invalid or out-of-range trace anchor in step_core_at".to_string());
-        }
-        if !env.iter().all(exact_rat_is_wf)
-            || !core_formula_rationals_wf(f)
-            || !core_formula_is_valid_in_env(f, env.len())
-        {
-            return Err("non-well-formed rational or out-of-bounds variable in step_core_at".to_string());
-        }
-        if let Some(prev) = &self.last_ts {
-            if trace.ts()[i].lt_rat(prev) {
-                return Err("out-of-order timestamp in step_core_at".to_string());
-            }
-        }
-        let _ = self
-            .next_event_id
-            .checked_add(1)
-            .ok_or_else(|| "event id overflow in step_core_at".to_string())?;
-        let past_horizon_iv = f.horizon().past.map(|past_h| Interval {
-            left: ExactRat::zero(),
-            right: RightBound::Finite(past_h),
-            left_open: false,
-            right_open: false,
-        });
-        self.step_core_at_prevalidated(f, trace, i, env, past_horizon_iv.as_ref(), t0)
+        self.try_step_trace_at(f, trace, i, env)
     }
 
     /// Batch-evaluates a `CoreFormula` across all anchors `0..trace.ts().len()`,
@@ -1143,68 +1047,7 @@ impl IncrementalZ3Monitor {
         trace: &IndexedTrace,
         env: &[ExactRat],
     ) -> Result<Vec<StepVerdict>, String> {
-        if let Some(prev_mode) = self.committed_mode {
-            if prev_mode != MonitorApiKind::CoreTrace {
-                return Err(
-                    "IncrementalZ3Monitor cannot mix try_eval_core_trace with another step API"
-                        .to_string(),
-                );
-            }
-        }
-        if !trace.is_wf() || trace.ts().len() != trace.snapshots().len() {
-            return Err("invalid or non-well-formed IndexedTrace in try_eval_core_trace".to_string());
-        }
-        if !env.iter().all(exact_rat_is_wf)
-            || !core_formula_rationals_wf(f)
-            || !core_formula_is_valid_in_env(f, env.len())
-        {
-            return Err(
-                "non-well-formed rational or out-of-bounds variable in try_eval_core_trace"
-                    .to_string(),
-            );
-        }
-        let n = trace.ts().len();
-        if let Some(prev) = &self.last_ts {
-            if let Some(first_ts) = trace.ts().first() {
-                if first_ts.lt_rat(prev) {
-                    return Err("out-of-order timestamp in try_eval_core_trace".to_string());
-                }
-            }
-        }
-        let _ = self
-            .next_event_id
-            .checked_add(n)
-            .ok_or_else(|| "event id overflow in try_eval_core_trace".to_string())?;
-        let max_cap = self
-            .active_queue
-            .len()
-            .checked_add(n)
-            .ok_or_else(|| "active_queue overflow in try_eval_core_trace".to_string())?
-            .max(self.config.min_rebuild_cap);
-        let _ = self.checked_rebuild_threshold(max_cap)?;
-        self.config.validate(max_cap)?;
-        if (trace.base_idx() as u128).checked_add(n as u128).is_none() {
-            return Err("trace global index overflow in try_eval_core_trace".to_string());
-        }
-        let past_horizon_iv = f.horizon().past.map(|past_h| Interval {
-            left: ExactRat::zero(),
-            right: RightBound::Finite(past_h),
-            left_open: false,
-            right_open: false,
-        });
-        let mut verdicts = Vec::with_capacity(n);
-        for i in 0..n {
-            let t0 = Instant::now();
-            verdicts.push(self.step_core_at_prevalidated(
-                f,
-                trace,
-                i,
-                env,
-                past_horizon_iv.as_ref(),
-                t0,
-            )?);
-        }
-        Ok(verdicts)
+        self.try_eval_trace(f, trace, env)
     }
 
     /// Evaluates a `CoreFormula` at trace index `i` using horizon-bounded FIFO window retention
@@ -1221,73 +1064,6 @@ impl IncrementalZ3Monitor {
             .unwrap_or(StepVerdict::Unknown)
     }
 
-    fn step_int_at_prevalidated(
-        &mut self,
-        f: &IntFormula,
-        trace: &IntIndexedTrace,
-        i: usize,
-        env: &[ExactInt],
-        past_horizon_iv: Option<&Interval>,
-        t0: Instant,
-    ) -> Result<StepVerdict, String> {
-        let skolemize = self.config.mode == Z3Mode::IncQf;
-        let (_sk, psi) = int_formula_to_z3_ast_prevalidated(f, trace, i, env, skolemize)?;
-        let ts = trace.ts()[i].clone();
-        let next_id = self
-            .next_event_id
-            .checked_add(1)
-            .ok_or_else(|| "event id overflow in step_int_at".to_string())?;
-        let worst_cap = self
-            .active_queue
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| "active_queue overflow in step_int_at".to_string())?
-            .max(self.config.min_rebuild_cap);
-        let _ = self.checked_rebuild_threshold(worst_cap)?;
-        let idx = self.next_event_id;
-        let act_lit = Bool::new_const(format!("act_{idx}"));
-        let q_lit = Bool::new_const(format!("q_{idx}"));
-        let slot_psi = Bool::from_bool(true);
-
-        if self.committed_mode.is_none() {
-            self.committed_mode = Some(MonitorApiKind::IntTrace);
-        }
-        self.next_event_id = next_id;
-        self.last_ts = Some(ts.clone());
-
-        if let Some(horizon_iv) = past_horizon_iv {
-            self.retire_expired(&ts, horizon_iv);
-        }
-
-        self.solver.assert(act_lit.implies(&slot_psi));
-        self.active_queue.push_back(WindowSlot {
-            event_idx: idx,
-            timestamp: ts,
-            act_lit,
-            psi: slot_psi,
-            anchor_lit: None,
-            alpha_ast: None,
-            beta_ast: None,
-        });
-
-        self.solver.assert(q_lit.implies(&psi));
-
-        let mut assumptions: Vec<Bool> =
-            self.active_queue.iter().map(|s| s.act_lit.clone()).collect();
-        assumptions.push(q_lit.clone());
-
-        let res = self.solver.check_assumptions(&assumptions);
-        let verdict = classify_sat_result(&self.solver, res);
-        self.solver.assert(q_lit.not());
-        self.retired_count += 1;
-
-        self.maybe_periodic_rebuild(false)?;
-
-        self.metrics
-            .record_event(t0.elapsed().as_nanos(), verdict.is_timeout_or_unknown());
-        Ok(verdict)
-    }
-
     /// Checked variant of [`step_int_at`](Self::step_int_at) rejecting cross-API reuse,
     /// invalid/out-of-range trace anchors, out-of-order timestamps, malformed intervals, and
     /// event-ID overflow cleanly with zero mutation to monitor state, solver, or metrics.
@@ -1298,40 +1074,7 @@ impl IncrementalZ3Monitor {
         i: usize,
         env: &[ExactInt],
     ) -> Result<StepVerdict, String> {
-        let t0 = Instant::now();
-        // Atomic pre-validation BEFORE mutating `committed_mode`, `next_event_id`, `last_ts`,
-        // `active_queue`, `solver`, or `metrics`.
-        if let Some(prev_mode) = self.committed_mode {
-            if prev_mode != MonitorApiKind::IntTrace {
-                return Err(
-                    "IncrementalZ3Monitor cannot mix step_int_at with another step API".to_string(),
-                );
-            }
-        }
-        if i >= trace.ts().len() || i >= trace.snapshots().len() || !trace.is_wf() {
-            return Err("invalid or out-of-range trace anchor in step_int_at".to_string());
-        }
-        if !f.all_moduli_valid() || !int_formula_is_valid_in_env(f, env.len()) {
-            return Err(
-                "invalid modulus, interval, or out-of-bounds variable in step_int_at".to_string(),
-            );
-        }
-        if let Some(prev) = &self.last_ts {
-            if trace.ts()[i].lt_rat(prev) {
-                return Err("out-of-order timestamp in step_int_at".to_string());
-            }
-        }
-        let _ = self
-            .next_event_id
-            .checked_add(1)
-            .ok_or_else(|| "event id overflow in step_int_at".to_string())?;
-        let past_horizon_iv = f.horizon().past.map(|past_h| Interval {
-            left: ExactRat::zero(),
-            right: RightBound::Finite(past_h),
-            left_open: false,
-            right_open: false,
-        });
-        self.step_int_at_prevalidated(f, trace, i, env, past_horizon_iv.as_ref(), t0)
+        self.try_step_trace_at(f, trace, i, env)
     }
 
     /// Batch-evaluates an `IntFormula` across all anchors `0..trace.ts().len()`,
@@ -1342,65 +1085,7 @@ impl IncrementalZ3Monitor {
         trace: &IntIndexedTrace,
         env: &[ExactInt],
     ) -> Result<Vec<StepVerdict>, String> {
-        if let Some(prev_mode) = self.committed_mode {
-            if prev_mode != MonitorApiKind::IntTrace {
-                return Err(
-                    "IncrementalZ3Monitor cannot mix try_eval_int_trace with another step API"
-                        .to_string(),
-                );
-            }
-        }
-        if !trace.is_wf() || trace.ts().len() != trace.snapshots().len() {
-            return Err("invalid or non-well-formed IntIndexedTrace in try_eval_int_trace".to_string());
-        }
-        if !f.all_moduli_valid() || !int_formula_is_valid_in_env(f, env.len()) {
-            return Err(
-                "invalid modulus, interval, or out-of-bounds variable in try_eval_int_trace"
-                    .to_string(),
-            );
-        }
-        let n = trace.ts().len();
-        if let Some(prev) = &self.last_ts {
-            if let Some(first_ts) = trace.ts().first() {
-                if first_ts.lt_rat(prev) {
-                    return Err("out-of-order timestamp in try_eval_int_trace".to_string());
-                }
-            }
-        }
-        let _ = self
-            .next_event_id
-            .checked_add(n)
-            .ok_or_else(|| "event id overflow in try_eval_int_trace".to_string())?;
-        let max_cap = self
-            .active_queue
-            .len()
-            .checked_add(n)
-            .ok_or_else(|| "active_queue overflow in try_eval_int_trace".to_string())?
-            .max(self.config.min_rebuild_cap);
-        let _ = self.checked_rebuild_threshold(max_cap)?;
-        self.config.validate(max_cap)?;
-        if (trace.base_idx() as u128).checked_add(n as u128).is_none() {
-            return Err("trace global index overflow in try_eval_int_trace".to_string());
-        }
-        let past_horizon_iv = f.horizon().past.map(|past_h| Interval {
-            left: ExactRat::zero(),
-            right: RightBound::Finite(past_h),
-            left_open: false,
-            right_open: false,
-        });
-        let mut verdicts = Vec::with_capacity(n);
-        for i in 0..n {
-            let t0 = Instant::now();
-            verdicts.push(self.step_int_at_prevalidated(
-                f,
-                trace,
-                i,
-                env,
-                past_horizon_iv.as_ref(),
-                t0,
-            )?);
-        }
-        Ok(verdicts)
+        self.try_eval_trace(f, trace, env)
     }
 
     /// Evaluates an `IntFormula` at trace index `i` using horizon-bounded FIFO window retention

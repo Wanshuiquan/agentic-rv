@@ -70,6 +70,10 @@ const MIXED_PRIMES: [i128; 28] = [
     2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107,
 ];
 
+fn big_prime_den(idx: usize) -> BigInt {
+    (BigInt::from(1u8) << 130) + BigInt::from(MIXED_PRIMES[idx % MIXED_PRIMES.len()])
+}
+
 fn gen_step_rat(rng: &mut SplitMix64, skew: SkewKind, bitwidth: BitWidthKind, idx: usize) -> ExactRat {
     match skew {
         SkewKind::HeavyTies => {
@@ -98,7 +102,7 @@ fn gen_step_rat(rng: &mut SplitMix64, skew: SkewKind, bitwidth: BitWidthKind, id
         }
         BitWidthKind::BigRationalExact => {
             // Force exact ExactRat::Big representations with >128-bit denominators.
-            let base = (BigInt::from(1u8) << 130) + BigInt::from(MIXED_PRIMES[idx % MIXED_PRIMES.len()]);
+            let base = big_prime_den(idx);
             let num = BigInt::from(rng.gen_range_i64(1, 7));
             ExactRat::from_big_rational(BigRational::new(num, base))
         }
@@ -141,8 +145,7 @@ pub fn try_gen_temporal_trace(
                 if skew == SkewKind::HeavyTies && i > 0 && i % 16 != 0 {
                     ts.last().cloned().unwrap()
                 } else {
-                    let base_den = (BigInt::from(1u8) << 130)
-                        + BigInt::from(MIXED_PRIMES[i % MIXED_PRIMES.len()]);
+                    let base_den = big_prime_den(i);
                     let whole = BigInt::from((i as u64) + 1);
                     let num = whole * &base_den + BigInt::from(rng.gen_range_i64(1, 5));
                     ExactRat::from_big_rational(BigRational::new(num, base_den))
@@ -240,7 +243,7 @@ pub fn try_gen_helly_batch(
     }
 
     let mut events = try_alloc_vec(n, "gen_helly_batch.events")?;
-    for idx in 0..n {
+    for _idx in 0..n {
         let singleton_mode = rng.gen_bool(1, 5);
         let guard_ok = rng.gen_bool(19, 20);
         let (lowers, uppers, excluded) = if singleton_mode {
@@ -286,7 +289,6 @@ pub fn try_gen_helly_batch(
             uppers,
             excluded,
         });
-        let _ = idx;
     }
 
     let mut queries = try_alloc_vec(n, "gen_helly_batch.queries")?;
@@ -346,6 +348,19 @@ pub fn gen_unseen_calibration_trace(seed: u64, n: usize, spread_sat: bool) -> In
     IndexedTrace::from_parts(ts, snaps, (seed % 100) as usize).expect("valid generated calibration trace")
 }
 
+fn advance_burst_jump_ts(
+    cur: &mut ExactRat,
+    i: usize,
+    q: usize,
+    jump: &ExactRat,
+    tiny: &ExactRat,
+) {
+    if i > 0 {
+        let step = if i % q == 0 { jump } else { tiny };
+        *cur = cur.add(step);
+    }
+}
+
 /// Generate burst-and-jump traces stressing `[M-5]` batch expiry on `SinceQueue`.
 pub fn gen_burst_jump_temporal_trace(
     seed: u64,
@@ -363,13 +378,7 @@ pub fn gen_burst_jump_temporal_trace(
     let jump = ExactRat::from_i64(window + 5);
 
     for i in 0..n {
-        if i > 0 {
-            if i % q == 0 {
-                cur = cur.add(&jump);
-            } else {
-                cur = cur.add(&tiny);
-            }
-        }
+        advance_burst_jump_ts(&mut cur, i, q, &jump, &tiny);
         ts.push(cur.clone());
         // Keep theta mostly true so queues stay full across each burst before jumping.
         theta.push(true);
@@ -394,13 +403,7 @@ pub fn gen_burst_jump_helly_trace(
     let jump = ExactRat::from_i64(window + 5);
 
     for i in 0..n {
-        if i > 0 {
-            if i % q == 0 {
-                cur = cur.add(&jump);
-            } else {
-                cur = cur.add(&tiny);
-            }
-        }
+        advance_burst_jump_ts(&mut cur, i, q, &jump, &tiny);
         let pos_in_burst = (i % q) as i64;
         // Decreasing lower bounds and increasing upper bounds stay undominated in `deque_l` / `deque_u`!
         let lb = ExactRat::from_i64(-pos_in_burst - 10);

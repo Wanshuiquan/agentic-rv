@@ -711,9 +711,6 @@ fn compute_bounds_merge_view(ts: TsView<'_>, interval: &Interval) -> Vec<(usize,
 
 fn compute_bounds_merge_exact_view(ts: TsView<'_>, interval: &Interval) -> Vec<(usize, usize)> {
     let n = ts.len();
-    if n == 0 {
-        return Vec::new();
-    }
     let lo_ranks = match &interval.right {
         RightBound::Infinite => par_zeros(n),
         RightBound::Finite(_) => merge_ranks_by(n, n, |j, i| !view_upper_ok(ts, i, j, interval)),

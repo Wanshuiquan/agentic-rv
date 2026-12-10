@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use crv_cli::schema::CoreFormulaSpec;
 use crv_core::iter_json::IterJsonValue;
 use crv_core::rqc::{LowerBound, UpperBound};
+pub use crv_core::trace::exact_rat_is_wf;
 use crv_core::{CmpOp, CoreFormula, ExactRat, IndexedTrace, Interval, Poly, RightBound};
 use crv_cuda::{HellyEventInput, HellyWindowQuery};
 use crv_parallel::PartitionTuple;
-use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +179,67 @@ pub fn push_smt_term_fragment(out: &mut String, term: &str) {
     }
 }
 
+#[inline]
+fn interval_left_ok(iv: &Interval, d: &ExactRat) -> bool {
+    if iv.left_open {
+        iv.left.lt_rat(d)
+    } else {
+        iv.left.le_rat(d)
+    }
+}
+
+#[inline]
+fn interval_right_ok(iv: &Interval, d: &ExactRat) -> bool {
+    match &iv.right {
+        RightBound::Infinite => true,
+        RightBound::Finite(u) => {
+            if iv.right_open {
+                d.lt_rat(u)
+            } else {
+                d.le_rat(u)
+            }
+        }
+    }
+}
+
+fn window_index_range(
+    ts: &[ExactRat],
+    idx: usize,
+    iv: &Interval,
+    future: bool,
+) -> std::ops::Range<usize> {
+    if ts.is_empty() || idx >= ts.len() {
+        return 0..0;
+    }
+    let anchor = &ts[idx];
+    let (lo, hi_excl) = if future {
+        let suffix = &ts[idx..];
+        let lo_rel = suffix.partition_point(|t_j| !interval_left_ok(iv, &t_j.sub(anchor)));
+        let hi_rel = match &iv.right {
+            RightBound::Infinite => suffix.len(),
+            RightBound::Finite(_) => {
+                suffix.partition_point(|t_j| interval_right_ok(iv, &t_j.sub(anchor)))
+            }
+        };
+        (idx + lo_rel, idx + hi_rel)
+    } else {
+        let prefix = &ts[..=idx];
+        let hi_excl = prefix.partition_point(|t_j| interval_left_ok(iv, &anchor.sub(t_j)));
+        let lo = match &iv.right {
+            RightBound::Infinite => 0,
+            RightBound::Finite(_) => {
+                prefix.partition_point(|t_j| !interval_right_ok(iv, &anchor.sub(t_j)))
+            }
+        };
+        (lo, hi_excl)
+    };
+    if lo >= hi_excl {
+        lo..lo
+    } else {
+        lo..hi_excl
+    }
+}
+
 /// Binary-searches the monotonic timestamp slice `ts[..=idx]` for all indices `j`
 /// satisfying `iv.contains(&(ts[idx] - ts[j]))`.
 pub fn past_window_index_range(
@@ -186,35 +247,7 @@ pub fn past_window_index_range(
     idx: usize,
     iv: &Interval,
 ) -> std::ops::Range<usize> {
-    if ts.is_empty() || idx >= ts.len() {
-        return 0..0;
-    }
-    let prefix = &ts[..=idx];
-    let anchor = &ts[idx];
-    let hi_excl = prefix.partition_point(|t_j| {
-        let dt = anchor.sub(t_j);
-        if iv.left_open {
-            iv.left.lt_rat(&dt)
-        } else {
-            iv.left.le_rat(&dt)
-        }
-    });
-    let lo = match &iv.right {
-        RightBound::Infinite => 0,
-        RightBound::Finite(u) => prefix.partition_point(|t_j| {
-            let dt = anchor.sub(t_j);
-            if iv.right_open {
-                !dt.lt_rat(u)
-            } else {
-                !dt.le_rat(u)
-            }
-        }),
-    };
-    if lo >= hi_excl {
-        lo..lo
-    } else {
-        lo..hi_excl
-    }
+    window_index_range(ts, idx, iv, false)
 }
 
 /// Binary-searches the monotonic timestamp slice `ts[idx..]` for all indices `j`
@@ -224,37 +257,7 @@ pub fn future_window_index_range(
     idx: usize,
     iv: &Interval,
 ) -> std::ops::Range<usize> {
-    if ts.is_empty() || idx >= ts.len() {
-        return 0..0;
-    }
-    let suffix = &ts[idx..];
-    let anchor = &ts[idx];
-    let lo_rel = suffix.partition_point(|t_j| {
-        let dt = t_j.sub(anchor);
-        if iv.left_open {
-            !iv.left.lt_rat(&dt)
-        } else {
-            !iv.left.le_rat(&dt)
-        }
-    });
-    let hi_excl_rel = match &iv.right {
-        RightBound::Infinite => suffix.len(),
-        RightBound::Finite(u) => suffix.partition_point(|t_j| {
-            let dt = t_j.sub(anchor);
-            if iv.right_open {
-                dt.lt_rat(u)
-            } else {
-                dt.le_rat(u)
-            }
-        }),
-    };
-    let lo = idx + lo_rel;
-    let hi_excl = idx + hi_excl_rel;
-    if lo >= hi_excl {
-        lo..lo
-    } else {
-        lo..hi_excl
-    }
+    window_index_range(ts, idx, iv, true)
 }
 
 fn mint_fresh_binder(
@@ -273,7 +276,7 @@ fn mint_fresh_binder(
     }
 }
 
-enum EnvSlice<'a, T> {
+pub enum EnvSlice<'a, T> {
     Forward(&'a [T]),
     Reversed(&'a [T]),
 }
@@ -287,13 +290,17 @@ impl<T> Clone for EnvSlice<'_, T> {
 impl<T> Copy for EnvSlice<'_, T> {}
 
 impl<'a, T> EnvSlice<'a, T> {
-    fn len(self) -> usize {
+    pub fn len(self) -> usize {
         match self {
             EnvSlice::Forward(s) | EnvSlice::Reversed(s) => s.len(),
         }
     }
 
-    fn get(self, idx: usize) -> Result<&'a T, String> {
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(self, idx: usize) -> Result<&'a T, String> {
         let len = self.len();
         let opt = match self {
             EnvSlice::Forward(s) => s.get(idx),
@@ -306,14 +313,7 @@ impl<'a, T> EnvSlice<'a, T> {
     }
 }
 
-fn exact_rat_is_wf(r: &ExactRat) -> bool {
-    match r {
-        ExactRat::Small { den, .. } => *den > 0,
-        ExactRat::Big(big) => big.den_bigint() > &BigInt::from(0),
-    }
-}
-
-fn strip_even_negs_core(mut cur: &CoreFormula) -> &CoreFormula {
+pub fn strip_even_negs_core(mut cur: &CoreFormula) -> &CoreFormula {
     while let CoreFormula::Neg(inner) = cur {
         if let CoreFormula::Neg(inner2) = inner.as_ref() {
             cur = inner2;
@@ -340,20 +340,48 @@ pub fn poly_to_smt(p: &Poly, env_smt: &[String]) -> Result<String, String> {
     Ok(out)
 }
 
+enum PolyOp<'a> {
+    Enter(&'a Poly),
+    Text(&'static str),
+}
+
+fn push_flat_poly_nary<'a>(
+    node: &'a Poly,
+    is_add: bool,
+    out: &mut String,
+    ops: &mut Vec<PolyOp<'a>>,
+) {
+    let mut pending = vec![node];
+    let mut terms = Vec::new();
+    while let Some(cur) = pending.pop() {
+        match (is_add, cur) {
+            (true, Poly::Add(a, b)) | (false, Poly::Mul(a, b)) => {
+                pending.push(b);
+                pending.push(a);
+            }
+            _ => terms.push(cur),
+        }
+    }
+    out.push_str(if is_add { "(+ " } else { "(* " });
+    ops.push(PolyOp::Text(")"));
+    for (idx, t) in terms.into_iter().enumerate().rev() {
+        ops.push(PolyOp::Enter(t));
+        if idx > 0 {
+            ops.push(PolyOp::Text(" "));
+        }
+    }
+}
+
 fn poly_to_smt_write(
     p: &Poly,
     env_smt: EnvSlice<'_, String>,
     out: &mut String,
 ) -> Result<(), String> {
-    enum Op<'a> {
-        Enter(&'a Poly),
-        Text(&'static str),
-    }
-    let mut ops = vec![Op::Enter(p)];
+    let mut ops = vec![PolyOp::Enter(p)];
     while let Some(op) = ops.pop() {
         match op {
-            Op::Text(s) => out.push_str(s),
-            Op::Enter(node) => match node {
+            PolyOp::Text(s) => out.push_str(s),
+            PolyOp::Enter(node) => match node {
                 Poly::Const(q) => {
                     if !exact_rat_is_wf(q) {
                         return Err("non-well-formed rational constant in Poly".to_string());
@@ -361,46 +389,8 @@ fn poly_to_smt_write(
                     out.push_str(&q.to_smtlib_real());
                 }
                 Poly::Var(v) => push_smt_term_fragment(out, env_smt.get(*v)?),
-                Poly::Add(_, _) => {
-                    let mut pending = vec![node];
-                    let mut terms = Vec::new();
-                    while let Some(cur) = pending.pop() {
-                        if let Poly::Add(a, b) = cur {
-                            pending.push(b);
-                            pending.push(a);
-                        } else {
-                            terms.push(cur);
-                        }
-                    }
-                    out.push_str("(+ ");
-                    ops.push(Op::Text(")"));
-                    for (idx, t) in terms.into_iter().enumerate().rev() {
-                        ops.push(Op::Enter(t));
-                        if idx > 0 {
-                            ops.push(Op::Text(" "));
-                        }
-                    }
-                }
-                Poly::Mul(_, _) => {
-                    let mut pending = vec![node];
-                    let mut factors = Vec::new();
-                    while let Some(cur) = pending.pop() {
-                        if let Poly::Mul(a, b) = cur {
-                            pending.push(b);
-                            pending.push(a);
-                        } else {
-                            factors.push(cur);
-                        }
-                    }
-                    out.push_str("(* ");
-                    ops.push(Op::Text(")"));
-                    for (idx, fac) in factors.into_iter().enumerate().rev() {
-                        ops.push(Op::Enter(fac));
-                        if idx > 0 {
-                            ops.push(Op::Text(" "));
-                        }
-                    }
-                }
+                Poly::Add(_, _) => push_flat_poly_nary(node, true, out, &mut ops),
+                Poly::Mul(_, _) => push_flat_poly_nary(node, false, out, &mut ops),
                 Poly::Sub(_, _) => {
                     let mut sub_rhs = Vec::new();
                     let mut head = node;
@@ -411,19 +401,19 @@ fn poly_to_smt_write(
                     sub_rhs.reverse();
                     if sub_rhs.len() == 1 {
                         out.push_str("(- ");
-                        ops.push(Op::Text(")"));
-                        ops.push(Op::Enter(sub_rhs[0]));
-                        ops.push(Op::Text(" "));
-                        ops.push(Op::Enter(head));
+                        ops.push(PolyOp::Text(")"));
+                        ops.push(PolyOp::Enter(sub_rhs[0]));
+                        ops.push(PolyOp::Text(" "));
+                        ops.push(PolyOp::Enter(head));
                     } else {
                         out.push_str("(+ ");
-                        ops.push(Op::Text(")"));
+                        ops.push(PolyOp::Text(")"));
                         for r in sub_rhs.into_iter().rev() {
-                            ops.push(Op::Text(")"));
-                            ops.push(Op::Enter(r));
-                            ops.push(Op::Text(" (- "));
+                            ops.push(PolyOp::Text(")"));
+                            ops.push(PolyOp::Enter(r));
+                            ops.push(PolyOp::Text(" (- "));
                         }
-                        ops.push(Op::Enter(head));
+                        ops.push(PolyOp::Enter(head));
                     }
                 }
             },
@@ -482,6 +472,110 @@ pub fn translate_formula_smt(
     translate_formula_smt_prevalidated(f, trace, i, env_smt, depth, &base_avoid)
 }
 
+enum EmitOp<'a> {
+    Enter { node: &'a CoreFormula, idx: usize },
+    Text(&'static str),
+    PushEnv(String),
+    PopEnv(usize),
+}
+
+fn push_flat_bool_nary<'a>(
+    node: &'a CoreFormula,
+    is_conj: bool,
+    idx: usize,
+    out: &mut String,
+    ops: &mut Vec<EmitOp<'a>>,
+) {
+    let mut pending = vec![node];
+    let mut leaves = Vec::new();
+    while let Some(cur) = pending.pop() {
+        let stripped = strip_even_negs_core(cur);
+        match (is_conj, stripped) {
+            (true, CoreFormula::Conj(p, q)) | (false, CoreFormula::Disj(p, q)) => {
+                pending.push(q);
+                pending.push(p);
+            }
+            _ => leaves.push(stripped),
+        }
+    }
+    if leaves.len() == 1 {
+        ops.push(EmitOp::Enter {
+            node: leaves[0],
+            idx,
+        });
+    } else {
+        out.push_str(if is_conj { "(and " } else { "(or " });
+        ops.push(EmitOp::Text(")"));
+        for (pos, leaf) in leaves.into_iter().enumerate().rev() {
+            ops.push(EmitOp::Enter { node: leaf, idx });
+            if pos > 0 {
+                ops.push(EmitOp::Text(" "));
+            }
+        }
+    }
+}
+
+fn push_temporal_unary<'a>(
+    range: std::ops::Range<usize>,
+    p: &'a CoreFormula,
+    out: &mut String,
+    ops: &mut Vec<EmitOp<'a>>,
+) {
+    if range.is_empty() {
+        out.push_str("false");
+    } else if range.len() == 1 {
+        ops.push(EmitOp::Enter {
+            node: p,
+            idx: range.start,
+        });
+    } else {
+        out.push_str("(or ");
+        ops.push(EmitOp::Text(")"));
+        for (pos, j) in range.enumerate().rev() {
+            ops.push(EmitOp::Enter { node: p, idx: j });
+            if pos > 0 {
+                ops.push(EmitOp::Text(" "));
+            }
+        }
+    }
+}
+
+fn push_temporal_binary<'a>(
+    range: std::ops::Range<usize>,
+    idx: usize,
+    is_until: bool,
+    p: &'a CoreFormula,
+    q: &'a CoreFormula,
+    out: &mut String,
+    ops: &mut Vec<EmitOp<'a>>,
+) {
+    if range.is_empty() {
+        out.push_str("false");
+        return;
+    }
+    if range.len() > 1 {
+        out.push_str("(or ");
+        ops.push(EmitOp::Text(")"));
+    }
+    for (pos, j) in range.enumerate().rev() {
+        let p_range = if is_until { idx..j } else { (j + 1)..(idx + 1) };
+        if p_range.is_empty() {
+            ops.push(EmitOp::Enter { node: q, idx: j });
+        } else {
+            ops.push(EmitOp::Text(")"));
+            for k in p_range.rev() {
+                ops.push(EmitOp::Enter { node: p, idx: k });
+                ops.push(EmitOp::Text(" "));
+            }
+            ops.push(EmitOp::Enter { node: q, idx: j });
+            ops.push(EmitOp::Text("(and "));
+        }
+        if pos > 0 {
+            ops.push(EmitOp::Text(" "));
+        }
+    }
+}
+
 fn translate_formula_smt_prevalidated(
     f: &CoreFormula,
     trace: &IndexedTrace,
@@ -490,13 +584,6 @@ fn translate_formula_smt_prevalidated(
     depth: &mut usize,
     base_avoid: &HashSet<String>,
 ) -> Result<String, String> {
-    enum EmitOp<'a> {
-        Enter { node: &'a CoreFormula, idx: usize },
-        Text(&'static str),
-        PushEnv(String),
-        PopEnv(usize),
-    }
-
     let mut env_stack: Vec<String> = env_smt.iter().rev().cloned().collect();
     let mut seq: u128 = *depth as u128;
     let mut local_avoid: HashSet<String> = HashSet::new();
@@ -597,56 +684,8 @@ fn translate_formula_smt_prevalidated(
                         push_smt_term_fragment(&mut out, var_s);
                         let _ = write!(out, " {global_i}.0)");
                     }
-                    CoreFormula::Conj(_, _) => {
-                        let mut pending = vec![node];
-                        let mut leaves = Vec::new();
-                        while let Some(cur) = pending.pop() {
-                            let stripped = strip_even_negs_core(cur);
-                            if let CoreFormula::Conj(p, q) = stripped {
-                                pending.push(q);
-                                pending.push(p);
-                            } else {
-                                leaves.push(stripped);
-                            }
-                        }
-                        if leaves.len() == 1 {
-                            ops.push(EmitOp::Enter { node: leaves[0], idx });
-                        } else {
-                            out.push_str("(and ");
-                            ops.push(EmitOp::Text(")"));
-                            for (pos, leaf) in leaves.into_iter().enumerate().rev() {
-                                ops.push(EmitOp::Enter { node: leaf, idx });
-                                if pos > 0 {
-                                    ops.push(EmitOp::Text(" "));
-                                }
-                            }
-                        }
-                    }
-                    CoreFormula::Disj(_, _) => {
-                        let mut pending = vec![node];
-                        let mut leaves = Vec::new();
-                        while let Some(cur) = pending.pop() {
-                            let stripped = strip_even_negs_core(cur);
-                            if let CoreFormula::Disj(p, q) = stripped {
-                                pending.push(q);
-                                pending.push(p);
-                            } else {
-                                leaves.push(stripped);
-                            }
-                        }
-                        if leaves.len() == 1 {
-                            ops.push(EmitOp::Enter { node: leaves[0], idx });
-                        } else {
-                            out.push_str("(or ");
-                            ops.push(EmitOp::Text(")"));
-                            for (pos, leaf) in leaves.into_iter().enumerate().rev() {
-                                ops.push(EmitOp::Enter { node: leaf, idx });
-                                if pos > 0 {
-                                    ops.push(EmitOp::Text(" "));
-                                }
-                            }
-                        }
-                    }
+                    CoreFormula::Conj(_, _) => push_flat_bool_nary(node, true, idx, &mut out, &mut ops),
+                    CoreFormula::Disj(_, _) => push_flat_bool_nary(node, false, idx, &mut out, &mut ops),
                     CoreFormula::Prev(iv, p) => {
                         if idx > 0 && iv.contains(&trace.ts()[idx].sub(&trace.ts()[idx - 1])) {
                             ops.push(EmitOp::Enter {
@@ -671,99 +710,19 @@ fn translate_formula_smt_prevalidated(
                     }
                     CoreFormula::Once(iv, p) => {
                         let range = past_window_index_range(trace.ts(), idx, iv);
-                        if range.is_empty() {
-                            out.push_str("false");
-                        } else if range.len() == 1 {
-                            ops.push(EmitOp::Enter {
-                                node: p,
-                                idx: range.start,
-                            });
-                        } else {
-                            out.push_str("(or ");
-                            ops.push(EmitOp::Text(")"));
-                            for (pos, j) in range.enumerate().rev() {
-                                ops.push(EmitOp::Enter { node: p, idx: j });
-                                if pos > 0 {
-                                    ops.push(EmitOp::Text(" "));
-                                }
-                            }
-                        }
+                        push_temporal_unary(range, p, &mut out, &mut ops);
                     }
                     CoreFormula::Eventually(iv, p) => {
                         let range = future_window_index_range(trace.ts(), idx, iv);
-                        if range.is_empty() {
-                            out.push_str("false");
-                        } else if range.len() == 1 {
-                            ops.push(EmitOp::Enter {
-                                node: p,
-                                idx: range.start,
-                            });
-                        } else {
-                            out.push_str("(or ");
-                            ops.push(EmitOp::Text(")"));
-                            for (pos, j) in range.enumerate().rev() {
-                                ops.push(EmitOp::Enter { node: p, idx: j });
-                                if pos > 0 {
-                                    ops.push(EmitOp::Text(" "));
-                                }
-                            }
-                        }
+                        push_temporal_unary(range, p, &mut out, &mut ops);
                     }
                     CoreFormula::Since(iv, p, q) => {
                         let range = past_window_index_range(trace.ts(), idx, iv);
-                        if range.is_empty() {
-                            out.push_str("false");
-                        } else {
-                            if range.len() > 1 {
-                                out.push_str("(or ");
-                                ops.push(EmitOp::Text(")"));
-                            }
-                            for (pos, j) in range.enumerate().rev() {
-                                let p_count = idx - j;
-                                if p_count == 0 {
-                                    ops.push(EmitOp::Enter { node: q, idx: j });
-                                } else {
-                                    ops.push(EmitOp::Text(")"));
-                                    for k in ((j + 1)..=idx).rev() {
-                                        ops.push(EmitOp::Enter { node: p, idx: k });
-                                        ops.push(EmitOp::Text(" "));
-                                    }
-                                    ops.push(EmitOp::Enter { node: q, idx: j });
-                                    ops.push(EmitOp::Text("(and "));
-                                }
-                                if pos > 0 {
-                                    ops.push(EmitOp::Text(" "));
-                                }
-                            }
-                        }
+                        push_temporal_binary(range, idx, false, p, q, &mut out, &mut ops);
                     }
                     CoreFormula::Until(iv, p, q) => {
                         let range = future_window_index_range(trace.ts(), idx, iv);
-                        if range.is_empty() {
-                            out.push_str("false");
-                        } else {
-                            if range.len() > 1 {
-                                out.push_str("(or ");
-                                ops.push(EmitOp::Text(")"));
-                            }
-                            for (pos, j) in range.enumerate().rev() {
-                                let p_count = j - idx;
-                                if p_count == 0 {
-                                    ops.push(EmitOp::Enter { node: q, idx: j });
-                                } else {
-                                    ops.push(EmitOp::Text(")"));
-                                    for k in (idx..j).rev() {
-                                        ops.push(EmitOp::Enter { node: p, idx: k });
-                                        ops.push(EmitOp::Text(" "));
-                                    }
-                                    ops.push(EmitOp::Enter { node: q, idx: j });
-                                    ops.push(EmitOp::Text("(and "));
-                                }
-                                if pos > 0 {
-                                    ops.push(EmitOp::Text(" "));
-                                }
-                            }
-                        }
+                        push_temporal_binary(range, idx, true, p, q, &mut out, &mut ops);
                     }
                     CoreFormula::ExAdom(p) => {
                         let adom_vals = trace.active_domain_values();
@@ -873,6 +832,33 @@ fn prepare_core_smt_template<'a>(
     }
 }
 
+fn validate_core_formula_and_rat_env(f: &CoreFormula, env: &[ExactRat]) -> Result<(), String> {
+    if !env.iter().all(exact_rat_is_wf) {
+        return Err("non-well-formed rational in env".to_string());
+    }
+    validate_core_formula_and_env(f, env.len())
+}
+
+fn translate_tpl_at(
+    tpl: &PreparedSmtTemplate<'_>,
+    trace: &IndexedTrace,
+    i: usize,
+) -> Result<SmtQuery, String> {
+    let mut depth = tpl.init_depth;
+    let assertion = translate_formula_smt_prevalidated(
+        tpl.body,
+        trace,
+        i,
+        &tpl.combined_env,
+        &mut depth,
+        &tpl.base_avoid,
+    )?;
+    Ok(SmtQuery {
+        skolem_vars: tpl.skolem_vars.clone(),
+        assertion,
+    })
+}
+
 /// Skolemizes ONLY strictly consecutive positive outermost `ExR` quantifiers via `declare-const`;
 /// any quantifier under `Neg`, `Disj`, `Conj`, or temporal operators stays scoped with `(exists ...)`.
 /// Validates the trace and formula ONCE upfront (zero duplicate `trace.is_wf()`).
@@ -887,25 +873,9 @@ pub fn core_formula_to_smt_query(
             "invalid or out-of-range trace anchor {i} in core_formula_to_smt_query"
         ));
     }
-    if !env.iter().all(exact_rat_is_wf) {
-        return Err("non-well-formed rational in env".to_string());
-    }
-    validate_core_formula_and_env(f, env.len())?;
-
+    validate_core_formula_and_rat_env(f, env)?;
     let tpl = prepare_core_smt_template(f, env);
-    let mut depth = tpl.init_depth;
-    let assertion = translate_formula_smt_prevalidated(
-        tpl.body,
-        trace,
-        i,
-        &tpl.combined_env,
-        &mut depth,
-        &tpl.base_avoid,
-    )?;
-    Ok(SmtQuery {
-        skolem_vars: tpl.skolem_vars,
-        assertion,
-    })
+    translate_tpl_at(&tpl, trace, i)
 }
 
 /// Batch-translates `(f, trace, i, env)` for every `i in 0..trace.ts().len()`,
@@ -918,47 +888,16 @@ pub fn core_formula_to_smt_queries_batch(
     if !trace.is_wf() || trace.ts().len() != trace.snapshots().len() {
         return Err("invalid or non-well-formed IndexedTrace in core_formula_to_smt_queries_batch".to_string());
     }
-    if !env.iter().all(exact_rat_is_wf) {
-        return Err("non-well-formed rational in env".to_string());
-    }
-    validate_core_formula_and_env(f, env.len())?;
-
+    validate_core_formula_and_rat_env(f, env)?;
     let tpl = prepare_core_smt_template(f, env);
-    let n = trace.ts().len();
-    let mut queries = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut depth = tpl.init_depth;
-        let assertion = translate_formula_smt_prevalidated(
-            tpl.body,
-            trace,
-            i,
-            &tpl.combined_env,
-            &mut depth,
-            &tpl.base_avoid,
-        )?;
-        queries.push(SmtQuery {
-            skolem_vars: tpl.skolem_vars.clone(),
-            assertion,
-        });
-    }
-    Ok(queries)
+    (0..trace.ts().len())
+        .map(|i| translate_tpl_at(&tpl, trace, i))
+        .collect()
 }
 
-pub fn run_z3_queries(queries: &[SmtQuery], timeout_ms: u32) -> Result<Vec<Z3Status>, String> {
-    if queries.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut script = format!("(set-logic LRA)\n(set-option :timeout {timeout_ms})\n");
-    for q in queries {
-        script.push_str("(push 1)\n");
-        for v in &q.skolem_vars {
-            script.push_str(&format!("(declare-const {v} Real)\n"));
-        }
-        script.push_str("(assert ");
-        push_smt_term_fragment(&mut script, &q.assertion);
-        script.push_str(")\n(check-sat)\n(pop 1)\n");
-    }
-
+/// Executes an SMT-LIB2 script on `/usr/bin/z3 -in` with concurrent stdin/stdout/stderr
+/// pipe streaming to prevent bidirectional pipe deadlocks, returning `(status, stdout, stderr)`.
+pub fn run_z3_smtlib_script(script: &str) -> Result<(ExitStatus, String, String), String> {
     let mut child = Command::new("/usr/bin/z3")
         .arg("-in")
         .stdin(Stdio::piped())
@@ -1006,7 +945,29 @@ pub fn run_z3_queries(queries: &[SmtQuery], timeout_ms: u32) -> Result<Vec<Z3Sta
     let stderr_bytes = read_err_res?;
     read_out_res?;
 
-    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    Ok((
+        status,
+        stdout_str,
+        String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    ))
+}
+
+pub fn run_z3_queries(queries: &[SmtQuery], timeout_ms: u32) -> Result<Vec<Z3Status>, String> {
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut script = format!("(set-logic LRA)\n(set-option :timeout {timeout_ms})\n");
+    for q in queries {
+        script.push_str("(push 1)\n");
+        for v in &q.skolem_vars {
+            script.push_str(&format!("(declare-const {v} Real)\n"));
+        }
+        script.push_str("(assert ");
+        push_smt_term_fragment(&mut script, &q.assertion);
+        script.push_str(")\n(check-sat)\n(pop 1)\n");
+    }
+
+    let (status, stdout_str, stderr) = run_z3_smtlib_script(&script)?;
     let statuses: Vec<Z3Status> = stdout_str
         .lines()
         .map(str::trim)
@@ -1076,22 +1037,7 @@ pub fn helly_query_to_smt(events: &[HellyEventInput], q: HellyWindowQuery) -> Sm
 }
 
 fn interval_contains_rat(iv: &Interval, d: &ExactRat) -> bool {
-    let lo_ok = if iv.left_open {
-        iv.left.lt_rat(d)
-    } else {
-        iv.left.le_rat(d)
-    };
-    let hi_ok = match &iv.right {
-        RightBound::Infinite => true,
-        RightBound::Finite(u) => {
-            if iv.right_open {
-                d.lt_rat(u)
-            } else {
-                d.le_rat(u)
-            }
-        }
-    };
-    lo_ok && hi_ok
+    interval_left_ok(iv, d) && interval_right_ok(iv, d)
 }
 
 pub fn direct_since_ref(ts: &[ExactRat], theta: &[bool], eta: &[bool], iv: &Interval) -> Vec<bool> {

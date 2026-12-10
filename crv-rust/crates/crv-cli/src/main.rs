@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crv_cli::schema::RationalSpec;
 use crv_cli::{
     DogwoodEvalMode, TemporalMode, TemporalOp, check_policy_file, eval_core_files,
     eval_dogwood_files, eval_temporal_file, parse_env_json,
@@ -19,11 +18,63 @@ USAGE:
   crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] [--json]"
 }
 
-fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
-    *idx += 1;
-    args.get(*idx)
-        .cloned()
-        .ok_or_else(|| format!("missing value for `{flag}`"))
+struct FlagParser<'a> {
+    args: &'a [String],
+    idx: usize,
+}
+
+impl<'a> FlagParser<'a> {
+    fn next_val(&mut self, flag: &str) -> Result<String, String> {
+        self.idx += 1;
+        self.args
+            .get(self.idx)
+            .cloned()
+            .ok_or_else(|| format!("missing value for `{flag}`"))
+    }
+
+    fn set_path(&mut self, slot: &mut Option<PathBuf>, flag: &str) -> Result<bool, String> {
+        *slot = Some(PathBuf::from(self.next_val(flag)?));
+        Ok(true)
+    }
+}
+
+fn parse_flags(
+    rest: &[String],
+    sub: &str,
+    json_out: &mut bool,
+    mut handle: impl FnMut(&str, &mut FlagParser<'_>) -> Result<bool, String>,
+) -> Result<(), String> {
+    let mut p = FlagParser { args: rest, idx: 0 };
+    while p.idx < p.args.len() {
+        let flag = p.args[p.idx].as_str();
+        if flag == "--json" {
+            *json_out = true;
+        } else if !handle(flag, &mut p)? {
+            return Err(format!("unknown flag `{flag}` for `{sub}`"));
+        }
+        p.idx += 1;
+    }
+    Ok(())
+}
+
+fn parse_choice<T: Copy>(raw: &str, flag: &str, choices: &[(&str, T)]) -> Result<T, String> {
+    choices
+        .iter()
+        .find(|(k, _)| *k == raw)
+        .map(|(_, v)| *v)
+        .ok_or_else(|| format!("unsupported `{flag}` `{raw}`"))
+}
+
+fn req_flag<T>(opt: Option<T>, flag: &str) -> Result<T, String> {
+    opt.ok_or_else(|| format!("`{flag}` is required"))
+}
+
+fn emit_report<T: serde::Serialize>(json_out: bool, report: &T, plain: impl FnOnce(&T)) {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(report).unwrap());
+    } else {
+        plain(report);
+    }
 }
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
@@ -34,167 +85,128 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
 
     let sub = args[1].as_str();
     let rest = &args[2..];
+    let mut json_out = false;
     match sub {
         "check-policy" => {
-            let mut policy: Option<PathBuf> = None;
-            let mut json_out = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--policy" => policy = Some(PathBuf::from(next_arg(rest, &mut i, "--policy")?)),
-                    "--json" => json_out = true,
-                    other => return Err(format!("unknown flag `{other}` for `check-policy`")),
+            let mut policy = None;
+            parse_flags(rest, sub, &mut json_out, |flag, p| match flag {
+                "--policy" => p.set_path(&mut policy, "--policy"),
+                _ => Ok(false),
+            })?;
+            let report = check_policy_file(&req_flag(policy, "--policy")?)?;
+            emit_report(json_out, &report, |r| {
+                if r.valid {
+                    println!(
+                        "OK: past_horizon={}, future_horizon={}, past_only={}, event_guarded_adom={}",
+                        r.past_horizon.as_deref().unwrap_or("unbounded"),
+                        r.future_horizon.as_deref().unwrap_or("unbounded"),
+                        r.past_only,
+                        r.event_guarded_adom
+                    );
+                } else {
+                    eprintln!("INVALID POLICY: {}", r.error.as_deref().unwrap_or("unknown compile error"));
                 }
-                i += 1;
-            }
-            let policy_path = policy.ok_or_else(|| "`--policy` is required".to_string())?;
-            let report = check_policy_file(&policy_path)?;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            } else if report.valid {
-                println!(
-                    "OK: past_horizon={}, future_horizon={}, past_only={}, event_guarded_adom={}",
-                    report.past_horizon.as_deref().unwrap_or("unbounded"),
-                    report.future_horizon.as_deref().unwrap_or("unbounded"),
-                    report.past_only,
-                    report.event_guarded_adom
-                );
-            } else {
-                eprintln!(
-                    "INVALID POLICY: {}",
-                    report.error.as_deref().unwrap_or("unknown compile error")
-                );
-            }
-            Ok(if report.valid {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(2)
-            })
+            });
+            Ok(if report.valid { ExitCode::SUCCESS } else { ExitCode::from(2) })
         }
         "eval-core" => {
-            let mut policy: Option<PathBuf> = None;
-            let mut traces: Vec<PathBuf> = Vec::new();
-            let mut env: Vec<RationalSpec> = Vec::new();
-            let mut json_out = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--policy" => policy = Some(PathBuf::from(next_arg(rest, &mut i, "--policy")?)),
-                    "--trace" => traces.push(PathBuf::from(next_arg(rest, &mut i, "--trace")?)),
-                    "--env" => env = parse_env_json(&next_arg(rest, &mut i, "--env")?)?,
-                    "--json" => json_out = true,
-                    other => return Err(format!("unknown flag `{other}` for `eval-core`")),
-                }
-                i += 1;
-            }
-            let policy_path = policy.ok_or_else(|| "`--policy` is required".to_string())?;
+            let mut policy = None;
+            let mut traces = Vec::new();
+            let mut env = Vec::new();
+            parse_flags(rest, sub, &mut json_out, |flag, p| match flag {
+                "--policy" => p.set_path(&mut policy, "--policy"),
+                "--trace" => { traces.push(PathBuf::from(p.next_val("--trace")?)); Ok(true) }
+                "--env" => { env = parse_env_json(&p.next_val("--env")?)?; Ok(true) }
+                _ => Ok(false),
+            })?;
             let trace_refs: Vec<&std::path::Path> = traces.iter().map(PathBuf::as_path).collect();
-            let report = eval_core_files(&policy_path, &trace_refs, &env)?;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            } else {
-                println!(
-                    "Compiled once (past={}, future={})",
-                    report.past_horizon, report.future_horizon
-                );
-                for tr in &report.traces {
+            let report = eval_core_files(&req_flag(policy, "--policy")?, &trace_refs, &env)?;
+            emit_report(json_out, &report, |r| {
+                println!("Compiled once (past={}, future={})", r.past_horizon, r.future_horizon);
+                for tr in &r.traces {
                     println!(
                         "  {} (base_idx={}, true={}, false={}): {:?}",
                         tr.path, tr.base_idx, tr.true_count, tr.false_count, tr.verdicts
                     );
                 }
-            }
+            });
             Ok(ExitCode::SUCCESS)
         }
         "eval-temporal" => {
-            let mut trace: Option<PathBuf> = None;
-            let mut op: Option<TemporalOp> = None;
-            let mut interval: Option<String> = None;
+            let mut trace = None;
+            let mut op = None;
+            let mut interval = None;
             let mut mode = TemporalMode::Merge;
-            let mut json_out = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--trace" => trace = Some(PathBuf::from(next_arg(rest, &mut i, "--trace")?)),
-                    "--op" => {
-                        let raw = next_arg(rest, &mut i, "--op")?;
-                        op = Some(match raw.as_str() {
-                            "since" => TemporalOp::Since,
-                            "until" => TemporalOp::Until,
-                            _ => return Err(format!("unsupported `--op` `{raw}`")),
-                        });
-                    }
-                    "--interval" => interval = Some(next_arg(rest, &mut i, "--interval")?),
-                    "--mode" => {
-                        let raw = next_arg(rest, &mut i, "--mode")?;
-                        mode = match raw.as_str() {
-                            "merge" => TemporalMode::Merge,
-                            "bsearch" => TemporalMode::Bsearch,
-                            "since-queue" => TemporalMode::SinceQueue,
-                            "single-anchor" => TemporalMode::SingleAnchor,
-                            "cuda-sim-bsearch" => TemporalMode::CudaSimBsearch,
-                            "cuda-sim-merge" => TemporalMode::CudaSimMerge,
-                            "cuda-hw-bsearch" => TemporalMode::CudaHwBsearch,
-                            "cuda-hw-merge" => TemporalMode::CudaHwMerge,
-                            _ => return Err(format!("unsupported `--mode` `{raw}`")),
-                        };
-                    }
-                    "--json" => json_out = true,
-                    other => return Err(format!("unknown flag `{other}` for `eval-temporal`")),
+            parse_flags(rest, sub, &mut json_out, |flag, p| match flag {
+                "--trace" => p.set_path(&mut trace, "--trace"),
+                "--op" => {
+                    op = Some(parse_choice(&p.next_val("--op")?, "--op", &[
+                        ("since", TemporalOp::Since),
+                        ("until", TemporalOp::Until),
+                    ])?);
+                    Ok(true)
                 }
-                i += 1;
-            }
-            let trace_path = trace.ok_or_else(|| "`--trace` is required".to_string())?;
-            let op_val = op.ok_or_else(|| "`--op` is required".to_string())?;
-            let iv_raw = interval.ok_or_else(|| "`--interval` is required".to_string())?;
-            let report = eval_temporal_file(&trace_path, op_val, &iv_raw, mode)?;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            } else {
+                "--interval" => { interval = Some(p.next_val("--interval")?); Ok(true) }
+                "--mode" => {
+                    mode = parse_choice(&p.next_val("--mode")?, "--mode", &[
+                        ("merge", TemporalMode::Merge),
+                        ("bsearch", TemporalMode::Bsearch),
+                        ("since-queue", TemporalMode::SinceQueue),
+                        ("single-anchor", TemporalMode::SingleAnchor),
+                        ("cuda-sim-bsearch", TemporalMode::CudaSimBsearch),
+                        ("cuda-sim-merge", TemporalMode::CudaSimMerge),
+                        ("cuda-hw-bsearch", TemporalMode::CudaHwBsearch),
+                        ("cuda-hw-merge", TemporalMode::CudaHwMerge),
+                    ])?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            })?;
+            let report = eval_temporal_file(
+                &req_flag(trace, "--trace")?,
+                req_flag(op, "--op")?,
+                &req_flag(interval, "--interval")?,
+                mode,
+            )?;
+            emit_report(json_out, &report, |r| {
                 println!(
                     "{} [{}] (true={}, false={}): {:?}",
-                    report.op, report.mode, report.true_count, report.false_count, report.verdicts
+                    r.op, r.mode, r.true_count, r.false_count, r.verdicts
                 );
-            }
+            });
             Ok(ExitCode::SUCCESS)
         }
         "eval-dogwood" => {
-            let mut policy: Option<PathBuf> = None;
-            let mut trace: Option<PathBuf> = None;
+            let mut policy = None;
+            let mut trace = None;
             let mut eval_mode = DogwoodEvalMode::Adapter;
             let mut partition = false;
-            let mut json_out = false;
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--policy" => policy = Some(PathBuf::from(next_arg(rest, &mut i, "--policy")?)),
-                    "--trace" => trace = Some(PathBuf::from(next_arg(rest, &mut i, "--trace")?)),
-                    "--eval-mode" => {
-                        let raw = next_arg(rest, &mut i, "--eval-mode")?;
-                        eval_mode = match raw.as_str() {
-                            "adapter" => DogwoodEvalMode::Adapter,
-                            "bool" => DogwoodEvalMode::Bool,
-                            "rows" => DogwoodEvalMode::Rows,
-                            _ => return Err(format!("unsupported `--eval-mode` `{raw}`")),
-                        };
-                    }
-                    "--partition" => partition = true,
-                    "--json" => json_out = true,
-                    other => return Err(format!("unknown flag `{other}` for `eval-dogwood`")),
+            parse_flags(rest, sub, &mut json_out, |flag, p| match flag {
+                "--policy" => p.set_path(&mut policy, "--policy"),
+                "--trace" => p.set_path(&mut trace, "--trace"),
+                "--eval-mode" => {
+                    eval_mode = parse_choice(&p.next_val("--eval-mode")?, "--eval-mode", &[
+                        ("adapter", DogwoodEvalMode::Adapter),
+                        ("bool", DogwoodEvalMode::Bool),
+                        ("rows", DogwoodEvalMode::Rows),
+                    ])?;
+                    Ok(true)
                 }
-                i += 1;
-            }
-            let policy_path = policy.ok_or_else(|| "`--policy` is required".to_string())?;
-            let trace_path = trace.ok_or_else(|| "`--trace` is required".to_string())?;
-            let report = eval_dogwood_files(&policy_path, &trace_path, eval_mode, partition)?;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            } else {
+                "--partition" => { partition = true; Ok(true) }
+                _ => Ok(false),
+            })?;
+            let report = eval_dogwood_files(
+                &req_flag(policy, "--policy")?,
+                &req_flag(trace, "--trace")?,
+                eval_mode,
+                partition,
+            )?;
+            emit_report(json_out, &report, |r| {
                 println!(
                     "Dogwood [{} partition={}] events={} verdicts={:?}",
-                    report.mode, report.partition_enabled, report.observed_events, report.leaf_verdicts
+                    r.mode, r.partition_enabled, r.observed_events, r.leaf_verdicts
                 );
-            }
+            });
             Ok(ExitCode::SUCCESS)
         }
         other => Err(format!("unknown subcommand `{other}`\n\n{}", usage())),

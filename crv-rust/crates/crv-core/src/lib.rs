@@ -7,6 +7,9 @@
 //! `verus! { ... }` blocks are extracted 1-to-1 from the Lean 4 formalization in
 //! `crv-lean/`.
 
+#[macro_use]
+mod ast_macros;
+
 pub mod compiler;
 pub mod formula;
 pub mod int_num;

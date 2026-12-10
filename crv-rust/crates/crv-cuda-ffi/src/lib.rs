@@ -16,9 +16,7 @@ use crv_cuda::{
 };
 
 const CRV_CUDA_OK: c_int = 0;
-const CRV_CUDA_ERR_INVALID_ARG: c_int = 1;
 const CRV_CUDA_ERR_NO_DEVICE: c_int = 2;
-const CRV_CUDA_ERR_RUNTIME: c_int = 3;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -123,11 +121,10 @@ pub fn cuda_device_name() -> Option<String> {
 
 #[inline]
 fn status_to_fallback(status: c_int) -> CudaFallbackReason {
-    match status {
-        CRV_CUDA_ERR_NO_DEVICE => CudaFallbackReason::HardwareUnavailable,
-        CRV_CUDA_ERR_INVALID_ARG | CRV_CUDA_ERR_RUNTIME | _ => {
-            CudaFallbackReason::DeviceRuntimeFailure
-        }
+    if status == CRV_CUDA_ERR_NO_DEVICE {
+        CudaFallbackReason::HardwareUnavailable
+    } else {
+        CudaFallbackReason::DeviceRuntimeFailure
     }
 }
 
@@ -169,9 +166,7 @@ impl CudaHardwareBackend {
         interval: IntervalGpu,
         is_until: bool,
     ) -> Result<(Vec<bool>, Option<CudaPhaseTimings>), CudaFallbackReason> {
-        batch
-            .validate()
-            .map_err(|_| CudaFallbackReason::DeviceRuntimeFailure)?;
+        debug_assert!(batch.validate().is_ok());
         if !self.is_hardware_available() {
             return Err(CudaFallbackReason::HardwareUnavailable);
         }
@@ -275,9 +270,7 @@ impl GpuTemporalBackend for CudaHardwareBackend {
         &self,
         batch: &MarshaledHellyBatch,
     ) -> Result<(Vec<(bool, bool)>, Option<CudaPhaseTimings>), CudaFallbackReason> {
-        batch
-            .validate()
-            .map_err(|_| CudaFallbackReason::DeviceRuntimeFailure)?;
+        debug_assert!(batch.validate().is_ok());
         if !self.is_hardware_available() {
             return Err(CudaFallbackReason::HardwareUnavailable);
         }
@@ -291,9 +284,6 @@ impl GpuTemporalBackend for CudaHardwareBackend {
         let excluded_sorted = batch.excluded_sorted();
         let num_events = event_monoids.len();
         let num_segments = seg_offsets.len().saturating_sub(1);
-        if seg_offsets.len() != num_segments + 1 {
-            return Err(CudaFallbackReason::DeviceRuntimeFailure);
-        }
         let event_ptr = if num_events == 0 {
             ptr::null()
         } else {

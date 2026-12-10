@@ -3,14 +3,13 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
-use crv_core::iter_json::IterJsonValue;
 use crv_core::rqc::{LowerBound, UpperBound};
 use crv_core::{CoreFormula, ExactRat, IndexedTrace, Interval, Snapshot, compile_lra, eval_plan};
 use crv_parallel::{
     HellyContribution, HellyDeque, ScanMode, SinceQueue, SingleAnchor, WindowBuffer,
     parallel_since_with_mode,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::generators::{
     BitWidthKind, SkewKind, gen_burst_jump_helly_trace, gen_burst_jump_temporal_trace,
@@ -20,80 +19,6 @@ use crate::provenance::{
     LatencyTailStats, Provenance, TimingStats, compute_latency_tails, compute_timing_stats,
     read_proc_status_kib, write_csv_with_provenance, write_json_pretty,
 };
-
-fn req_str(v: &IterJsonValue, key: &str, ctx: &str) -> Result<String, String> {
-    v.get(key)
-        .and_then(IterJsonValue::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| format!("{ctx}: missing string `{key}`"))
-}
-
-fn req_usize(v: &IterJsonValue, key: &str, ctx: &str) -> Result<usize, String> {
-    let n = v
-        .get(key)
-        .and_then(IterJsonValue::as_u64)
-        .ok_or_else(|| format!("{ctx}: missing u64 `{key}`"))?;
-    usize::try_from(n).map_err(|_| format!("{ctx}: `{key}` overflows usize"))
-}
-
-fn req_u64(v: &IterJsonValue, key: &str, ctx: &str) -> Result<u64, String> {
-    v.get(key)
-        .and_then(IterJsonValue::as_u64)
-        .ok_or_else(|| format!("{ctx}: missing u64 `{key}`"))
-}
-
-fn req_i64(v: &IterJsonValue, key: &str, ctx: &str) -> Result<i64, String> {
-    v.get(key)
-        .and_then(IterJsonValue::as_i64)
-        .ok_or_else(|| format!("{ctx}: missing i64 `{key}`"))
-}
-
-fn req_f64(v: &IterJsonValue, key: &str, ctx: &str) -> Result<f64, String> {
-    v.get(key)
-        .and_then(IterJsonValue::as_f64)
-        .ok_or_else(|| format!("{ctx}: missing f64 `{key}`"))
-}
-
-fn req_bool(v: &IterJsonValue, key: &str, ctx: &str) -> Result<bool, String> {
-    v.get(key)
-        .and_then(IterJsonValue::as_bool)
-        .ok_or_else(|| format!("{ctx}: missing bool `{key}`"))
-}
-
-fn decode_clone_worker_result(stdout: &[u8]) -> Result<CloneWorkerResult, String> {
-    let raw = std::str::from_utf8(stdout).map_err(|e| format!("utf8: {e}"))?;
-    let v = IterJsonValue::parse_unique(raw, "CloneWorkerResult")?;
-    Ok(CloneWorkerResult {
-        monitor: req_str(&v, "monitor", "CloneWorkerResult")?,
-        n: req_usize(&v, "n", "CloneWorkerResult")?,
-        elapsed_median_ms: req_f64(&v, "elapsed_median_ms", "CloneWorkerResult")?,
-        elapsed_iqr_ms: req_f64(&v, "elapsed_iqr_ms", "CloneWorkerResult")?,
-        final_active_items: req_usize(&v, "final_active_items", "CloneWorkerResult")?,
-        cumulative_cloned_items: req_u64(&v, "cumulative_cloned_items", "CloneWorkerResult")?,
-        estimated_cloned_bytes: req_u64(&v, "estimated_cloned_bytes", "CloneWorkerResult")?,
-        vm_rss_kib: req_u64(&v, "vm_rss_kib", "CloneWorkerResult")?,
-        vm_hwm_kib: req_u64(&v, "vm_hwm_kib", "CloneWorkerResult")?,
-    })
-}
-
-fn decode_window_rss_worker_result(stdout: &[u8]) -> Result<WindowRssWorkerResult, String> {
-    let raw = std::str::from_utf8(stdout).map_err(|e| format!("utf8: {e}"))?;
-    let v = IterJsonValue::parse_unique(raw, "WindowRssWorkerResult")?;
-    Ok(WindowRssWorkerResult {
-        evict_enabled: req_bool(&v, "evict_enabled", "WindowRssWorkerResult")?,
-        evict_stride: req_usize(&v, "evict_stride", "WindowRssWorkerResult")?,
-        n: req_usize(&v, "n", "WindowRssWorkerResult")?,
-        window: req_i64(&v, "window", "WindowRssWorkerResult")?,
-        elapsed_ms: req_f64(&v, "elapsed_ms", "WindowRssWorkerResult")?,
-        max_active_len: req_usize(&v, "max_active_len", "WindowRssWorkerResult")?,
-        final_active_len: req_usize(&v, "final_active_len", "WindowRssWorkerResult")?,
-        total_evicted: req_usize(&v, "total_evicted", "WindowRssWorkerResult")?,
-        final_base_idx: req_usize(&v, "final_base_idx", "WindowRssWorkerResult")?,
-        vm_rss_kib: req_u64(&v, "vm_rss_kib", "WindowRssWorkerResult")?,
-        vm_hwm_kib: req_u64(&v, "vm_hwm_kib", "WindowRssWorkerResult")?,
-        horizon_eval_parity_ok: req_bool(&v, "horizon_eval_parity_ok", "WindowRssWorkerResult")?,
-    })
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OnlineTailRow {
@@ -151,29 +76,13 @@ pub struct Claim4Report {
 fn measure_stream<F: FnMut() -> (Vec<bool>, usize)>(
     warmup: usize,
     timed: usize,
-    expected: Option<&[bool]>,
+    expected: &[bool],
     mut run_once: F,
 ) -> (Vec<bool>, usize, TimingStats, bool) {
-    let mut baseline: Option<Vec<bool>> = None;
     let mut all_ok = true;
-    let mut check = |out: &[bool]| match expected {
-        Some(exp) => {
-            if out != exp {
-                all_ok = false;
-            }
-        }
-        None => match &baseline {
-            Some(first) => {
-                if out != first.as_slice() {
-                    all_ok = false;
-                }
-            }
-            None => baseline = Some(out.to_vec()),
-        },
-    };
     for _ in 0..warmup {
         let (out, mq) = std::hint::black_box(run_once());
-        check(&out);
+        all_ok &= out == expected;
         std::hint::black_box(mq);
     }
     let mut samples = Vec::with_capacity(timed);
@@ -183,7 +92,7 @@ fn measure_stream<F: FnMut() -> (Vec<bool>, usize)>(
         let t0 = Instant::now();
         let (out, mq) = run_once();
         samples.push(t0.elapsed().as_nanos());
-        check(&out);
+        all_ok &= out == expected;
         last_out = out;
         last_max_q = mq;
     }
@@ -192,6 +101,24 @@ fn measure_stream<F: FnMut() -> (Vec<bool>, usize)>(
         last_max_q,
         compute_timing_stats(warmup, &samples),
         all_ok,
+    )
+}
+
+fn time_runs<T, F: FnMut() -> T>(warmup: usize, timed: usize, mut run: F) -> (TimingStats, T) {
+    for _ in 0..warmup {
+        std::hint::black_box(run());
+    }
+    let mut samples = Vec::with_capacity(timed);
+    let mut last = None;
+    for _ in 0..timed {
+        let t0 = Instant::now();
+        let val = run();
+        samples.push(t0.elapsed().as_nanos());
+        last = Some(val);
+    }
+    (
+        compute_timing_stats(warmup, &samples),
+        last.expect("timed must be > 0"),
     )
 }
 
@@ -270,7 +197,7 @@ pub fn run_online_clone_worker(monitor: &str, n: usize) -> Result<CloneWorkerRes
 
     let (stats, final_items, cum_cloned, est_bytes) = match monitor {
         "since_pure" => {
-            let run = || {
+            let (stats, (final_len, copied)) = time_runs(warmup, timed, || {
                 let mut q = SinceQueue::new(iv_pos.clone());
                 let mut copied = 0u64;
                 for t in &ts {
@@ -279,68 +206,30 @@ pub fn run_online_clone_worker(monitor: &str, n: usize) -> Result<CloneWorkerRes
                     std::hint::black_box(v);
                 }
                 (q.anchors_len(), copied)
-            };
-            for _ in 0..warmup {
-                let _ = run();
-            }
-            let mut samples = Vec::with_capacity(timed);
-            let mut final_len = 0usize;
-            let mut copied = 0u64;
-            for _ in 0..timed {
-                let t0 = Instant::now();
-                let (fl, cp) = run();
-                samples.push(t0.elapsed().as_nanos());
-                final_len = fl;
-                copied = cp;
-            }
-            (
-                compute_timing_stats(warmup, &samples),
-                final_len,
-                copied,
-                copied * elem_size_since,
-            )
+            });
+            (stats, final_len, copied, copied * elem_size_since)
         }
         "since_in_place" => {
-            let run = || {
+            let (stats, final_len) = time_runs(warmup, timed, || {
                 let mut q = SinceQueue::new(iv_pos.clone());
                 for t in &ts {
                     let v = q.step_in_place(t.clone(), true, true);
                     std::hint::black_box(v);
                 }
                 q.anchors_len()
-            };
-            for _ in 0..warmup {
-                let _ = run();
-            }
-            let mut samples = Vec::with_capacity(timed);
-            let mut final_len = 0usize;
-            for _ in 0..timed {
-                let t0 = Instant::now();
-                final_len = run();
-                samples.push(t0.elapsed().as_nanos());
-            }
-            (compute_timing_stats(warmup, &samples), final_len, 0u64, 0u64)
+            });
+            (stats, final_len, 0u64, 0u64)
         }
         "single_anchor" => {
-            let run = || {
+            let (stats, final_len) = time_runs(warmup, timed, || {
                 let mut s = SingleAnchor::new(iv_zero.clone()).unwrap();
                 for t in &ts {
                     let v = s.step(t.clone(), true, true);
                     std::hint::black_box(v);
                 }
                 usize::from(s.has_anchor())
-            };
-            for _ in 0..warmup {
-                let _ = run();
-            }
-            let mut samples = Vec::with_capacity(timed);
-            let mut final_len = 0usize;
-            for _ in 0..timed {
-                let t0 = Instant::now();
-                final_len = run();
-                samples.push(t0.elapsed().as_nanos());
-            }
-            (compute_timing_stats(warmup, &samples), final_len, 0u64, 0u64)
+            });
+            (stats, final_len, 0u64, 0u64)
         }
         "helly_pure" | "helly_in_place" => {
             let is_pure = monitor == "helly_pure";
@@ -363,7 +252,7 @@ pub fn run_online_clone_worker(monitor: &str, n: usize) -> Result<CloneWorkerRes
                 });
             }
 
-            let run = || {
+            let (stats, (final_len, copied, copied_bytes)) = time_runs(warmup, timed, || {
                 let mut dq = HellyDeque::new(wide_w.clone());
                 let mut copied_items = 0u64;
                 let mut copied_bytes = 0u64;
@@ -385,28 +274,8 @@ pub fn run_online_clone_worker(monitor: &str, n: usize) -> Result<CloneWorkerRes
                 }
                 let (fg, dl, du, eq, ec) = dq.queue_lens();
                 (fg + dl + du + eq + ec, copied_items, copied_bytes)
-            };
-            for _ in 0..warmup {
-                let _ = run();
-            }
-            let mut samples = Vec::with_capacity(timed);
-            let mut final_len = 0usize;
-            let mut copied = 0u64;
-            let mut copied_bytes = 0u64;
-            for _ in 0..timed {
-                let t0 = Instant::now();
-                let (fl, cp, cb) = run();
-                samples.push(t0.elapsed().as_nanos());
-                final_len = fl;
-                copied = cp;
-                copied_bytes = cb;
-            }
-            (
-                compute_timing_stats(warmup, &samples),
-                final_len,
-                copied,
-                copied_bytes,
-            )
+            });
+            (stats, final_len, copied, copied_bytes)
         }
         other => return Err(format!("unknown online clone monitor `{other}`")),
     };
@@ -423,6 +292,33 @@ pub fn run_online_clone_worker(monitor: &str, n: usize) -> Result<CloneWorkerRes
         vm_rss_kib: mem.vm_rss_kib,
         vm_hwm_kib: mem.vm_hwm_kib,
     })
+}
+
+fn make_window_snapshot(i: usize) -> Snapshot {
+    let mut snap = Snapshot::new();
+    // Attach 8 tuples per event (~realistic snapshot payload size) to highlight RSS growth when retention is unbounded
+    let tuples: Vec<Vec<ExactRat>> = (0..8)
+        .map(|k| vec![ExactRat::from_i64((i * 8 + k) as i64)])
+        .collect();
+    snap.insert("R", tuples);
+    if i % 100 == 0 {
+        snap.insert("Ping", vec![vec![]]);
+    }
+    snap
+}
+
+fn evict_window_step(
+    wb: &mut WindowBuffer,
+    active_snaps: &mut VecDeque<Snapshot>,
+    now_ts: &ExactRat,
+    horizon: &ExactRat,
+) -> usize {
+    let cutoff = now_ts.sub(horizon);
+    let dropped = wb.evict(&cutoff, now_ts, horizon);
+    for _ in 0..dropped {
+        let _ = active_snaps.pop_front();
+    }
+    dropped
 }
 
 pub fn run_window_rss_worker(
@@ -450,7 +346,6 @@ pub fn run_window_rss_worker(
     let mut active_snaps: VecDeque<Snapshot> = VecDeque::new();
     let mut max_active = 0usize;
     let mut total_evicted = 0usize;
-    let stride = evict_stride;
 
     // Build small representative past-only formula Once_[0, W](Ping()) for [M-17] parity check
     let formula = CoreFormula::Once(
@@ -469,15 +364,7 @@ pub fn run_window_rss_worker(
     let t0 = Instant::now();
     for i in 0..n {
         let now_ts = ExactRat::from_i64(i as i64);
-        let mut snap = Snapshot::new();
-        // Attach 8 tuples per event (~realistic snapshot payload size) to highlight RSS growth when retention is unbounded
-        let tuples: Vec<Vec<ExactRat>> = (0..8)
-            .map(|k| vec![ExactRat::from_i64((i * 8 + k) as i64)])
-            .collect();
-        snap.insert("R", tuples);
-        if i % 100 == 0 {
-            snap.insert("Ping", vec![vec![]]);
-        }
+        let snap = make_window_snapshot(i);
         wb.push(now_ts.clone(), i);
         active_snaps.push_back(snap.clone());
         if n <= 50_000 {
@@ -485,24 +372,14 @@ pub fn run_window_rss_worker(
             full_snaps.push(snap);
         }
 
-        if evict_enabled && (i + 1) % stride == 0 {
-            let cutoff = now_ts.sub(&horizon);
-            let dropped = wb.evict(&cutoff, &now_ts, &horizon);
-            for _ in 0..dropped {
-                let _ = active_snaps.pop_front();
-            }
-            total_evicted += dropped;
+        if evict_enabled && (i + 1) % evict_stride == 0 {
+            total_evicted += evict_window_step(&mut wb, &mut active_snaps, &now_ts, &horizon);
         }
         max_active = max_active.max(wb.len());
     }
-    if evict_enabled && n > 0 {
+    if evict_enabled {
         let now_ts = ExactRat::from_i64((n - 1) as i64);
-        let cutoff = now_ts.sub(&horizon);
-        let dropped = wb.evict(&cutoff, &now_ts, &horizon);
-        for _ in 0..dropped {
-            let _ = active_snaps.pop_front();
-        }
-        total_evicted += dropped;
+        total_evicted += evict_window_step(&mut wb, &mut active_snaps, &now_ts, &horizon);
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
 
@@ -523,21 +400,7 @@ pub fn run_window_rss_worker(
         // Also verify against an isolated last-window trace slice
         let start = n.saturating_sub((window as usize) + 5);
         let ref_ts: Vec<ExactRat> = (start..n).map(|i| ExactRat::from_i64(i as i64)).collect();
-        let ref_snaps: Vec<Snapshot> = (start..n)
-            .map(|i| {
-                let mut s = Snapshot::new();
-                s.insert(
-                    "R",
-                    (0..8)
-                        .map(|k| vec![ExactRat::from_i64((i * 8 + k) as i64)])
-                        .collect(),
-                );
-                if i % 100 == 0 {
-                    s.insert("Ping", vec![vec![]]);
-                }
-                s
-            })
-            .collect();
+        let ref_snaps: Vec<Snapshot> = (start..n).map(make_window_snapshot).collect();
         let ref_trace = IndexedTrace::from_parts(ref_ts, ref_snaps, start)
             .map_err(|e| format!("ref slice trace: {e}"))?;
         let ans_ref = eval_plan(&plan, &ref_trace, ref_trace.ts().len() - 1, &[]);
@@ -547,7 +410,7 @@ pub fn run_window_rss_worker(
     let mem = read_proc_status_kib();
     Ok(WindowRssWorkerResult {
         evict_enabled,
-        evict_stride: stride,
+        evict_stride,
         n,
         window,
         elapsed_ms,
@@ -559,6 +422,111 @@ pub fn run_window_rss_worker(
         vm_hwm_kib: mem.vm_hwm_kib,
         horizon_eval_parity_ok: parity_ok,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_since_monitor(
+    rows: &mut Vec<OnlineTailRow>,
+    workload: &str,
+    param_name: &str,
+    param_val: usize,
+    monitor: &str,
+    ts: &[ExactRat],
+    theta: &[bool],
+    eta: &[bool],
+    iv: &Interval,
+    expected: &[bool],
+    use_single_anchor: bool,
+    warmup: usize,
+    timed: usize,
+) {
+    let n = ts.len();
+    let (_out, mq, st, ok) = measure_stream(warmup, timed, expected, || {
+        let mut out = Vec::with_capacity(n);
+        if use_single_anchor {
+            let mut s = SingleAnchor::new(iv.clone()).unwrap();
+            for i in 0..n {
+                out.push(s.step(ts[i].clone(), theta[i], eta[i]));
+            }
+            (out, 1)
+        } else {
+            let mut q = SinceQueue::new(iv.clone());
+            let mut mq = 0usize;
+            for i in 0..n {
+                out.push(q.step_in_place(ts[i].clone(), theta[i], eta[i]));
+                mq = mq.max(q.anchors_len());
+            }
+            (out, mq)
+        }
+    });
+    let tails = measure_step_latencies_since(ts, theta, eta, iv, use_single_anchor);
+    rows.push(OnlineTailRow {
+        workload: workload.to_string(),
+        param_name: param_name.to_string(),
+        param_val,
+        n,
+        monitor: monitor.to_string(),
+        full_stream_timing: st,
+        step_tails: tails,
+        max_queue_len: mq,
+        parity_ok: ok,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bench_helly_monitor(
+    rows: &mut Vec<OnlineTailRow>,
+    workload: &str,
+    param_name: &str,
+    param_val: usize,
+    w: &ExactRat,
+    events: &[HellyContribution],
+    warmup: usize,
+    timed: usize,
+) {
+    let n = events.len();
+    let (ref_hd, mq_hd, tails_hd) = measure_step_latencies_helly(w, events);
+    let (_out_hd, _, st_hd, ok_hd) = measure_stream(warmup, timed, &ref_hd, || {
+        let mut dq = HellyDeque::new(w.clone());
+        let mut out = Vec::with_capacity(n);
+        let mut mq = 0usize;
+        for ev in events {
+            out.push(dq.step_in_place(ev));
+            let (a, b, c, d, e) = dq.queue_lens();
+            mq = mq.max(a + b + c + d + e);
+        }
+        (out, mq)
+    });
+    rows.push(OnlineTailRow {
+        workload: workload.to_string(),
+        param_name: param_name.to_string(),
+        param_val,
+        n,
+        monitor: "HellyDeque".to_string(),
+        full_stream_timing: st_hd,
+        step_tails: tails_hd,
+        max_queue_len: mq_hd,
+        parity_ok: ok_hd,
+    });
+}
+
+fn spawn_worker_json<T: DeserializeOwned>(
+    exe: &Path,
+    worker: &str,
+    args: &[String],
+) -> Result<T, String> {
+    let out = Command::new(exe)
+        .arg(worker)
+        .args(args)
+        .output()
+        .map_err(|e| format!("spawn {worker}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{worker} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    serde_json::from_slice::<T>(&out.stdout).map_err(|e| format!("parse {worker} output: {e}"))
 }
 
 pub fn run_claim4(
@@ -606,105 +574,22 @@ pub fn run_claim4(
         let ref_zero = parallel_since_with_mode(&ts_steady, &theta_steady, &eta_steady, &iv_zero, ScanMode::MergeRank);
         let ref_pos = parallel_since_with_mode(&ts_steady, &theta_steady, &eta_steady, &iv_pos, ScanMode::MergeRank);
 
-        // SinceQueue (0 in I)
-        let (_out_sq0, mq_sq0, st_sq0, ok_sq0) =
-            measure_stream(warmup, timed, Some(&ref_zero), || {
-                let mut q = SinceQueue::new(iv_zero.clone());
-                let mut out = Vec::with_capacity(tail_n);
-                let mut mq = 0usize;
-                for i in 0..tail_n {
-                    out.push(q.step_in_place(ts_steady[i].clone(), theta_steady[i], eta_steady[i]));
-                    mq = mq.max(q.anchors_len());
-                }
-                (out, mq)
-            });
-        let tails_sq0 = measure_step_latencies_since(&ts_steady, &theta_steady, &eta_steady, &iv_zero, false);
-        online_tail_rows.push(OnlineTailRow {
-            workload: "steady_window".to_string(),
-            param_name: "W".to_string(),
-            param_val: w,
-            n: tail_n,
-            monitor: "SinceQueue_0inI".to_string(),
-            full_stream_timing: st_sq0,
-            step_tails: tails_sq0,
-            max_queue_len: mq_sq0,
-            parity_ok: ok_sq0,
-        });
-
-        // SinceQueue (0 not in I)
-        let (_out_sq1, mq_sq1, st_sq1, ok_sq1) =
-            measure_stream(warmup, timed, Some(&ref_pos), || {
-                let mut q = SinceQueue::new(iv_pos.clone());
-                let mut out = Vec::with_capacity(tail_n);
-                let mut mq = 0usize;
-                for i in 0..tail_n {
-                    out.push(q.step_in_place(ts_steady[i].clone(), theta_steady[i], eta_steady[i]));
-                    mq = mq.max(q.anchors_len());
-                }
-                (out, mq)
-            });
-        let tails_sq1 = measure_step_latencies_since(&ts_steady, &theta_steady, &eta_steady, &iv_pos, false);
-        online_tail_rows.push(OnlineTailRow {
-            workload: "steady_window".to_string(),
-            param_name: "W".to_string(),
-            param_val: w,
-            n: tail_n,
-            monitor: "SinceQueue_0notInI".to_string(),
-            full_stream_timing: st_sq1,
-            step_tails: tails_sq1,
-            max_queue_len: mq_sq1,
-            parity_ok: ok_sq1,
-        });
-
-        // SingleAnchor (0 in I)
-        let (_out_sa, mq_sa, st_sa, ok_sa) =
-            measure_stream(warmup, timed, Some(&ref_zero), || {
-                let mut s = SingleAnchor::new(iv_zero.clone()).unwrap();
-                let mut out = Vec::with_capacity(tail_n);
-                for i in 0..tail_n {
-                    out.push(s.step(ts_steady[i].clone(), theta_steady[i], eta_steady[i]));
-                }
-                (out, 1)
-            });
-        let tails_sa = measure_step_latencies_since(&ts_steady, &theta_steady, &eta_steady, &iv_zero, true);
-        online_tail_rows.push(OnlineTailRow {
-            workload: "steady_window".to_string(),
-            param_name: "W".to_string(),
-            param_val: w,
-            n: tail_n,
-            monitor: "SingleAnchor".to_string(),
-            full_stream_timing: st_sa,
-            step_tails: tails_sa,
-            max_queue_len: mq_sa,
-            parity_ok: ok_sa,
-        });
-
-        // HellyDeque
+        bench_since_monitor(
+            &mut online_tail_rows, "steady_window", "W", w, "SinceQueue_0inI",
+            &ts_steady, &theta_steady, &eta_steady, &iv_zero, &ref_zero, false, warmup, timed,
+        );
+        bench_since_monitor(
+            &mut online_tail_rows, "steady_window", "W", w, "SinceQueue_0notInI",
+            &ts_steady, &theta_steady, &eta_steady, &iv_pos, &ref_pos, false, warmup, timed,
+        );
+        bench_since_monitor(
+            &mut online_tail_rows, "steady_window", "W", w, "SingleAnchor",
+            &ts_steady, &theta_steady, &eta_steady, &iv_zero, &ref_zero, true, warmup, timed,
+        );
         let w_rat = ExactRat::from_i64(w as i64);
-        let (ref_hd, mq_hd, tails_hd) = measure_step_latencies_helly(&w_rat, &helly_base_events);
-        let (_out_hd, _, st_hd, ok_hd) =
-            measure_stream(warmup, timed, Some(&ref_hd), || {
-                let mut dq = HellyDeque::new(w_rat.clone());
-                let mut out = Vec::with_capacity(tail_n);
-                let mut mq = 0usize;
-                for ev in &helly_base_events {
-                    out.push(dq.step_in_place(ev));
-                    let (a, b, c, d, e) = dq.queue_lens();
-                    mq = mq.max(a + b + c + d + e);
-                }
-                (out, mq)
-            });
-        online_tail_rows.push(OnlineTailRow {
-            workload: "steady_window".to_string(),
-            param_name: "W".to_string(),
-            param_val: w,
-            n: tail_n,
-            monitor: "HellyDeque".to_string(),
-            full_stream_timing: st_hd,
-            step_tails: tails_hd,
-            max_queue_len: mq_hd,
-            parity_ok: ok_hd,
-        });
+        bench_helly_monitor(
+            &mut online_tail_rows, "steady_window", "W", w, &w_rat, &helly_base_events, warmup, timed,
+        );
     }
 
     // 4a.2 Timestamp-jump burst expiry ([M-5] Theta(q) stall vs SingleAnchor O(1))
@@ -715,112 +600,51 @@ pub fn run_claim4(
         let ref_pos = parallel_since_with_mode(&ts_b, &th_b, &et_b, &iv_pos, ScanMode::MergeRank);
         let ref_zero = parallel_since_with_mode(&ts_b, &th_b, &et_b, &iv_zero, ScanMode::MergeRank);
 
-        let (_out_sq, mq_sq, st_sq, ok_sq) =
-            measure_stream(warmup, timed, Some(&ref_pos), || {
-                let mut q = SinceQueue::new(iv_pos.clone());
-                let mut out = Vec::with_capacity(tail_n);
-                let mut mq = 0usize;
-                for i in 0..tail_n {
-                    out.push(q.step_in_place(ts_b[i].clone(), th_b[i], et_b[i]));
-                    mq = mq.max(q.anchors_len());
-                }
-                (out, mq)
-            });
-        let tails_sq = measure_step_latencies_since(&ts_b, &th_b, &et_b, &iv_pos, false);
-        online_tail_rows.push(OnlineTailRow {
-            workload: "burst_jump_expiry".to_string(),
-            param_name: "burst_q".to_string(),
-            param_val: burst_q,
-            n: tail_n,
-            monitor: "SinceQueue_0notInI".to_string(),
-            full_stream_timing: st_sq,
-            step_tails: tails_sq,
-            max_queue_len: mq_sq,
-            parity_ok: ok_sq,
-        });
-
-        let (_out_sa, mq_sa, st_sa, ok_sa) =
-            measure_stream(warmup, timed, Some(&ref_zero), || {
-                let mut s = SingleAnchor::new(iv_zero.clone()).unwrap();
-                let mut out = Vec::with_capacity(tail_n);
-                for i in 0..tail_n {
-                    out.push(s.step(ts_b[i].clone(), th_b[i], et_b[i]));
-                }
-                (out, 1)
-            });
-        let tails_sa = measure_step_latencies_since(&ts_b, &th_b, &et_b, &iv_zero, true);
-        online_tail_rows.push(OnlineTailRow {
-            workload: "burst_jump_expiry".to_string(),
-            param_name: "burst_q".to_string(),
-            param_val: burst_q,
-            n: tail_n,
-            monitor: "SingleAnchor".to_string(),
-            full_stream_timing: st_sa,
-            step_tails: tails_sa,
-            max_queue_len: mq_sa,
-            parity_ok: ok_sa,
-        });
-
+        bench_since_monitor(
+            &mut online_tail_rows, "burst_jump_expiry", "burst_q", burst_q, "SinceQueue_0notInI",
+            &ts_b, &th_b, &et_b, &iv_pos, &ref_pos, false, warmup, timed,
+        );
+        bench_since_monitor(
+            &mut online_tail_rows, "burst_jump_expiry", "burst_q", burst_q, "SingleAnchor",
+            &ts_b, &th_b, &et_b, &iv_zero, &ref_zero, true, warmup, timed,
+        );
         let (w_helly, helly_b) =
             gen_burst_jump_helly_trace(seed ^ (burst_q as u64 * 0x777), tail_n, burst_q, 50);
-        let (ref_hd, mq_hd, tails_hd) = measure_step_latencies_helly(&w_helly, &helly_b);
-        let (_out_hd, _, st_hd, ok_hd) =
-            measure_stream(warmup, timed, Some(&ref_hd), || {
-                let mut dq = HellyDeque::new(w_helly.clone());
-                let mut out = Vec::with_capacity(tail_n);
-                let mut mq = 0usize;
-                for ev in &helly_b {
-                    out.push(dq.step_in_place(ev));
-                    let (a, b, c, d, e) = dq.queue_lens();
-                    mq = mq.max(a + b + c + d + e);
-                }
-                (out, mq)
-            });
-        online_tail_rows.push(OnlineTailRow {
-            workload: "burst_jump_expiry".to_string(),
-            param_name: "burst_q".to_string(),
-            param_val: burst_q,
-            n: tail_n,
-            monitor: "HellyDeque".to_string(),
-            full_stream_timing: st_hd,
-            step_tails: tails_hd,
-            max_queue_len: mq_hd,
-            parity_ok: ok_hd,
-        });
+        bench_helly_monitor(
+            &mut online_tail_rows, "burst_jump_expiry", "burst_q", burst_q, &w_helly, &helly_b, warmup, timed,
+        );
     }
 
     // 4b. Zero-expiry growing-window clone separation via isolated fresh child processes
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut clone_rows = Vec::new();
-    let clone_specs: Vec<(&str, Vec<usize>)> = vec![
-        ("since_pure", vec![500, 1_000, 2_000, 5_000]),
-        ("since_in_place", vec![500, 1_000, 2_000, 5_000, 20_000]),
-        ("single_anchor", vec![500, 1_000, 2_000, 5_000, 20_000]),
-        ("helly_pure", vec![200, 500, 1_000, 2_000]),
-        ("helly_in_place", vec![200, 500, 1_000, 2_000, 10_000]),
+    let clone_specs: [(&str, &[usize]); 5] = [
+        ("since_pure", &[500, 1_000, 2_000, 5_000]),
+        ("since_in_place", &[500, 1_000, 2_000, 5_000, 20_000]),
+        ("single_anchor", &[500, 1_000, 2_000, 5_000, 20_000]),
+        ("helly_pure", &[200, 500, 1_000, 2_000]),
+        ("helly_in_place", &[200, 500, 1_000, 2_000, 10_000]),
     ];
     for (mon, ns) in clone_specs {
         for n in ns {
-            let out = Command::new(&exe)
-                .args(["online-clone-worker", "--monitor", mon, "--n", &n.to_string()])
-                .output()
-                .map_err(|e| format!("spawn online-clone-worker: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "online-clone-worker {mon} n={n} failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                ));
-            }
-            let row = decode_clone_worker_result(&out.stdout)
-                .map_err(|e| format!("parse online-clone-worker output: {e}"))?;
-            clone_rows.push(row);
+            let args = vec![
+                "--monitor".to_string(),
+                mon.to_string(),
+                "--n".to_string(),
+                n.to_string(),
+            ];
+            clone_rows.push(spawn_worker_json::<CloneWorkerResult>(
+                &exe,
+                "online-clone-worker",
+                &args,
+            )?);
         }
     }
 
     // 4c. Watermark-bounded memory via isolated fresh child processes (`WindowBuffer::evict`)
     let mut rss_rows = Vec::new();
     let rss_n = if is_full { 1_000_000usize } else { 250_000usize };
-    let rss_configs = vec![
+    let rss_configs = [
         (rss_n, 1_000i64, false, 1_000usize),
         (rss_n, 1_000i64, true, 1_000usize),
         (50_000usize, 1_000i64, false, 1usize),
@@ -828,7 +652,6 @@ pub fn run_claim4(
     ];
     for (wn, ww, evict_on, stride) in rss_configs {
         let mut args = vec![
-            "window-rss-worker".to_string(),
             "--n".to_string(),
             wn.to_string(),
             "--window".to_string(),
@@ -839,19 +662,11 @@ pub fn run_claim4(
         if evict_on {
             args.push("--evict".to_string());
         }
-        let out = Command::new(&exe)
-            .args(&args)
-            .output()
-            .map_err(|e| format!("spawn window-rss-worker: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "window-rss-worker failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        let row = decode_window_rss_worker_result(&out.stdout)
-            .map_err(|e| format!("parse window-rss-worker output: {e}"))?;
-        rss_rows.push(row);
+        rss_rows.push(spawn_worker_json::<WindowRssWorkerResult>(
+            &exe,
+            "window-rss-worker",
+            &args,
+        )?);
     }
 
     let all_parity_ok = online_tail_rows.iter().all(|r| r.parity_ok)

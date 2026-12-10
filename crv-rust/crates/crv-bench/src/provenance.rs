@@ -66,20 +66,15 @@ pub fn csv_escape_field(s: &str) -> String {
 
 /// Discovers the workspace repository root from CWD, executable ancestors, or compile-time manifest dir.
 pub fn discover_workspace_root() -> PathBuf {
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(root) = discover_repo_root(&cwd) {
-            return root;
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(root) = discover_repo_root(&exe) {
-            return root;
-        }
-    }
-    if let Some(root) = discover_repo_root(Path::new(env!("CARGO_MANIFEST_DIR"))) {
-        return root;
-    }
-    PathBuf::from(".")
+    [
+        std::env::current_dir().ok(),
+        std::env::current_exe().ok(),
+        Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|p| discover_repo_root(&p))
+    .unwrap_or_else(|| PathBuf::from("."))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,25 +234,22 @@ pub fn build_source_tree_sha256() -> Option<(&'static str, usize)> {
     Some((sha, cnt))
 }
 
-pub fn build_cargo_lock_sha256() -> &'static str {
-    option_env!("CRV_BUILD_CARGO_LOCK_SHA256")
-        .map(str::trim)
+fn non_empty_or_unknown(raw: Option<&'static str>) -> &'static str {
+    raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("unknown")
+}
+
+pub fn build_cargo_lock_sha256() -> &'static str {
+    non_empty_or_unknown(option_env!("CRV_BUILD_CARGO_LOCK_SHA256"))
 }
 
 pub fn build_profile_name() -> &'static str {
-    option_env!("CRV_BUILD_PROFILE")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown")
+    non_empty_or_unknown(option_env!("CRV_BUILD_PROFILE"))
 }
 
 pub fn build_target_triple() -> &'static str {
-    option_env!("CRV_BUILD_TARGET")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown")
+    non_empty_or_unknown(option_env!("CRV_BUILD_TARGET"))
 }
 
 pub fn build_git_dirty() -> Option<bool> {
@@ -541,6 +533,21 @@ pub fn collect_provenance(
     }
 }
 
+fn check_profile_bins(
+    base_dir: &Path,
+    bin_name: &str,
+    searched: &mut Vec<String>,
+) -> Option<PathBuf> {
+    for profile in ["release", "debug"] {
+        let cand = base_dir.join(profile).join(bin_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        searched.push(cand.display().to_string());
+    }
+    None
+}
+
 pub fn resolve_crv_bin_with(
     explicit: Option<&Path>,
     crv_bin_env: Option<&str>,
@@ -574,22 +581,15 @@ pub fn resolve_crv_bin_with(
     }
 
     if let Some(target_dir) = clean_nonempty(cargo_target_dir) {
-        let td = PathBuf::from(target_dir);
-        for profile in ["release", "debug"] {
-            let cand = td.join(profile).join(&bin_name);
-            if cand.is_file() {
-                return Ok(cand);
-            }
-            searched.push(cand.display().to_string());
+        if let Some(found) = check_profile_bins(Path::new(&target_dir), &bin_name, &mut searched) {
+            return Ok(found);
         }
     }
 
-    for profile in ["release", "debug"] {
-        let cand = repo_root.join("crv-rust/target").join(profile).join(&bin_name);
-        if cand.is_file() {
-            return Ok(cand);
-        }
-        searched.push(cand.display().to_string());
+    if let Some(found) =
+        check_profile_bins(&repo_root.join("crv-rust/target"), &bin_name, &mut searched)
+    {
+        return Ok(found);
     }
 
     Err(format!(
@@ -614,19 +614,23 @@ pub fn resolve_crv_bin(explicit: Option<&Path>, repo_root: &Path) -> Result<Path
     )
 }
 
+fn parse_proc_status_field(line: &str, prefix: &str) -> Option<u64> {
+    line.strip_prefix(prefix)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 pub fn read_proc_status_kib() -> ProcMemKib {
     let mut vm_rss_kib = 0u64;
     let mut vm_hwm_kib = 0u64;
     if let Ok(txt) = fs::read_to_string("/proc/self/status") {
         for line in txt.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                if let Some(v) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
-                    vm_rss_kib = v;
-                }
-            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-                if let Some(v) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
-                    vm_hwm_kib = v;
-                }
+            if let Some(v) = parse_proc_status_field(line, "VmRSS:") {
+                vm_rss_kib = v;
+            } else if let Some(v) = parse_proc_status_field(line, "VmHWM:") {
+                vm_hwm_kib = v;
             }
         }
     }
@@ -678,30 +682,40 @@ pub fn compute_latency_tails(samples_ns: &[u128]) -> LatencyTailStats {
     }
 }
 
+fn write_file_creating_parent(path: &Path, body: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all `{}`: {e}", parent.display()))?;
+    }
+    fs::write(path, body).map_err(|e| format!("write `{}`: {e}", path.display()))
+}
+
+fn push_csv_row<S: AsRef<str>>(out: &mut String, row: &[S]) {
+    for (idx, cell) in row.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&csv_escape_field(cell.as_ref()));
+    }
+    out.push('\n');
+}
+
 pub fn write_csv_with_comment(
     path: &Path,
     comment_line: Option<&str>,
     header: &[&str],
     rows: &[Vec<String>],
 ) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create_dir_all `{}`: {e}", parent.display()))?;
-    }
     let mut out = String::new();
     if let Some(c) = comment_line {
         out.push_str(c.trim_end_matches(&['\r', '\n'][..]));
         out.push('\n');
     }
-    let escaped_hdr: Vec<String> = header.iter().map(|h| csv_escape_field(h)).collect();
-    out.push_str(&escaped_hdr.join(","));
-    out.push('\n');
+    push_csv_row(&mut out, header);
     for row in rows {
-        let escaped_row: Vec<String> = row.iter().map(|cell| csv_escape_field(cell)).collect();
-        out.push_str(&escaped_row.join(","));
-        out.push('\n');
+        push_csv_row(&mut out, row);
     }
-    fs::write(path, out).map_err(|e| format!("write `{}`: {e}", path.display()))
+    write_file_creating_parent(path, &out)
 }
 
 pub fn write_csv_with_provenance(
@@ -716,12 +730,9 @@ pub fn write_csv_with_provenance(
 }
 
 pub fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create_dir_all `{}`: {e}", parent.display()))?;
-    }
-    let body = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    fs::write(path, format!("{body}\n")).map_err(|e| format!("write `{}`: {e}", path.display()))
+    let mut body = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    body.push('\n');
+    write_file_creating_parent(path, &body)
 }
 
 #[cfg(test)]

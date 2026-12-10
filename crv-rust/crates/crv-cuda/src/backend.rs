@@ -10,11 +10,11 @@ use crv_parallel::{
 };
 
 use crate::helly::{
-    HellyEventInput, HellyWindowQuery, MarshaledHellyBatch, eval_helly_queries_exact,
-    marshal_helly_batch,
+    HellyEventInput, HellyWindowQuery, MarshaledHellyBatch, eval_helly_queries_exact_unchecked,
+    marshal_helly_batch, validate_helly_inputs,
 };
 use crate::marshal::{
-    MarshalError, marshal_partitioned_trace, marshal_single_trace,
+    MarshalError, marshal_partitioned_trace_from_segments, marshal_single_trace_validated,
     validate_partitioned_trace_inputs, validate_single_trace_inputs,
 };
 use crate::types::{
@@ -230,6 +230,40 @@ fn compute_segment_ranks_merge_path(
     ranks
 }
 
+#[inline]
+fn bsearch_first<F: Fn(usize) -> bool>(mut l: usize, mut r: usize, pred: F) -> usize {
+    while l < r {
+        let mid = l + (r - l) / 2;
+        if pred(mid) {
+            r = mid;
+        } else {
+            l = mid + 1;
+        }
+    }
+    l
+}
+
+fn scatter_stage_buffers(
+    batch: &CsrTraceBatch,
+    lo_bounds: Vec<u32>,
+    stop_bounds: Vec<u32>,
+    scan_bad: Vec<u32>,
+    scan_good: Vec<u32>,
+    seg_verdicts: &[bool],
+) -> StageBuffers {
+    let mut verdicts = vec![false; batch.orig_len()];
+    for (i, &v) in seg_verdicts.iter().enumerate() {
+        verdicts[batch.orig_indices()[i] as usize] = v;
+    }
+    StageBuffers {
+        lo_bounds,
+        stop_bounds,
+        scan_bad,
+        scan_good,
+        verdicts,
+    }
+}
+
 impl CpuSimBackend {
     pub fn new(block_dim: u32, bounds_mode: GpuBoundsMode) -> Self {
         Self {
@@ -238,14 +272,16 @@ impl CpuSimBackend {
         }
     }
 
-    fn compute_since_bounds(
+    fn compute_temporal_bounds(
         &self,
         batch: &CsrTraceBatch,
         interval: IntervalGpu,
+        is_until: bool,
     ) -> (Vec<u32>, Vec<u32>) {
         let n = batch.len();
         let mut lo_bounds = vec![0u32; n];
         let mut stop_bounds = vec![0u32; n];
+        let bdim = self.block_dim as usize;
 
         for seg_id in 0..batch.num_segments() {
             let seg_start = batch.seg_offsets()[seg_id] as usize;
@@ -259,140 +295,91 @@ impl CpuSimBackend {
                 GpuBoundsMode::BinarySearch => {
                     for local_i in 0..len {
                         let ti = batch.timestamp_at(seg_start + local_i);
-                        let mut l = 0usize;
-                        let mut r = local_i + 1;
-                        while l < r {
-                            let mid = l + (r - l) / 2;
-                            let delta = u128_diff_nonneg(ti, batch.timestamp_at(seg_start + mid));
-                            if interval.upper_ok(delta) {
-                                r = mid;
+                        let (init_l, init_r) = if is_until {
+                            (local_i, len)
+                        } else {
+                            (0, local_i + 1)
+                        };
+                        let delta_at = |mid: usize| {
+                            let tj = batch.timestamp_at(seg_start + mid);
+                            if is_until {
+                                u128_diff_nonneg(tj, ti)
                             } else {
-                                l = mid + 1;
+                                u128_diff_nonneg(ti, tj)
                             }
-                        }
-                        lo_bounds[seg_start + local_i] = (seg_start + l) as u32;
-
-                        let mut l2 = 0usize;
-                        let mut r2 = local_i + 1;
-                        while l2 < r2 {
-                            let mid = l2 + (r2 - l2) / 2;
-                            let delta = u128_diff_nonneg(ti, batch.timestamp_at(seg_start + mid));
-                            if !interval.lower_ok(delta) {
-                                r2 = mid;
-                            } else {
-                                l2 = mid + 1;
-                            }
-                        }
-                        stop_bounds[seg_start + local_i] = (seg_start + l2) as u32;
+                        };
+                        let (lo, stop) = if is_until {
+                            (
+                                bsearch_first(init_l, init_r, |m| interval.lower_ok(delta_at(m))),
+                                bsearch_first(init_l, init_r, |m| !interval.upper_ok(delta_at(m))),
+                            )
+                        } else {
+                            (
+                                bsearch_first(init_l, init_r, |m| interval.upper_ok(delta_at(m))),
+                                bsearch_first(init_l, init_r, |m| !interval.lower_ok(delta_at(m))),
+                            )
+                        };
+                        lo_bounds[seg_start + local_i] = (seg_start + lo) as u32;
+                        stop_bounds[seg_start + local_i] = (seg_start + stop) as u32;
                     }
                 }
                 GpuBoundsMode::MergePath => {
-                    let lo_ranks = if interval.has_right == 0 {
-                        vec![0usize; len]
-                    } else {
-                        compute_segment_ranks_merge_path(
+                    let (lo_ranks, stop_ranks) = if is_until {
+                        let lo = compute_segment_ranks_merge_path(
                             batch,
                             seg_start,
                             seg_end,
                             interval,
-                            MergeBoundKind::SinceLo,
-                            self.block_dim as usize,
-                        )
-                    };
-                    let stop_ranks = compute_segment_ranks_merge_path(
-                        batch,
-                        seg_start,
-                        seg_end,
-                        interval,
-                        MergeBoundKind::SinceStop,
-                        self.block_dim as usize,
-                    );
-                    for local_i in 0..len {
-                        lo_bounds[seg_start + local_i] =
-                            (seg_start + lo_ranks[local_i].min(local_i + 1)) as u32;
-                        stop_bounds[seg_start + local_i] =
-                            (seg_start + stop_ranks[local_i].min(local_i + 1)) as u32;
-                    }
-                }
-            }
-        }
-        (lo_bounds, stop_bounds)
-    }
-
-    fn compute_until_bounds(
-        &self,
-        batch: &CsrTraceBatch,
-        interval: IntervalGpu,
-    ) -> (Vec<u32>, Vec<u32>) {
-        let n = batch.len();
-        let mut lo_bounds = vec![0u32; n];
-        let mut stop_bounds = vec![0u32; n];
-
-        for seg_id in 0..batch.num_segments() {
-            let seg_start = batch.seg_offsets()[seg_id] as usize;
-            let seg_end = batch.seg_offsets()[seg_id + 1] as usize;
-            let len = seg_end - seg_start;
-            if len == 0 {
-                continue;
-            }
-
-            match self.bounds_mode {
-                GpuBoundsMode::BinarySearch => {
-                    for local_i in 0..len {
-                        let ti = batch.timestamp_at(seg_start + local_i);
-                        let mut l = local_i;
-                        let mut r = len;
-                        while l < r {
-                            let mid = l + (r - l) / 2;
-                            let delta = u128_diff_nonneg(batch.timestamp_at(seg_start + mid), ti);
-                            if interval.lower_ok(delta) {
-                                r = mid;
-                            } else {
-                                l = mid + 1;
-                            }
-                        }
-                        lo_bounds[seg_start + local_i] = (seg_start + l) as u32;
-
-                        let mut l2 = local_i;
-                        let mut r2 = len;
-                        while l2 < r2 {
-                            let mid = l2 + (r2 - l2) / 2;
-                            let delta = u128_diff_nonneg(batch.timestamp_at(seg_start + mid), ti);
-                            if !interval.upper_ok(delta) {
-                                r2 = mid;
-                            } else {
-                                l2 = mid + 1;
-                            }
-                        }
-                        stop_bounds[seg_start + local_i] = (seg_start + l2) as u32;
-                    }
-                }
-                GpuBoundsMode::MergePath => {
-                    let lo_ranks = compute_segment_ranks_merge_path(
-                        batch,
-                        seg_start,
-                        seg_end,
-                        interval,
-                        MergeBoundKind::UntilLo,
-                        self.block_dim as usize,
-                    );
-                    let stop_ranks = if interval.has_right == 0 {
-                        vec![len; len]
+                            MergeBoundKind::UntilLo,
+                            bdim,
+                        );
+                        let stop = if interval.has_right == 0 {
+                            vec![len; len]
+                        } else {
+                            compute_segment_ranks_merge_path(
+                                batch,
+                                seg_start,
+                                seg_end,
+                                interval,
+                                MergeBoundKind::UntilStop,
+                                bdim,
+                            )
+                        };
+                        (lo, stop)
                     } else {
-                        compute_segment_ranks_merge_path(
+                        let lo = if interval.has_right == 0 {
+                            vec![0usize; len]
+                        } else {
+                            compute_segment_ranks_merge_path(
+                                batch,
+                                seg_start,
+                                seg_end,
+                                interval,
+                                MergeBoundKind::SinceLo,
+                                bdim,
+                            )
+                        };
+                        let stop = compute_segment_ranks_merge_path(
                             batch,
                             seg_start,
                             seg_end,
                             interval,
-                            MergeBoundKind::UntilStop,
-                            self.block_dim as usize,
-                        )
+                            MergeBoundKind::SinceStop,
+                            bdim,
+                        );
+                        (lo, stop)
                     };
                     for local_i in 0..len {
-                        lo_bounds[seg_start + local_i] =
-                            (seg_start + lo_ranks[local_i].max(local_i)) as u32;
-                        stop_bounds[seg_start + local_i] =
-                            (seg_start + stop_ranks[local_i].max(local_i)) as u32;
+                        let (lo_r, stop_r) = if is_until {
+                            (lo_ranks[local_i].max(local_i), stop_ranks[local_i].max(local_i))
+                        } else {
+                            (
+                                lo_ranks[local_i].min(local_i + 1),
+                                stop_ranks[local_i].min(local_i + 1),
+                            )
+                        };
+                        lo_bounds[seg_start + local_i] = (seg_start + lo_r) as u32;
+                        stop_bounds[seg_start + local_i] = (seg_start + stop_r) as u32;
                     }
                 }
             }
@@ -576,7 +563,7 @@ impl CpuSimBackend {
 
     pub fn run_since_stages(&self, batch: &CsrTraceBatch, interval: IntervalGpu) -> StageBuffers {
         let n = batch.len();
-        let (lo_bounds, stop_bounds) = self.compute_since_bounds(batch, interval);
+        let (lo_bounds, stop_bounds) = self.compute_temporal_bounds(batch, interval, false);
         let (scan_bad, scan_good) = self.tiled_segmented_prefix_max(batch);
         let mut seg_verdicts = vec![false; n];
         let seg_offsets = batch.seg_offsets();
@@ -588,26 +575,21 @@ impl CpuSimBackend {
             if s_start <= lo && lo < stop && stop <= (t as u32) + 1 {
                 let a = scan_good[(stop - 1) as usize];
                 seg_verdicts[t] = lo < a && scan_bad[t] <= a;
-            } else {
-                seg_verdicts[t] = false;
             }
         }
-        let mut verdicts = vec![false; batch.orig_len()];
-        for (i, &v) in seg_verdicts.iter().enumerate() {
-            verdicts[batch.orig_indices()[i] as usize] = v;
-        }
-        StageBuffers {
+        scatter_stage_buffers(
+            batch,
             lo_bounds,
             stop_bounds,
             scan_bad,
             scan_good,
-            verdicts,
-        }
+            &seg_verdicts,
+        )
     }
 
     pub fn run_until_stages(&self, batch: &CsrTraceBatch, interval: IntervalGpu) -> StageBuffers {
         let n = batch.len();
-        let (lo_bounds, stop_bounds) = self.compute_until_bounds(batch, interval);
+        let (lo_bounds, stop_bounds) = self.compute_temporal_bounds(batch, interval, true);
         let (scan_bad, scan_good) = self.tiled_segmented_suffix_min(batch);
         let mut seg_verdicts = vec![false; n];
         let seg_offsets = batch.seg_offsets();
@@ -619,21 +601,16 @@ impl CpuSimBackend {
             if (t as u32) <= lo && lo < stop && stop <= s_end {
                 let g = scan_good[lo as usize];
                 seg_verdicts[t] = g < stop && g <= scan_bad[t];
-            } else {
-                seg_verdicts[t] = false;
             }
         }
-        let mut verdicts = vec![false; batch.orig_len()];
-        for (i, &v) in seg_verdicts.iter().enumerate() {
-            verdicts[batch.orig_indices()[i] as usize] = v;
-        }
-        StageBuffers {
+        scatter_stage_buffers(
+            batch,
             lo_bounds,
             stop_bounds,
             scan_bad,
             scan_good,
-            verdicts,
-        }
+            &seg_verdicts,
+        )
     }
 }
 
@@ -748,9 +725,6 @@ impl GpuTemporalBackend for CpuSimBackend {
         batch: &CsrTraceBatch,
         interval: IntervalGpu,
     ) -> Result<Vec<bool>, CudaFallbackReason> {
-        batch
-            .validate()
-            .map_err(|_| CudaFallbackReason::DeviceRuntimeFailure)?;
         Ok(self.run_since_stages(batch, interval).verdicts)
     }
 
@@ -759,9 +733,6 @@ impl GpuTemporalBackend for CpuSimBackend {
         batch: &CsrTraceBatch,
         interval: IntervalGpu,
     ) -> Result<Vec<bool>, CudaFallbackReason> {
-        batch
-            .validate()
-            .map_err(|_| CudaFallbackReason::DeviceRuntimeFailure)?;
         Ok(self.run_until_stages(batch, interval).verdicts)
     }
 
@@ -769,9 +740,6 @@ impl GpuTemporalBackend for CpuSimBackend {
         &self,
         batch: &MarshaledHellyBatch,
     ) -> Result<Vec<(bool, bool)>, CudaFallbackReason> {
-        batch
-            .validate()
-            .map_err(|_| CudaFallbackReason::DeviceRuntimeFailure)?;
         let seg_offsets = batch.seg_offsets();
         let queries = batch.queries();
         let (tree_offsets, nodes) = build_segment_trees(seg_offsets, batch.event_monoids());
@@ -802,6 +770,32 @@ impl GpuTemporalBackend for CpuSimBackend {
     }
 }
 
+trait ProfileBreakdownBuilder {
+    fn from_phases(
+        marshal_ns: u128,
+        ffi_ns: u128,
+        unpack_ns: u128,
+        total_ns: u128,
+        stats: DispatchStats,
+    ) -> Self;
+}
+
+fn build_profile_breakdown<P: ProfileBreakdownBuilder>(
+    t0: std::time::Instant,
+    t1: std::time::Instant,
+    t2: std::time::Instant,
+    t3: std::time::Instant,
+    stats: DispatchStats,
+) -> P {
+    let marshal_ns = t1.saturating_duration_since(t0).as_nanos();
+    let ffi_ns = t2.saturating_duration_since(t1).as_nanos();
+    let unpack_ns = t3.saturating_duration_since(t2).as_nanos();
+    let total_ns = marshal_ns
+        .saturating_add(ffi_ns)
+        .saturating_add(unpack_ns);
+    P::from_phases(marshal_ns, ffi_ns, unpack_ns, total_ns, stats)
+}
+
 /// Validated adaptive dispatcher returning `Err(CudaInputError)` on malformed inputs
 /// and falling back deterministically to `crv-parallel` only on representable/resource limits.
 #[derive(Debug, Clone)]
@@ -818,6 +812,105 @@ impl<B: GpuTemporalBackend> AdaptiveDispatcher<B> {
         }
     }
 
+    fn run_cpu_single_scan(
+        ts: &[ExactRat],
+        theta: &[bool],
+        eta: &[bool],
+        interval: &Interval,
+        is_until: bool,
+    ) -> Vec<bool> {
+        if is_until {
+            parallel_until_with_mode(ts, theta, eta, interval, ScanMode::MergeRank)
+        } else {
+            parallel_since_with_mode(ts, theta, eta, interval, ScanMode::MergeRank)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_profiled<Out: Default, Batch, P: ProfileBreakdownBuilder>(
+        &self,
+        t0: std::time::Instant,
+        trace_len: usize,
+        batch_len: usize,
+        empty_num_segments: usize,
+        fallback_num_segments: Option<usize>,
+        marshal_fn: impl FnOnce() -> Result<(Batch, usize), MarshalError>,
+        launch_fn: impl FnOnce(&Batch) -> Result<(Out, Option<CudaPhaseTimings>), CudaFallbackReason>,
+        out_len_fn: impl FnOnce(&Out) -> usize,
+        out_len_err: &'static str,
+        fallback_fn: impl FnOnce() -> Out,
+    ) -> Result<(Out, P), CudaInputError> {
+        let finish_fallback = |t1: std::time::Instant, reason: CudaFallbackReason| {
+            let out = fallback_fn();
+            let t2 = std::time::Instant::now();
+            let stats = DispatchStats {
+                target: ExecutionTarget::CpuFallback(reason),
+                trace_len,
+                num_segments: fallback_num_segments,
+                phase_timings: None,
+            };
+            let t3 = std::time::Instant::now();
+            Ok((out, build_profile_breakdown(t0, t1, t2, t3, stats)))
+        };
+
+        if !self.backend.is_hardware_available() {
+            return finish_fallback(
+                std::time::Instant::now(),
+                CudaFallbackReason::HardwareUnavailable,
+            );
+        }
+        if batch_len == 0 {
+            let t1 = std::time::Instant::now();
+            let stats = DispatchStats {
+                target: self.backend.execution_target(),
+                trace_len,
+                num_segments: Some(empty_num_segments),
+                phase_timings: None,
+            };
+            let t3 = std::time::Instant::now();
+            return Ok((
+                Out::default(),
+                build_profile_breakdown(t0, t1, t1, t3, stats),
+            ));
+        }
+        if batch_len < self.min_batch_threshold {
+            return finish_fallback(
+                std::time::Instant::now(),
+                CudaFallbackReason::BelowGpuThreshold,
+            );
+        }
+
+        match marshal_fn() {
+            Ok((batch, num_segments)) => {
+                let t1 = std::time::Instant::now();
+                match launch_fn(&batch) {
+                    Ok((out, timings)) => {
+                        let t2 = std::time::Instant::now();
+                        if out_len_fn(&out) != batch_len {
+                            return Err(CudaInputError::InvalidBackendOutput(out_len_err));
+                        }
+                        let target = self.backend.execution_target();
+                        let phase_timings =
+                            timings.filter(|_| matches!(target, ExecutionTarget::CudaHardware));
+                        let stats = DispatchStats {
+                            target,
+                            trace_len,
+                            num_segments: Some(num_segments),
+                            phase_timings,
+                        };
+                        let t3 = std::time::Instant::now();
+                        Ok((out, build_profile_breakdown(t0, t1, t2, t3, stats)))
+                    }
+                    Err(reason) => finish_fallback(t1, reason),
+                }
+            }
+            Err(MarshalError::Input(err)) => Err(err),
+            Err(MarshalError::Fallback(reason)) => {
+                finish_fallback(std::time::Instant::now(), reason)
+            }
+        }
+    }
+
     pub fn eval_single_temporal(
         &self,
         ts: &[ExactRat],
@@ -826,87 +919,46 @@ impl<B: GpuTemporalBackend> AdaptiveDispatcher<B> {
         interval: &Interval,
         is_until: bool,
     ) -> Result<(Vec<bool>, DispatchStats), CudaInputError> {
-        validate_single_trace_inputs(ts, theta, eta, interval)?;
-        if !self.backend.is_hardware_available() {
-            return Ok(self.cpu_fallback_single(
-                ts,
-                theta,
-                eta,
-                interval,
-                is_until,
-                CudaFallbackReason::HardwareUnavailable,
-            ));
-        }
-        let n = ts.len();
-        if n == 0 {
-            return Ok((
-                Vec::new(),
-                DispatchStats {
-                    target: self.backend.execution_target(),
-                    trace_len: 0,
-                    num_segments: Some(0),
-                    phase_timings: None,
-                },
-            ));
-        }
-        if n < self.min_batch_threshold {
-            return Ok(self.cpu_fallback_single(
-                ts,
-                theta,
-                eta,
-                interval,
-                is_until,
-                CudaFallbackReason::BelowGpuThreshold,
-            ));
-        }
+        self.eval_single_temporal_profiled(ts, theta, eta, interval, is_until)
+            .map(|(verdicts, b)| (verdicts, b.stats))
+    }
 
-        match marshal_single_trace(ts, theta, eta, interval) {
-            Ok((batch, iv_gpu)) => {
-                let res = if is_until {
-                    self.backend.launch_segmented_until_timed(&batch, iv_gpu)
+    /// Profiles a single end-to-end unpartitioned temporal evaluation using monotonic
+    /// `Instant` checkpoints `t0 -> t1 -> t2 -> t3` so `marshal_ns + ffi_ns + unpack_ns == total_ns`
+    /// within the same invocation (both hardware/sim launch and fallback branches).
+    pub fn eval_single_temporal_profiled(
+        &self,
+        ts: &[ExactRat],
+        theta: &[bool],
+        eta: &[bool],
+        interval: &Interval,
+        is_until: bool,
+    ) -> Result<(Vec<bool>, SingleTraceProfileBreakdown), CudaInputError> {
+        let t0 = std::time::Instant::now();
+        validate_single_trace_inputs(ts, theta, eta, interval)?;
+        let n = ts.len();
+        self.dispatch_profiled(
+            t0,
+            n,
+            n,
+            0,
+            None,
+            || {
+                let (batch, iv_gpu) = marshal_single_trace_validated(ts, theta, eta, interval)?;
+                let segs = batch.num_segments();
+                Ok(((batch, iv_gpu), segs))
+            },
+            |(batch, iv_gpu)| {
+                if is_until {
+                    self.backend.launch_segmented_until_timed(batch, *iv_gpu)
                 } else {
-                    self.backend.launch_segmented_since_timed(&batch, iv_gpu)
-                };
-                match res {
-                    Ok((verdicts, timings)) => {
-                        if verdicts.len() != n {
-                            return Err(CudaInputError::InvalidBackendOutput(
-                                "backend verdict length != orig_len",
-                            ));
-                        }
-                        let target = self.backend.execution_target();
-                        let phase_timings =
-                            timings.filter(|_| matches!(target, ExecutionTarget::CudaHardware));
-                        Ok((
-                            verdicts,
-                            DispatchStats {
-                                target,
-                                trace_len: n,
-                                num_segments: Some(batch.num_segments()),
-                                phase_timings,
-                            },
-                        ))
-                    }
-                    Err(reason) => Ok(self.cpu_fallback_single(
-                        ts,
-                        theta,
-                        eta,
-                        interval,
-                        is_until,
-                        reason,
-                    )),
+                    self.backend.launch_segmented_since_timed(batch, *iv_gpu)
                 }
-            }
-            Err(MarshalError::Input(err)) => Err(err),
-            Err(MarshalError::Fallback(reason)) => Ok(self.cpu_fallback_single(
-                ts,
-                theta,
-                eta,
-                interval,
-                is_until,
-                reason,
-            )),
-        }
+            },
+            Vec::len,
+            "backend verdict length != orig_len",
+            || Self::run_cpu_single_scan(ts, theta, eta, interval, is_until),
+        )
     }
 
     pub fn eval_partitioned(
@@ -915,6 +967,20 @@ impl<B: GpuTemporalBackend> AdaptiveDispatcher<B> {
         interval: &Interval,
         is_until: bool,
     ) -> Result<(Vec<bool>, DispatchStats), CudaInputError> {
+        self.eval_partitioned_profiled(trace, interval, is_until)
+            .map(|(verdicts, b)| (verdicts, b.stats))
+    }
+
+    /// Profiles a single end-to-end key-partitioned CSR temporal evaluation using monotonic
+    /// `Instant` checkpoints `t0 -> t1 -> t2 -> t3` so `marshal_ns + ffi_ns + unpack_ns == total_ns`
+    /// within the same invocation (both hardware/sim launch and fallback branches).
+    pub fn eval_partitioned_profiled(
+        &self,
+        trace: &PartitionedTrace,
+        interval: &Interval,
+        is_until: bool,
+    ) -> Result<(Vec<bool>, PartitionedProfileBreakdown), CudaInputError> {
+        let t0 = std::time::Instant::now();
         let segments = validate_partitioned_trace_inputs(
             &trace.keys,
             &trace.ts,
@@ -922,89 +988,64 @@ impl<B: GpuTemporalBackend> AdaptiveDispatcher<B> {
             &trace.eta,
             interval,
         )?;
-        if !self.backend.is_hardware_available() {
-            return Ok(self.cpu_fallback_partitioned(
-                trace,
-                interval,
-                is_until,
-                Some(segments.len()),
-                CudaFallbackReason::HardwareUnavailable,
-            ));
-        }
         let n = trace.ts.len();
-        if n == 0 {
-            return Ok((
-                Vec::new(),
-                DispatchStats {
-                    target: self.backend.execution_target(),
-                    trace_len: 0,
-                    num_segments: Some(0),
-                    phase_timings: None,
-                },
-            ));
-        }
-        if n < self.min_batch_threshold {
-            return Ok(self.cpu_fallback_partitioned(
-                trace,
-                interval,
-                is_until,
-                Some(segments.len()),
-                CudaFallbackReason::BelowGpuThreshold,
-            ));
-        }
-
-        match marshal_partitioned_trace(
-            &trace.keys,
-            &trace.ts,
-            &trace.theta,
-            &trace.eta,
-            interval,
-        ) {
-            Ok((batch, iv_gpu)) => {
-                let num_segments = batch.num_segments();
-                let res = if is_until {
-                    self.backend.launch_segmented_until_timed(&batch, iv_gpu)
+        let num_segments = segments.len();
+        self.dispatch_profiled(
+            t0,
+            n,
+            n,
+            0,
+            Some(num_segments),
+            || {
+                let (batch, iv_gpu) = marshal_partitioned_trace_from_segments(
+                    &segments,
+                    &trace.ts,
+                    &trace.theta,
+                    &trace.eta,
+                    interval,
+                )?;
+                let segs = batch.num_segments();
+                Ok(((batch, iv_gpu), segs))
+            },
+            |(batch, iv_gpu)| {
+                if is_until {
+                    self.backend.launch_segmented_until_timed(batch, *iv_gpu)
                 } else {
-                    self.backend.launch_segmented_since_timed(&batch, iv_gpu)
-                };
-                match res {
-                    Ok((verdicts, timings)) => {
-                        if verdicts.len() != n {
-                            return Err(CudaInputError::InvalidBackendOutput(
-                                "backend verdict length != orig_len",
-                            ));
-                        }
-                        let target = self.backend.execution_target();
-                        let phase_timings =
-                            timings.filter(|_| matches!(target, ExecutionTarget::CudaHardware));
-                        Ok((
-                            verdicts,
-                            DispatchStats {
-                                target,
-                                trace_len: n,
-                                num_segments: Some(num_segments),
-                                phase_timings,
-                            },
-                        ))
-                    }
-                    Err(reason) => Ok(self.cpu_fallback_partitioned(
-                        trace,
-                        interval,
-                        is_until,
-                        Some(num_segments),
-                        reason,
-                    )),
+                    self.backend.launch_segmented_since_timed(batch, *iv_gpu)
                 }
-            }
-            Err(MarshalError::Input(err)) => Err(err),
-            Err(MarshalError::Fallback(reason)) => Ok(self.cpu_fallback_partitioned(
-                trace,
-                interval,
-                is_until,
-                Some(segments.len()),
-                reason,
-            )),
-        }
+            },
+            Vec::len,
+            "backend verdict length != orig_len",
+            || parallel_partitioned_temporal(trace, interval, is_until, ScanMode::MergeRank),
+        )
+    }
+
+    fn eval_helly_windows_inner(
+        &self,
+        seg_offsets: &[usize],
+        events: &[HellyEventInput],
+        queries: &[HellyWindowQuery],
+    ) -> Result<(Vec<(bool, bool)>, HellyProfileBreakdown), CudaInputError> {
+        let t0 = std::time::Instant::now();
+        validate_helly_inputs(seg_offsets, events, queries)?;
+        let q_len = queries.len();
+        let empty_segs = seg_offsets.len().saturating_sub(1);
+        self.dispatch_profiled(
+            t0,
+            events.len(),
+            q_len,
+            empty_segs,
+            None,
+            || {
+                let batch = marshal_helly_batch(seg_offsets, events, queries)?;
+                let segs = batch.seg_offsets().len().saturating_sub(1);
+                Ok((batch, segs))
+            },
+            |batch| self.backend.launch_helly_queries_timed(batch),
+            Vec::len,
+            "helly query output length mismatch",
+            || eval_helly_queries_exact_unchecked(events, queries),
+        )
     }
 
     pub fn eval_helly_windows(
@@ -1013,137 +1054,22 @@ impl<B: GpuTemporalBackend> AdaptiveDispatcher<B> {
         events: &[HellyEventInput],
         queries: &[HellyWindowQuery],
     ) -> Result<(Vec<(bool, bool)>, DispatchStats), CudaInputError> {
-        let q_len = queries.len();
-        if !self.backend.is_hardware_available() {
-            let exact = eval_helly_queries_exact(seg_offsets, events, queries)?;
-            return Ok((
-                exact,
-                DispatchStats {
-                    target: ExecutionTarget::CpuFallback(CudaFallbackReason::HardwareUnavailable),
-                    trace_len: events.len(),
-                    num_segments: None,
-                    phase_timings: None,
-                },
-            ));
-        }
-        if q_len == 0 {
-            crate::helly::validate_helly_inputs(seg_offsets, events, queries)?;
-            return Ok((
-                Vec::new(),
-                DispatchStats {
-                    target: self.backend.execution_target(),
-                    trace_len: events.len(),
-                    num_segments: Some(seg_offsets.len().saturating_sub(1)),
-                    phase_timings: None,
-                },
-            ));
-        }
-        if q_len < self.min_batch_threshold {
-            let exact = eval_helly_queries_exact(seg_offsets, events, queries)?;
-            return Ok((
-                exact,
-                DispatchStats {
-                    target: ExecutionTarget::CpuFallback(CudaFallbackReason::BelowGpuThreshold),
-                    trace_len: events.len(),
-                    num_segments: None,
-                    phase_timings: None,
-                },
-            ));
-        }
-
-        match marshal_helly_batch(seg_offsets, events, queries) {
-            Ok(batch) => match self.backend.launch_helly_queries_timed(&batch) {
-                Ok((out, timings)) => {
-                    if out.len() != q_len {
-                        return Err(CudaInputError::InvalidBackendOutput(
-                            "helly query output length mismatch",
-                        ));
-                    }
-                    let target = self.backend.execution_target();
-                    let phase_timings =
-                        timings.filter(|_| matches!(target, ExecutionTarget::CudaHardware));
-                    Ok((
-                        out,
-                        DispatchStats {
-                            target,
-                            trace_len: events.len(),
-                            num_segments: Some(batch.seg_offsets().len().saturating_sub(1)),
-                            phase_timings,
-                        },
-                    ))
-                }
-                Err(reason) => {
-                    let exact = eval_helly_queries_exact(seg_offsets, events, queries)?;
-                    Ok((
-                        exact,
-                        DispatchStats {
-                            target: ExecutionTarget::CpuFallback(reason),
-                            trace_len: events.len(),
-                            num_segments: None,
-                            phase_timings: None,
-                        },
-                    ))
-                }
-            },
-            Err(MarshalError::Input(err)) => Err(err),
-            Err(MarshalError::Fallback(reason)) => {
-                let exact = eval_helly_queries_exact(seg_offsets, events, queries)?;
-                Ok((
-                    exact,
-                    DispatchStats {
-                        target: ExecutionTarget::CpuFallback(reason),
-                        trace_len: events.len(),
-                        num_segments: None,
-                        phase_timings: None,
-                    },
-                ))
-            }
-        }
+        self.eval_helly_windows_inner(seg_offsets, events, queries)
+            .map(|(out, b)| (out, b.stats))
     }
 
-    fn cpu_fallback_single(
+    /// Profiles a single end-to-end Helly window evaluation using monotonic `Instant`
+    /// checkpoints `t0 -> t1 -> t2 -> t3` so `marshal_ns + ffi_ns + unpack_ns == total_ns`
+    /// within the same invocation.
+    pub fn eval_helly_windows_profiled(
         &self,
-        ts: &[ExactRat],
-        theta: &[bool],
-        eta: &[bool],
-        interval: &Interval,
-        is_until: bool,
-        reason: CudaFallbackReason,
-    ) -> (Vec<bool>, DispatchStats) {
-        let verdicts = if is_until {
-            parallel_until_with_mode(ts, theta, eta, interval, ScanMode::MergeRank)
-        } else {
-            parallel_since_with_mode(ts, theta, eta, interval, ScanMode::MergeRank)
-        };
-        (
-            verdicts,
-            DispatchStats {
-                target: ExecutionTarget::CpuFallback(reason),
-                trace_len: ts.len(),
-                num_segments: None,
-                phase_timings: None,
-            },
-        )
-    }
-
-    fn cpu_fallback_partitioned(
-        &self,
-        trace: &PartitionedTrace,
-        interval: &Interval,
-        is_until: bool,
-        num_segments: Option<usize>,
-        reason: CudaFallbackReason,
-    ) -> (Vec<bool>, DispatchStats) {
-        let verdicts = parallel_partitioned_temporal(trace, interval, is_until, ScanMode::MergeRank);
-        (
-            verdicts,
-            DispatchStats {
-                target: ExecutionTarget::CpuFallback(reason),
-                trace_len: trace.ts.len(),
-                num_segments,
-                phase_timings: None,
-            },
-        )
+        seg_offsets: &[usize],
+        events: &[HellyEventInput],
+        queries: &[HellyWindowQuery],
+    ) -> Result<(Vec<bool>, HellyProfileBreakdown), String> {
+        self.eval_helly_windows_inner(seg_offsets, events, queries)
+            .map(|(out, b)| (out.into_iter().map(|(sat, _)| sat).collect(), b))
+            .map_err(|e| format!("{e:?}"))
     }
 }
 
@@ -1459,154 +1385,6 @@ pub struct HellyProfileBreakdown {
     pub stats: DispatchStats,
 }
 
-fn build_helly_profile_breakdown(
-    t0: std::time::Instant,
-    t1: std::time::Instant,
-    t2: std::time::Instant,
-    t3: std::time::Instant,
-    stats: DispatchStats,
-) -> HellyProfileBreakdown {
-    let marshal_ns = t1.saturating_duration_since(t0).as_nanos();
-    let ffi_ns = t2.saturating_duration_since(t1).as_nanos();
-    let unpack_ns = t3.saturating_duration_since(t2).as_nanos();
-    let total_ns = marshal_ns
-        .saturating_add(ffi_ns)
-        .saturating_add(unpack_ns);
-    HellyProfileBreakdown {
-        marshal_ns,
-        ffi_ns,
-        unpack_ns,
-        total_ns,
-        stats,
-    }
-}
-
-impl<B: GpuTemporalBackend> AdaptiveDispatcher<B> {
-    /// Profiles a single end-to-end Helly window evaluation using monotonic `Instant`
-    /// checkpoints `t0 -> t1 -> t2 -> t3` so `marshal_ns + ffi_ns + unpack_ns == total_ns`
-    /// within the same invocation.
-    pub fn eval_helly_windows_profiled(
-        &self,
-        seg_offsets: &[usize],
-        events: &[HellyEventInput],
-        queries: &[HellyWindowQuery],
-    ) -> Result<(Vec<bool>, HellyProfileBreakdown), String> {
-        let t0 = std::time::Instant::now();
-        let q_len = queries.len();
-
-        if !self.backend.is_hardware_available() {
-            let t1 = std::time::Instant::now();
-            let exact = eval_helly_queries_exact(seg_offsets, events, queries)
-                .map_err(|e| format!("{e:?}"))?;
-            let t2 = std::time::Instant::now();
-            let verdicts: Vec<bool> = exact.into_iter().map(|(sat, _)| sat).collect();
-            let stats = DispatchStats {
-                target: ExecutionTarget::CpuFallback(CudaFallbackReason::HardwareUnavailable),
-                trace_len: events.len(),
-                num_segments: None,
-                phase_timings: None,
-            };
-            let t3 = std::time::Instant::now();
-            return Ok((verdicts, build_helly_profile_breakdown(t0, t1, t2, t3, stats)));
-        }
-
-        if q_len == 0 {
-            crate::helly::validate_helly_inputs(seg_offsets, events, queries)
-                .map_err(|e| format!("{e:?}"))?;
-            let t1 = std::time::Instant::now();
-            let t2 = t1;
-            let stats = DispatchStats {
-                target: self.backend.execution_target(),
-                trace_len: events.len(),
-                num_segments: Some(seg_offsets.len().saturating_sub(1)),
-                phase_timings: None,
-            };
-            let t3 = std::time::Instant::now();
-            return Ok((
-                Vec::new(),
-                build_helly_profile_breakdown(t0, t1, t2, t3, stats),
-            ));
-        }
-
-        if q_len < self.min_batch_threshold {
-            let t1 = std::time::Instant::now();
-            let exact = eval_helly_queries_exact(seg_offsets, events, queries)
-                .map_err(|e| format!("{e:?}"))?;
-            let t2 = std::time::Instant::now();
-            let verdicts: Vec<bool> = exact.into_iter().map(|(sat, _)| sat).collect();
-            let stats = DispatchStats {
-                target: ExecutionTarget::CpuFallback(CudaFallbackReason::BelowGpuThreshold),
-                trace_len: events.len(),
-                num_segments: None,
-                phase_timings: None,
-            };
-            let t3 = std::time::Instant::now();
-            return Ok((verdicts, build_helly_profile_breakdown(t0, t1, t2, t3, stats)));
-        }
-
-        match marshal_helly_batch(seg_offsets, events, queries) {
-            Ok(batch) => {
-                let t1 = std::time::Instant::now();
-                match self.backend.launch_helly_queries_timed(&batch) {
-                    Ok((out, timings)) => {
-                        let t2 = std::time::Instant::now();
-                        if out.len() != q_len {
-                            return Err(format!(
-                                "{:?}",
-                                CudaInputError::InvalidBackendOutput(
-                                    "helly query output length mismatch"
-                                )
-                            ));
-                        }
-                        let target = self.backend.execution_target();
-                        let phase_timings =
-                            timings.filter(|_| matches!(target, ExecutionTarget::CudaHardware));
-                        let verdicts: Vec<bool> = out.into_iter().map(|(sat, _)| sat).collect();
-                        let stats = DispatchStats {
-                            target,
-                            trace_len: events.len(),
-                            num_segments: Some(batch.seg_offsets().len().saturating_sub(1)),
-                            phase_timings,
-                        };
-                        let t3 = std::time::Instant::now();
-                        Ok((verdicts, build_helly_profile_breakdown(t0, t1, t2, t3, stats)))
-                    }
-                    Err(reason) => {
-                        let exact = eval_helly_queries_exact(seg_offsets, events, queries)
-                            .map_err(|e| format!("{e:?}"))?;
-                        let t2 = std::time::Instant::now();
-                        let verdicts: Vec<bool> = exact.into_iter().map(|(sat, _)| sat).collect();
-                        let stats = DispatchStats {
-                            target: ExecutionTarget::CpuFallback(reason),
-                            trace_len: events.len(),
-                            num_segments: None,
-                            phase_timings: None,
-                        };
-                        let t3 = std::time::Instant::now();
-                        Ok((verdicts, build_helly_profile_breakdown(t0, t1, t2, t3, stats)))
-                    }
-                }
-            }
-            Err(MarshalError::Input(err)) => Err(format!("{err:?}")),
-            Err(MarshalError::Fallback(reason)) => {
-                let t1 = std::time::Instant::now();
-                let exact = eval_helly_queries_exact(seg_offsets, events, queries)
-                    .map_err(|e| format!("{e:?}"))?;
-                let t2 = std::time::Instant::now();
-                let verdicts: Vec<bool> = exact.into_iter().map(|(sat, _)| sat).collect();
-                let stats = DispatchStats {
-                    target: ExecutionTarget::CpuFallback(reason),
-                    trace_len: events.len(),
-                    num_segments: None,
-                    phase_timings: None,
-                };
-                let t3 = std::time::Instant::now();
-                Ok((verdicts, build_helly_profile_breakdown(t0, t1, t2, t3, stats)))
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod profiled_helly_tests {
     use super::*;
@@ -1731,356 +1509,35 @@ pub struct SingleTraceProfileBreakdown {
     pub stats: DispatchStats,
 }
 
-fn phase_ns_from_checkpoints(
-    t0: std::time::Instant,
-    t1: std::time::Instant,
-    t2: std::time::Instant,
-    t3: std::time::Instant,
-) -> (u128, u128, u128, u128) {
-    let marshal_ns = t1.saturating_duration_since(t0).as_nanos();
-    let ffi_ns = t2.saturating_duration_since(t1).as_nanos();
-    let unpack_ns = t3.saturating_duration_since(t2).as_nanos();
-    let total_ns = marshal_ns
-        .saturating_add(ffi_ns)
-        .saturating_add(unpack_ns);
-    (marshal_ns, ffi_ns, unpack_ns, total_ns)
-}
-
-fn build_partitioned_profile_breakdown(
-    t0: std::time::Instant,
-    t1: std::time::Instant,
-    t2: std::time::Instant,
-    t3: std::time::Instant,
-    stats: DispatchStats,
-) -> PartitionedProfileBreakdown {
-    let (marshal_ns, ffi_ns, unpack_ns, total_ns) = phase_ns_from_checkpoints(t0, t1, t2, t3);
-    PartitionedProfileBreakdown {
-        marshal_ns,
-        ffi_ns,
-        unpack_ns,
-        total_ns,
-        stats,
-    }
-}
-
-fn build_single_trace_profile_breakdown(
-    t0: std::time::Instant,
-    t1: std::time::Instant,
-    t2: std::time::Instant,
-    t3: std::time::Instant,
-    stats: DispatchStats,
-) -> SingleTraceProfileBreakdown {
-    let (marshal_ns, ffi_ns, unpack_ns, total_ns) = phase_ns_from_checkpoints(t0, t1, t2, t3);
-    SingleTraceProfileBreakdown {
-        marshal_ns,
-        ffi_ns,
-        unpack_ns,
-        total_ns,
-        stats,
-    }
-}
-
-impl<B: GpuTemporalBackend> AdaptiveDispatcher<B> {
-    fn run_cpu_single_scan(
-        ts: &[ExactRat],
-        theta: &[bool],
-        eta: &[bool],
-        interval: &Interval,
-        is_until: bool,
-    ) -> Vec<bool> {
-        if is_until {
-            parallel_until_with_mode(ts, theta, eta, interval, ScanMode::MergeRank)
-        } else {
-            parallel_since_with_mode(ts, theta, eta, interval, ScanMode::MergeRank)
-        }
-    }
-
-    /// Profiles a single end-to-end unpartitioned temporal evaluation using monotonic
-    /// `Instant` checkpoints `t0 -> t1 -> t2 -> t3` so `marshal_ns + ffi_ns + unpack_ns == total_ns`
-    /// within the same invocation (both hardware/sim launch and fallback branches).
-    pub fn eval_single_temporal_profiled(
-        &self,
-        ts: &[ExactRat],
-        theta: &[bool],
-        eta: &[bool],
-        interval: &Interval,
-        is_until: bool,
-    ) -> Result<(Vec<bool>, SingleTraceProfileBreakdown), CudaInputError> {
-        let t0 = std::time::Instant::now();
-        validate_single_trace_inputs(ts, theta, eta, interval)?;
-        let n = ts.len();
-
-        if !self.backend.is_hardware_available() {
-            let t1 = std::time::Instant::now();
-            let verdicts = Self::run_cpu_single_scan(ts, theta, eta, interval, is_until);
-            let t2 = std::time::Instant::now();
-            let stats = DispatchStats {
-                target: ExecutionTarget::CpuFallback(CudaFallbackReason::HardwareUnavailable),
-                trace_len: n,
-                num_segments: None,
-                phase_timings: None,
-            };
-            let t3 = std::time::Instant::now();
-            return Ok((
-                verdicts,
-                build_single_trace_profile_breakdown(t0, t1, t2, t3, stats),
-            ));
-        }
-
-        if n == 0 {
-            let t1 = std::time::Instant::now();
-            let t2 = t1;
-            let stats = DispatchStats {
-                target: self.backend.execution_target(),
-                trace_len: 0,
-                num_segments: Some(0),
-                phase_timings: None,
-            };
-            let t3 = std::time::Instant::now();
-            return Ok((
-                Vec::new(),
-                build_single_trace_profile_breakdown(t0, t1, t2, t3, stats),
-            ));
-        }
-
-        if n < self.min_batch_threshold {
-            let t1 = std::time::Instant::now();
-            let verdicts = Self::run_cpu_single_scan(ts, theta, eta, interval, is_until);
-            let t2 = std::time::Instant::now();
-            let stats = DispatchStats {
-                target: ExecutionTarget::CpuFallback(CudaFallbackReason::BelowGpuThreshold),
-                trace_len: n,
-                num_segments: None,
-                phase_timings: None,
-            };
-            let t3 = std::time::Instant::now();
-            return Ok((
-                verdicts,
-                build_single_trace_profile_breakdown(t0, t1, t2, t3, stats),
-            ));
-        }
-
-        match marshal_single_trace(ts, theta, eta, interval) {
-            Ok((batch, iv_gpu)) => {
-                let num_segments = batch.num_segments();
-                let t1 = std::time::Instant::now();
-                let res = if is_until {
-                    self.backend.launch_segmented_until_timed(&batch, iv_gpu)
-                } else {
-                    self.backend.launch_segmented_since_timed(&batch, iv_gpu)
-                };
-                match res {
-                    Ok((verdicts, timings)) => {
-                        let t2 = std::time::Instant::now();
-                        if verdicts.len() != n {
-                            return Err(CudaInputError::InvalidBackendOutput(
-                                "backend verdict length != orig_len",
-                            ));
-                        }
-                        let target = self.backend.execution_target();
-                        let phase_timings =
-                            timings.filter(|_| matches!(target, ExecutionTarget::CudaHardware));
-                        let stats = DispatchStats {
-                            target,
-                            trace_len: n,
-                            num_segments: Some(num_segments),
-                            phase_timings,
-                        };
-                        let t3 = std::time::Instant::now();
-                        Ok((
-                            verdicts,
-                            build_single_trace_profile_breakdown(t0, t1, t2, t3, stats),
-                        ))
-                    }
-                    Err(reason) => {
-                        let verdicts = Self::run_cpu_single_scan(ts, theta, eta, interval, is_until);
-                        let t2 = std::time::Instant::now();
-                        let stats = DispatchStats {
-                            target: ExecutionTarget::CpuFallback(reason),
-                            trace_len: n,
-                            num_segments: None,
-                            phase_timings: None,
-                        };
-                        let t3 = std::time::Instant::now();
-                        Ok((
-                            verdicts,
-                            build_single_trace_profile_breakdown(t0, t1, t2, t3, stats),
-                        ))
+macro_rules! impl_profile_breakdown {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            impl ProfileBreakdownBuilder for $ty {
+                fn from_phases(
+                    marshal_ns: u128,
+                    ffi_ns: u128,
+                    unpack_ns: u128,
+                    total_ns: u128,
+                    stats: DispatchStats,
+                ) -> Self {
+                    Self {
+                        marshal_ns,
+                        ffi_ns,
+                        unpack_ns,
+                        total_ns,
+                        stats,
                     }
                 }
             }
-            Err(MarshalError::Input(e)) => Err(e),
-            Err(MarshalError::Fallback(reason)) => {
-                let t1 = std::time::Instant::now();
-                let verdicts = Self::run_cpu_single_scan(ts, theta, eta, interval, is_until);
-                let t2 = std::time::Instant::now();
-                let stats = DispatchStats {
-                    target: ExecutionTarget::CpuFallback(reason),
-                    trace_len: n,
-                    num_segments: None,
-                    phase_timings: None,
-                };
-                let t3 = std::time::Instant::now();
-                Ok((
-                    verdicts,
-                    build_single_trace_profile_breakdown(t0, t1, t2, t3, stats),
-                ))
-            }
-        }
-    }
-
-    /// Profiles a single end-to-end key-partitioned CSR temporal evaluation using monotonic
-    /// `Instant` checkpoints `t0 -> t1 -> t2 -> t3` so `marshal_ns + ffi_ns + unpack_ns == total_ns`
-    /// within the same invocation (both hardware/sim launch and fallback branches).
-    pub fn eval_partitioned_profiled(
-        &self,
-        trace: &PartitionedTrace,
-        interval: &Interval,
-        is_until: bool,
-    ) -> Result<(Vec<bool>, PartitionedProfileBreakdown), CudaInputError> {
-        let t0 = std::time::Instant::now();
-        let segments = validate_partitioned_trace_inputs(
-            &trace.keys,
-            &trace.ts,
-            &trace.theta,
-            &trace.eta,
-            interval,
-        )?;
-        let n = trace.ts.len();
-
-        if !self.backend.is_hardware_available() {
-            let t1 = std::time::Instant::now();
-            let verdicts =
-                parallel_partitioned_temporal(trace, interval, is_until, ScanMode::MergeRank);
-            let t2 = std::time::Instant::now();
-            let stats = DispatchStats {
-                target: ExecutionTarget::CpuFallback(CudaFallbackReason::HardwareUnavailable),
-                trace_len: n,
-                num_segments: Some(segments.len()),
-                phase_timings: None,
-            };
-            let t3 = std::time::Instant::now();
-            return Ok((
-                verdicts,
-                build_partitioned_profile_breakdown(t0, t1, t2, t3, stats),
-            ));
-        }
-
-        if n == 0 {
-            let t1 = std::time::Instant::now();
-            let t2 = t1;
-            let stats = DispatchStats {
-                target: self.backend.execution_target(),
-                trace_len: 0,
-                num_segments: Some(0),
-                phase_timings: None,
-            };
-            let t3 = std::time::Instant::now();
-            return Ok((
-                Vec::new(),
-                build_partitioned_profile_breakdown(t0, t1, t2, t3, stats),
-            ));
-        }
-
-        if n < self.min_batch_threshold {
-            let t1 = std::time::Instant::now();
-            let verdicts =
-                parallel_partitioned_temporal(trace, interval, is_until, ScanMode::MergeRank);
-            let t2 = std::time::Instant::now();
-            let stats = DispatchStats {
-                target: ExecutionTarget::CpuFallback(CudaFallbackReason::BelowGpuThreshold),
-                trace_len: n,
-                num_segments: Some(segments.len()),
-                phase_timings: None,
-            };
-            let t3 = std::time::Instant::now();
-            return Ok((
-                verdicts,
-                build_partitioned_profile_breakdown(t0, t1, t2, t3, stats),
-            ));
-        }
-
-        match marshal_partitioned_trace(
-            &trace.keys,
-            &trace.ts,
-            &trace.theta,
-            &trace.eta,
-            interval,
-        ) {
-            Ok((batch, iv_gpu)) => {
-                let num_segments = batch.num_segments();
-                let t1 = std::time::Instant::now();
-                let res = if is_until {
-                    self.backend.launch_segmented_until_timed(&batch, iv_gpu)
-                } else {
-                    self.backend.launch_segmented_since_timed(&batch, iv_gpu)
-                };
-                match res {
-                    Ok((verdicts, timings)) => {
-                        let t2 = std::time::Instant::now();
-                        if verdicts.len() != n {
-                            return Err(CudaInputError::InvalidBackendOutput(
-                                "backend verdict length != orig_len",
-                            ));
-                        }
-                        let target = self.backend.execution_target();
-                        let phase_timings =
-                            timings.filter(|_| matches!(target, ExecutionTarget::CudaHardware));
-                        let stats = DispatchStats {
-                            target,
-                            trace_len: n,
-                            num_segments: Some(num_segments),
-                            phase_timings,
-                        };
-                        let t3 = std::time::Instant::now();
-                        Ok((
-                            verdicts,
-                            build_partitioned_profile_breakdown(t0, t1, t2, t3, stats),
-                        ))
-                    }
-                    Err(reason) => {
-                        let verdicts = parallel_partitioned_temporal(
-                            trace,
-                            interval,
-                            is_until,
-                            ScanMode::MergeRank,
-                        );
-                        let t2 = std::time::Instant::now();
-                        let stats = DispatchStats {
-                            target: ExecutionTarget::CpuFallback(reason),
-                            trace_len: n,
-                            num_segments: Some(num_segments),
-                            phase_timings: None,
-                        };
-                        let t3 = std::time::Instant::now();
-                        Ok((
-                            verdicts,
-                            build_partitioned_profile_breakdown(t0, t1, t2, t3, stats),
-                        ))
-                    }
-                }
-            }
-            Err(MarshalError::Input(e)) => Err(e),
-            Err(MarshalError::Fallback(reason)) => {
-                let t1 = std::time::Instant::now();
-                let verdicts =
-                    parallel_partitioned_temporal(trace, interval, is_until, ScanMode::MergeRank);
-                let t2 = std::time::Instant::now();
-                let stats = DispatchStats {
-                    target: ExecutionTarget::CpuFallback(reason),
-                    trace_len: n,
-                    num_segments: Some(segments.len()),
-                    phase_timings: None,
-                };
-                let t3 = std::time::Instant::now();
-                Ok((
-                    verdicts,
-                    build_partitioned_profile_breakdown(t0, t1, t2, t3, stats),
-                ))
-            }
-        }
-    }
+        )+
+    };
 }
+
+impl_profile_breakdown!(
+    HellyProfileBreakdown,
+    PartitionedProfileBreakdown,
+    SingleTraceProfileBreakdown,
+);
 
 #[cfg(test)]
 mod profiled_single_and_partitioned_tests {

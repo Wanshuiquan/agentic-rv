@@ -39,16 +39,124 @@ pub enum OnlineLiaClass {
 }
 
 // ============================================================================
-// Shared Structural Predicates
+// Shared Structural Predicates & Unified HellyDomain Trait
 // ============================================================================
 
-fn poly_mentions_var(p: &Poly, target: VarId) -> bool {
+#[derive(Default)]
+struct AstFeatures {
+    has_tp: bool,
+    has_rel: bool,
+    has_ex_adom: bool,
+    has_ex_target: bool,
+    has_temporal: bool,
+    all_affine: bool,
+}
+
+enum FormulaView<'a, F, A> {
+    Atom(&'a A),
+    Rel { rel: &'a str, args: &'a [VarId] },
+    Tp(VarId),
+    Neg(&'a F),
+    Conj(&'a F, &'a F),
+    Disj(&'a F, &'a F),
+    ExAdom(&'a F),
+    ExTarget(&'a F),
+    Prev(&'a Interval, &'a F),
+    Once(&'a Interval, &'a F),
+    Since(&'a Interval, &'a F, &'a F),
+    FutureUnary(&'a F),
+    FutureBinary(&'a F, &'a F),
+}
+
+enum AffineView<'a, E, V> {
+    Const(&'a V),
+    Var(VarId),
+    Add(&'a E, &'a E),
+    Sub(&'a E, &'a E),
+    Smul(&'a V, &'a E),
+}
+
+enum TargetFreeAtomEval {
+    NonAffine,
+    ShortEnv,
+    Bool(bool),
+}
+
+trait HellyEvalAcc {
+    fn guard_ok(&self) -> bool;
+    fn and_guard_ok(&mut self, ok: bool);
+    fn multi_excl(&self) -> bool;
+    fn set_multi_excl(&mut self);
+}
+
+trait HellyDomain: Sized {
+    type Formula: Clone + 'static;
+    type Atom: 'static;
+    type Snap;
+    type Val: Clone + 'static;
+    type AffineExpr: 'static;
+    type Acc: HellyEvalAcc;
+    type MonitorSpec;
+    type ExtractState: Default;
+
+    fn view(f: &Self::Formula) -> FormulaView<'_, Self::Formula, Self::Atom>;
+    fn atom_is_affine(a: &Self::Atom) -> bool;
+    fn atom_mentions_var(a: &Self::Atom, target: VarId) -> bool;
+    fn atom_mentions_any_below(a: &Self::Atom, bound: VarId) -> bool;
+    fn classify_atom_target(
+        a: &Self::Atom,
+        target: VarId,
+        negated: bool,
+        allow_ne: bool,
+    ) -> Option<BoundDir>;
+
+    fn affine_view(e: &Self::AffineExpr) -> AffineView<'_, Self::AffineExpr, Self::Val>;
+    fn val_zero() -> Self::Val;
+    fn val_one() -> Self::Val;
+    fn val_add(a: &Self::Val, b: &Self::Val) -> Self::Val;
+    fn val_mul(a: &Self::Val, b: &Self::Val) -> Self::Val;
+    fn val_neg(a: &Self::Val) -> Self::Val;
+    fn val_eq(a: &Self::Val, b: &Self::Val) -> bool;
+
+    fn snap_holds(snap: &Self::Snap, rel: &str, tuple: &[Self::Val]) -> bool;
+    fn snap_tuples_for<'a>(snap: &'a Self::Snap, rel: &str) -> &'a [Vec<Self::Val>];
+
+    fn try_absorb_static_factor(
+        factor: &Self::Formula,
+        state: &mut Self::ExtractState,
+    ) -> Option<bool>;
+    fn build_monitor_spec(
+        window: ExactRat,
+        state: Self::ExtractState,
+        static_factors: Vec<Self::Formula>,
+        once_bodies: Vec<Self::Formula>,
+    ) -> Option<Self::MonitorSpec>;
+
+    fn eval_target_free_atom(
+        a: &Self::Atom,
+        stack: &[Option<Self::Val>],
+        env: &[Self::Val],
+    ) -> TargetFreeAtomEval;
+
+    fn eval_helly_atom(
+        a: &Self::Atom,
+        negated: bool,
+        stack: &[Option<Self::Val>],
+        env: &[Self::Val],
+        acc: &mut Self::Acc,
+    ) -> Option<()>;
+}
+
+enum LraDomain {}
+enum LiaDomain {}
+
+fn poly_mentions_any(p: &Poly, pred: impl Fn(VarId) -> bool) -> bool {
     let mut stack = vec![p];
     while let Some(node) = stack.pop() {
         match node {
             Poly::Const(_) => {}
             Poly::Var(v) => {
-                if *v == target {
+                if pred(*v) {
                     return true;
                 }
             }
@@ -61,17 +169,17 @@ fn poly_mentions_var(p: &Poly, target: VarId) -> bool {
     false
 }
 
-fn poly_mentions_any_below(p: &Poly, bound: VarId) -> bool {
+fn int_poly_mentions_any(p: &IntPoly, pred: impl Fn(VarId) -> bool) -> bool {
     let mut stack = vec![p];
     while let Some(node) = stack.pop() {
         match node {
-            Poly::Const(_) => {}
-            Poly::Var(v) => {
-                if *v < bound {
+            IntPoly::Const(_) => {}
+            IntPoly::Var(v) => {
+                if pred(*v) {
                     return true;
                 }
             }
-            Poly::Add(a, b) | Poly::Sub(a, b) | Poly::Mul(a, b) => {
+            IntPoly::Add(a, b) | IntPoly::Sub(a, b) | IntPoly::Mul(a, b) => {
                 stack.push(b);
                 stack.push(a);
             }
@@ -80,38 +188,97 @@ fn poly_mentions_any_below(p: &Poly, bound: VarId) -> bool {
     false
 }
 
-fn core_mentions_var(f: &CoreFormula, target: VarId) -> bool {
+fn int_atom_mentions_any(a: &IntArithAtom, pred: impl Fn(VarId) -> bool) -> bool {
+    match a {
+        IntArithAtom::Cmp { lhs, rhs, .. } => {
+            int_poly_mentions_any(lhs, &pred) || int_poly_mentions_any(rhs, pred)
+        }
+        IntArithAtom::Congr { expr, .. } => int_poly_mentions_any(expr, pred),
+    }
+}
+
+fn scan_features<D: HellyDomain>(f: &D::Formula) -> AstFeatures {
+    let mut feat = AstFeatures {
+        all_affine: true,
+        ..AstFeatures::default()
+    };
+    let mut stack = vec![f];
+    while let Some(node) = stack.pop() {
+        match D::view(node) {
+            FormulaView::Atom(a) => {
+                if !D::atom_is_affine(a) {
+                    feat.all_affine = false;
+                }
+            }
+            FormulaView::Rel { .. } => feat.has_rel = true,
+            FormulaView::Tp(_) => feat.has_tp = true,
+            FormulaView::Neg(p) => stack.push(p),
+            FormulaView::Conj(p, q) | FormulaView::Disj(p, q) => {
+                stack.push(q);
+                stack.push(p);
+            }
+            FormulaView::ExAdom(p) => {
+                feat.has_ex_adom = true;
+                stack.push(p);
+            }
+            FormulaView::ExTarget(p) => {
+                feat.has_ex_target = true;
+                stack.push(p);
+            }
+            FormulaView::Prev(_, p) | FormulaView::Once(_, p) | FormulaView::FutureUnary(p) => {
+                feat.has_temporal = true;
+                stack.push(p);
+            }
+            FormulaView::Since(_, p, q) | FormulaView::FutureBinary(p, q) => {
+                feat.has_temporal = true;
+                stack.push(q);
+                stack.push(p);
+            }
+        }
+        if feat.has_tp
+            && feat.has_rel
+            && feat.has_ex_adom
+            && feat.has_ex_target
+            && feat.has_temporal
+            && !feat.all_affine
+        {
+            break;
+        }
+    }
+    feat
+}
+
+fn mentions_var<D: HellyDomain>(f: &D::Formula, target: VarId) -> bool {
     let mut stack = vec![(f, target)];
     while let Some((node, cur_target)) = stack.pop() {
-        match node {
-            CoreFormula::Atom(a) => {
-                if poly_mentions_var(&a.lhs, cur_target) || poly_mentions_var(&a.rhs, cur_target) {
+        match D::view(node) {
+            FormulaView::Atom(a) => {
+                if D::atom_mentions_var(a, cur_target) {
                     return true;
                 }
             }
-            CoreFormula::Rel { args, .. } => {
+            FormulaView::Rel { args, .. } => {
                 if args.contains(&cur_target) {
                     return true;
                 }
             }
-            CoreFormula::Tp(v) => {
-                if *v == cur_target {
+            FormulaView::Tp(v) => {
+                if v == cur_target {
                     return true;
                 }
             }
-            CoreFormula::Neg(p)
-            | CoreFormula::Prev(_, p)
-            | CoreFormula::Once(_, p)
-            | CoreFormula::Next(_, p)
-            | CoreFormula::Eventually(_, p) => stack.push((p, cur_target)),
-            CoreFormula::Conj(p, q)
-            | CoreFormula::Disj(p, q)
-            | CoreFormula::Since(_, p, q)
-            | CoreFormula::Until(_, p, q) => {
+            FormulaView::Neg(p)
+            | FormulaView::Prev(_, p)
+            | FormulaView::Once(_, p)
+            | FormulaView::FutureUnary(p) => stack.push((p, cur_target)),
+            FormulaView::Conj(p, q)
+            | FormulaView::Disj(p, q)
+            | FormulaView::Since(_, p, q)
+            | FormulaView::FutureBinary(p, q) => {
                 stack.push((q, cur_target));
                 stack.push((p, cur_target));
             }
-            CoreFormula::ExAdom(p) | CoreFormula::ExR(p) => {
+            FormulaView::ExAdom(p) | FormulaView::ExTarget(p) => {
                 if let Some(next_target) = cur_target.checked_add(1) {
                     stack.push((p, next_target));
                 }
@@ -121,189 +288,43 @@ fn core_mentions_var(f: &CoreFormula, target: VarId) -> bool {
     false
 }
 
-fn core_has_tp(f: &CoreFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            CoreFormula::Atom(_) | CoreFormula::Rel { .. } => {}
-            CoreFormula::Tp(_) => return true,
-            CoreFormula::Neg(p)
-            | CoreFormula::Prev(_, p)
-            | CoreFormula::Once(_, p)
-            | CoreFormula::Next(_, p)
-            | CoreFormula::Eventually(_, p)
-            | CoreFormula::ExAdom(p)
-            | CoreFormula::ExR(p) => stack.push(p),
-            CoreFormula::Conj(p, q)
-            | CoreFormula::Disj(p, q)
-            | CoreFormula::Since(_, p, q)
-            | CoreFormula::Until(_, p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-        }
-    }
-    false
-}
-
-fn core_has_rel(f: &CoreFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            CoreFormula::Atom(_) | CoreFormula::Tp(_) => {}
-            CoreFormula::Rel { .. } => return true,
-            CoreFormula::Neg(p)
-            | CoreFormula::Prev(_, p)
-            | CoreFormula::Once(_, p)
-            | CoreFormula::Next(_, p)
-            | CoreFormula::Eventually(_, p)
-            | CoreFormula::ExAdom(p)
-            | CoreFormula::ExR(p) => stack.push(p),
-            CoreFormula::Conj(p, q)
-            | CoreFormula::Disj(p, q)
-            | CoreFormula::Since(_, p, q)
-            | CoreFormula::Until(_, p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-        }
-    }
-    false
-}
-
-fn core_has_ex_adom(f: &CoreFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            CoreFormula::Atom(_) | CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {}
-            CoreFormula::ExAdom(_) => return true,
-            CoreFormula::Neg(p)
-            | CoreFormula::Prev(_, p)
-            | CoreFormula::Once(_, p)
-            | CoreFormula::Next(_, p)
-            | CoreFormula::Eventually(_, p)
-            | CoreFormula::ExR(p) => stack.push(p),
-            CoreFormula::Conj(p, q)
-            | CoreFormula::Disj(p, q)
-            | CoreFormula::Since(_, p, q)
-            | CoreFormula::Until(_, p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-        }
-    }
-    false
-}
-
-fn core_has_ex_r(f: &CoreFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            CoreFormula::Atom(_) | CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {}
-            CoreFormula::Neg(p)
-            | CoreFormula::Prev(_, p)
-            | CoreFormula::Once(_, p)
-            | CoreFormula::Next(_, p)
-            | CoreFormula::Eventually(_, p)
-            | CoreFormula::ExAdom(p) => stack.push(p),
-            CoreFormula::Conj(p, q)
-            | CoreFormula::Disj(p, q)
-            | CoreFormula::Since(_, p, q)
-            | CoreFormula::Until(_, p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-            CoreFormula::ExR(_) => return true,
-        }
-    }
-    false
-}
-
-fn core_has_temporal(f: &CoreFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            CoreFormula::Atom(_) | CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {}
-            CoreFormula::Neg(p) | CoreFormula::ExAdom(p) | CoreFormula::ExR(p) => stack.push(p),
-            CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-            CoreFormula::Prev(_, _)
-            | CoreFormula::Once(_, _)
-            | CoreFormula::Since(_, _, _)
-            | CoreFormula::Next(_, _)
-            | CoreFormula::Eventually(_, _)
-            | CoreFormula::Until(_, _, _) => return true,
-        }
-    }
-    false
-}
-
-fn core_all_affine(f: &CoreFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            CoreFormula::Atom(a) => {
-                if ConstAffineAtom::from_arith_atom(a).is_none() {
-                    return false;
-                }
-            }
-            CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {}
-            CoreFormula::Neg(p)
-            | CoreFormula::Prev(_, p)
-            | CoreFormula::Once(_, p)
-            | CoreFormula::Next(_, p)
-            | CoreFormula::Eventually(_, p)
-            | CoreFormula::ExAdom(p)
-            | CoreFormula::ExR(p) => stack.push(p),
-            CoreFormula::Conj(p, q)
-            | CoreFormula::Disj(p, q)
-            | CoreFormula::Since(_, p, q)
-            | CoreFormula::Until(_, p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-        }
-    }
-    true
-}
-
-/// Check that no outer `ExAdom`/`ExR` bound variable is referenced across a temporal operator.
-fn core_check_prop_past(f: &CoreFormula, bound_depth: usize, all_zero_in: &mut bool) -> bool {
+/// Check that no outer `ExAdom`/`ExR`/`ExZ` bound variable is referenced across a temporal operator.
+fn check_prop_past<D: HellyDomain>(
+    f: &D::Formula,
+    bound_depth: usize,
+    all_zero_in: &mut bool,
+) -> bool {
     let mut stack = vec![(f, bound_depth)];
     while let Some((node, depth)) = stack.pop() {
-        match node {
-            CoreFormula::Atom(a) => {
-                if ConstAffineAtom::from_arith_atom(a).is_none()
-                    || poly_mentions_any_below(&a.lhs, depth)
-                    || poly_mentions_any_below(&a.rhs, depth)
-                {
+        match D::view(node) {
+            FormulaView::Atom(a) => {
+                if !D::atom_is_affine(a) || D::atom_mentions_any_below(a, depth) {
                     return false;
                 }
             }
-            CoreFormula::Rel { args, .. } => {
+            FormulaView::Rel { args, .. } => {
                 if !args.iter().all(|&v| v >= depth) {
                     return false;
                 }
             }
-            CoreFormula::Tp(v) => {
-                if *v < depth {
+            FormulaView::Tp(v) => {
+                if v < depth {
                     return false;
                 }
             }
-            CoreFormula::Neg(p) => stack.push((p, depth)),
-            CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q) => {
+            FormulaView::Neg(p) => stack.push((p, depth)),
+            FormulaView::Conj(p, q) | FormulaView::Disj(p, q) => {
                 stack.push((q, depth));
                 stack.push((p, depth));
             }
-            CoreFormula::ExAdom(p) => {
-                if core_has_temporal(p) || !core_all_affine(p) {
+            FormulaView::ExAdom(p) => {
+                let feat = scan_features::<D>(p);
+                if feat.has_temporal || !feat.all_affine {
                     return false;
                 }
             }
-            CoreFormula::ExR(_) => return false,
-            CoreFormula::Prev(iv, p) | CoreFormula::Once(iv, p) => {
+            FormulaView::ExTarget(_) => return false,
+            FormulaView::Prev(iv, p) | FormulaView::Once(iv, p) => {
                 if depth > 0 {
                     return false;
                 }
@@ -312,7 +333,7 @@ fn core_check_prop_past(f: &CoreFormula, bound_depth: usize, all_zero_in: &mut b
                 }
                 stack.push((p, 0));
             }
-            CoreFormula::Since(iv, p, q) => {
+            FormulaView::Since(iv, p, q) => {
                 if depth > 0 {
                     return false;
                 }
@@ -322,9 +343,7 @@ fn core_check_prop_past(f: &CoreFormula, bound_depth: usize, all_zero_in: &mut b
                 stack.push((q, 0));
                 stack.push((p, 0));
             }
-            CoreFormula::Next(_, _)
-            | CoreFormula::Eventually(_, _)
-            | CoreFormula::Until(_, _, _) => return false,
+            FormulaView::FutureUnary(_) | FormulaView::FutureBinary(_, _) => return false,
         }
     }
     true
@@ -379,7 +398,7 @@ fn classify_lra_atom_target(
     if eff_op == CmpOp::Ne && !allow_ne {
         return None;
     }
-    if !poly_mentions_var(&a.lhs, target) && !poly_mentions_var(&a.rhs, target) {
+    if !poly_mentions_any(&a.lhs, |v| v == target) && !poly_mentions_any(&a.rhs, |v| v == target) {
         return ConstAffineAtom::from_arith_atom(a).map(|_| BoundDir::None);
     }
     let ca = ConstAffineAtom::from_arith_atom(a)?;
@@ -401,8 +420,7 @@ fn classify_lra_atom_target(
     })
 }
 
-fn extract_var_const_coeff(e: &crate::compiler::ConstAffineExpr, target: VarId) -> ExactRat {
-    use crate::compiler::ConstAffineExpr;
+fn extract_var_const_coeff(e: &ConstAffineExpr, target: VarId) -> ExactRat {
     let mut acc = ExactRat::zero();
     let mut stack = vec![(e, ExactRat::one())];
     while let Some((node, scale)) = stack.pop() {
@@ -429,18 +447,19 @@ fn extract_var_const_coeff(e: &crate::compiler::ConstAffineExpr, target: VarId) 
     acc
 }
 
-fn check_lra_convex_1d(
-    f: &CoreFormula,
+fn check_convex_1d<D: HellyDomain>(
+    f: &D::Formula,
     target: VarId,
     negated: bool,
     allow_ne: bool,
     allow_positive_ex_adom: bool,
 ) -> Option<BoundDir> {
-    if core_has_temporal(f) || core_has_ex_r(f) {
+    let feat = scan_features::<D>(f);
+    if feat.has_temporal || feat.has_ex_target {
         return None;
     }
-    enum Op<'a> {
-        Enter(&'a CoreFormula, VarId, bool),
+    enum Op<'a, F> {
+        Enter(&'a F, VarId, bool),
         ExitMerge,
         ExitExAdom,
     }
@@ -448,30 +467,30 @@ fn check_lra_convex_1d(
     let mut vals: Vec<BoundDir> = Vec::new();
     while let Some(op) = ops.pop() {
         match op {
-            Op::Enter(node, cur_target, cur_neg) => match node {
-                CoreFormula::Atom(a) => {
-                    vals.push(classify_lra_atom_target(a, cur_target, cur_neg, allow_ne)?);
+            Op::Enter(node, cur_target, cur_neg) => match D::view(node) {
+                FormulaView::Atom(a) => {
+                    vals.push(D::classify_atom_target(a, cur_target, cur_neg, allow_ne)?);
                 }
-                CoreFormula::Rel { args, .. } => {
+                FormulaView::Rel { args, .. } => {
                     if args.contains(&cur_target) {
                         return None;
                     }
                     vals.push(BoundDir::None);
                 }
-                CoreFormula::Tp(v) => {
-                    if *v == cur_target {
+                FormulaView::Tp(v) => {
+                    if v == cur_target {
                         return None;
                     }
                     vals.push(BoundDir::None);
                 }
-                CoreFormula::Neg(p) => {
+                FormulaView::Neg(p) => {
                     ops.push(Op::Enter(p, cur_target, !cur_neg));
                 }
-                CoreFormula::ExAdom(p) => {
+                FormulaView::ExAdom(p) => {
                     let next_target = cur_target.checked_add(1)?;
                     if cur_neg {
                         ops.push(Op::Enter(p, next_target, true));
-                    } else if !core_mentions_var(p, next_target) {
+                    } else if !mentions_var::<D>(p, next_target) {
                         vals.push(BoundDir::None);
                     } else if allow_positive_ex_adom && !allow_ne {
                         ops.push(Op::ExitExAdom);
@@ -480,14 +499,14 @@ fn check_lra_convex_1d(
                         return None;
                     }
                 }
-                CoreFormula::Conj(p, q) => {
+                FormulaView::Conj(p, q) => {
                     if !cur_neg {
                         ops.push(Op::ExitMerge);
                         ops.push(Op::Enter(q, cur_target, false));
                         ops.push(Op::Enter(p, cur_target, false));
                     } else {
-                        let m1 = core_mentions_var(p, cur_target);
-                        let m2 = core_mentions_var(q, cur_target);
+                        let m1 = mentions_var::<D>(p, cur_target);
+                        let m2 = mentions_var::<D>(q, cur_target);
                         match (m1, m2) {
                             (false, _) => ops.push(Op::Enter(q, cur_target, true)),
                             (_, false) => ops.push(Op::Enter(p, cur_target, true)),
@@ -495,14 +514,14 @@ fn check_lra_convex_1d(
                         }
                     }
                 }
-                CoreFormula::Disj(p, q) => {
+                FormulaView::Disj(p, q) => {
                     if cur_neg {
                         ops.push(Op::ExitMerge);
                         ops.push(Op::Enter(q, cur_target, true));
                         ops.push(Op::Enter(p, cur_target, true));
                     } else {
-                        let m1 = core_mentions_var(p, cur_target);
-                        let m2 = core_mentions_var(q, cur_target);
+                        let m1 = mentions_var::<D>(p, cur_target);
+                        let m2 = mentions_var::<D>(q, cur_target);
                         match (m1, m2) {
                             (false, false) => vals.push(BoundDir::None),
                             (false, true) => ops.push(Op::Enter(q, cur_target, false)),
@@ -532,21 +551,17 @@ fn check_lra_convex_1d(
     vals.pop()
 }
 
-fn collect_conj_refs<'a>(f: &'a CoreFormula, out: &mut Vec<&'a CoreFormula>) {
+fn collect_conj_refs<'a, D: HellyDomain>(f: &'a D::Formula, out: &mut Vec<&'a D::Formula>) {
     let mut stack = vec![f];
     while let Some(node) = stack.pop() {
-        match node {
-            CoreFormula::Conj(a, b) => {
+        match D::view(node) {
+            FormulaView::Conj(a, b) => {
                 stack.push(b);
                 stack.push(a);
             }
-            other => out.push(other),
+            _ => out.push(node),
         }
     }
-}
-
-fn is_lra_helly_window(body: &CoreFormula) -> bool {
-    extract_lra_helly_from_body(body).is_some()
 }
 
 /// Statically classify a `CoreFormula` into its optimal online incremental LRA execution tier.
@@ -556,12 +571,12 @@ pub fn classify_lra_online(f: &CoreFormula) -> OnlineLraClass {
     }
 
     if let CoreFormula::ExR(body) = f {
-        if is_lra_helly_window(body) {
+        if extract_helly_from_body::<LraDomain>(body, false).is_some() {
             return OnlineLraClass::LraHellyWindow;
         }
         if let CoreFormula::Since(iv, lhs, rhs) = body.as_ref() {
-            let d_lhs = check_lra_convex_1d(lhs, 0, false, false, true);
-            let d_rhs = check_lra_convex_1d(rhs, 0, false, false, true);
+            let d_lhs = check_convex_1d::<LraDomain>(lhs, 0, false, false, true);
+            let d_rhs = check_convex_1d::<LraDomain>(rhs, 0, false, false, true);
             if let (Some(dl), Some(dr)) = (d_lhs, d_rhs) {
                 let combined = dl.merge(dr);
                 if matches!(combined, BoundDir::LowerOnly | BoundDir::UpperOnly)
@@ -575,9 +590,9 @@ pub fn classify_lra_online(f: &CoreFormula) -> OnlineLraClass {
         return OnlineLraClass::GeneralFallback;
     }
 
-    if !core_has_ex_r(f) {
+    if !scan_features::<LraDomain>(f).has_ex_target {
         let mut all_zero_in = true;
-        if core_check_prop_past(f, 0, &mut all_zero_in) {
+        if check_prop_past::<LraDomain>(f, 0, &mut all_zero_in) {
             return if all_zero_in {
                 OnlineLraClass::PropSinceZeroIn
             } else {
@@ -587,410 +602,6 @@ pub fn classify_lra_online(f: &CoreFormula) -> OnlineLraClass {
     }
 
     OnlineLraClass::GeneralFallback
-}
-
-// ============================================================================
-// LIA Structural Classification (`IntFormula`)
-// ============================================================================
-
-fn int_poly_mentions_var(p: &IntPoly, target: VarId) -> bool {
-    let mut stack = vec![p];
-    while let Some(node) = stack.pop() {
-        match node {
-            IntPoly::Const(_) => {}
-            IntPoly::Var(v) => {
-                if *v == target {
-                    return true;
-                }
-            }
-            IntPoly::Add(a, b) | IntPoly::Sub(a, b) | IntPoly::Mul(a, b) => {
-                stack.push(b);
-                stack.push(a);
-            }
-        }
-    }
-    false
-}
-
-fn int_poly_mentions_any_below(p: &IntPoly, bound: VarId) -> bool {
-    let mut stack = vec![p];
-    while let Some(node) = stack.pop() {
-        match node {
-            IntPoly::Const(_) => {}
-            IntPoly::Var(v) => {
-                if *v < bound {
-                    return true;
-                }
-            }
-            IntPoly::Add(a, b) | IntPoly::Sub(a, b) | IntPoly::Mul(a, b) => {
-                stack.push(b);
-                stack.push(a);
-            }
-        }
-    }
-    false
-}
-
-fn int_atom_mentions_var(a: &IntArithAtom, target: VarId) -> bool {
-    match a {
-        IntArithAtom::Cmp { lhs, rhs, .. } => {
-            int_poly_mentions_var(lhs, target) || int_poly_mentions_var(rhs, target)
-        }
-        IntArithAtom::Congr { expr, .. } => int_poly_mentions_var(expr, target),
-    }
-}
-
-fn int_atom_mentions_any_below(a: &IntArithAtom, bound: VarId) -> bool {
-    match a {
-        IntArithAtom::Cmp { lhs, rhs, .. } => {
-            int_poly_mentions_any_below(lhs, bound) || int_poly_mentions_any_below(rhs, bound)
-        }
-        IntArithAtom::Congr { expr, .. } => int_poly_mentions_any_below(expr, bound),
-    }
-}
-
-fn int_mentions_var(f: &IntFormula, target: VarId) -> bool {
-    let mut stack = vec![(f, target)];
-    while let Some((node, cur_target)) = stack.pop() {
-        match node {
-            IntFormula::Atom(a) => {
-                if int_atom_mentions_var(a, cur_target) {
-                    return true;
-                }
-            }
-            IntFormula::Rel { args, .. } => {
-                if args.contains(&cur_target) {
-                    return true;
-                }
-            }
-            IntFormula::Tp(v) => {
-                if *v == cur_target {
-                    return true;
-                }
-            }
-            IntFormula::Neg(p)
-            | IntFormula::Prev(_, p)
-            | IntFormula::Once(_, p)
-            | IntFormula::Next(_, p)
-            | IntFormula::Eventually(_, p) => stack.push((p, cur_target)),
-            IntFormula::Conj(p, q)
-            | IntFormula::Disj(p, q)
-            | IntFormula::Since(_, p, q)
-            | IntFormula::Until(_, p, q) => {
-                stack.push((q, cur_target));
-                stack.push((p, cur_target));
-            }
-            IntFormula::ExAdom(p) | IntFormula::ExZ(p) => {
-                if let Some(next_target) = cur_target.checked_add(1) {
-                    stack.push((p, next_target));
-                }
-            }
-        }
-    }
-    false
-}
-
-fn int_has_tp(f: &IntFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            IntFormula::Atom(_) | IntFormula::Rel { .. } => {}
-            IntFormula::Tp(_) => return true,
-            IntFormula::Neg(p)
-            | IntFormula::Prev(_, p)
-            | IntFormula::Once(_, p)
-            | IntFormula::Next(_, p)
-            | IntFormula::Eventually(_, p)
-            | IntFormula::ExAdom(p)
-            | IntFormula::ExZ(p) => stack.push(p),
-            IntFormula::Conj(p, q)
-            | IntFormula::Disj(p, q)
-            | IntFormula::Since(_, p, q)
-            | IntFormula::Until(_, p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-        }
-    }
-    false
-}
-
-fn int_has_rel(f: &IntFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            IntFormula::Atom(_) | IntFormula::Tp(_) => {}
-            IntFormula::Rel { .. } => return true,
-            IntFormula::Neg(p)
-            | IntFormula::Prev(_, p)
-            | IntFormula::Once(_, p)
-            | IntFormula::Next(_, p)
-            | IntFormula::Eventually(_, p)
-            | IntFormula::ExAdom(p)
-            | IntFormula::ExZ(p) => stack.push(p),
-            IntFormula::Conj(p, q)
-            | IntFormula::Disj(p, q)
-            | IntFormula::Since(_, p, q)
-            | IntFormula::Until(_, p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-        }
-    }
-    false
-}
-
-fn int_has_ex_adom(f: &IntFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            IntFormula::Atom(_) | IntFormula::Rel { .. } | IntFormula::Tp(_) => {}
-            IntFormula::ExAdom(_) => return true,
-            IntFormula::Neg(p)
-            | IntFormula::Prev(_, p)
-            | IntFormula::Once(_, p)
-            | IntFormula::Next(_, p)
-            | IntFormula::Eventually(_, p)
-            | IntFormula::ExZ(p) => stack.push(p),
-            IntFormula::Conj(p, q)
-            | IntFormula::Disj(p, q)
-            | IntFormula::Since(_, p, q)
-            | IntFormula::Until(_, p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-        }
-    }
-    false
-}
-
-fn int_has_ex_z(f: &IntFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            IntFormula::Atom(_) | IntFormula::Rel { .. } | IntFormula::Tp(_) => {}
-            IntFormula::Neg(p)
-            | IntFormula::Prev(_, p)
-            | IntFormula::Once(_, p)
-            | IntFormula::Next(_, p)
-            | IntFormula::Eventually(_, p)
-            | IntFormula::ExAdom(p) => stack.push(p),
-            IntFormula::Conj(p, q)
-            | IntFormula::Disj(p, q)
-            | IntFormula::Since(_, p, q)
-            | IntFormula::Until(_, p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-            IntFormula::ExZ(_) => return true,
-        }
-    }
-    false
-}
-
-fn int_has_temporal(f: &IntFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            IntFormula::Atom(_) | IntFormula::Rel { .. } | IntFormula::Tp(_) => {}
-            IntFormula::Neg(p) | IntFormula::ExAdom(p) | IntFormula::ExZ(p) => stack.push(p),
-            IntFormula::Conj(p, q) | IntFormula::Disj(p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-            IntFormula::Prev(_, _)
-            | IntFormula::Once(_, _)
-            | IntFormula::Since(_, _, _)
-            | IntFormula::Next(_, _)
-            | IntFormula::Eventually(_, _)
-            | IntFormula::Until(_, _, _) => return true,
-        }
-    }
-    false
-}
-
-fn int_all_affine(f: &IntFormula) -> bool {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            IntFormula::Atom(a) => {
-                if !matches!(ConstIntAtom::from_int_atom(a), Ok(Some(_))) {
-                    return false;
-                }
-            }
-            IntFormula::Rel { .. } | IntFormula::Tp(_) => {}
-            IntFormula::Neg(p)
-            | IntFormula::Prev(_, p)
-            | IntFormula::Once(_, p)
-            | IntFormula::Next(_, p)
-            | IntFormula::Eventually(_, p)
-            | IntFormula::ExAdom(p)
-            | IntFormula::ExZ(p) => stack.push(p),
-            IntFormula::Conj(p, q)
-            | IntFormula::Disj(p, q)
-            | IntFormula::Since(_, p, q)
-            | IntFormula::Until(_, p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-        }
-    }
-    true
-}
-
-fn int_check_prop_past(f: &IntFormula, bound_depth: usize, all_zero_in: &mut bool) -> bool {
-    let mut stack = vec![(f, bound_depth)];
-    while let Some((node, depth)) = stack.pop() {
-        match node {
-            IntFormula::Atom(a) => {
-                if !matches!(ConstIntAtom::from_int_atom(a), Ok(Some(_)))
-                    || int_atom_mentions_any_below(a, depth)
-                {
-                    return false;
-                }
-            }
-            IntFormula::Rel { args, .. } => {
-                if !args.iter().all(|&v| v >= depth) {
-                    return false;
-                }
-            }
-            IntFormula::Tp(v) => {
-                if *v < depth {
-                    return false;
-                }
-            }
-            IntFormula::Neg(p) => stack.push((p, depth)),
-            IntFormula::Conj(p, q) | IntFormula::Disj(p, q) => {
-                stack.push((q, depth));
-                stack.push((p, depth));
-            }
-            IntFormula::ExAdom(p) => {
-                if int_has_temporal(p) || !int_all_affine(p) {
-                    return false;
-                }
-            }
-            IntFormula::ExZ(_) => return false,
-            IntFormula::Prev(iv, p) | IntFormula::Once(iv, p) => {
-                if depth > 0 {
-                    return false;
-                }
-                if !iv.contains(&ExactRat::zero()) {
-                    *all_zero_in = false;
-                }
-                stack.push((p, 0));
-            }
-            IntFormula::Since(iv, p, q) => {
-                if depth > 0 {
-                    return false;
-                }
-                if !iv.contains(&ExactRat::zero()) {
-                    *all_zero_in = false;
-                }
-                stack.push((q, 0));
-                stack.push((p, 0));
-            }
-            IntFormula::Next(_, _)
-            | IntFormula::Eventually(_, _)
-            | IntFormula::Until(_, _, _) => return false,
-        }
-    }
-    true
-}
-
-fn check_lia_convex_1d(f: &IntFormula, target: VarId, negated: bool) -> bool {
-    if int_has_temporal(f) || int_has_ex_z(f) {
-        return false;
-    }
-    let mut stack = vec![(f, target, negated)];
-    while let Some((node, cur_target, cur_neg)) = stack.pop() {
-        match node {
-            IntFormula::Atom(a) => {
-                let Ok(Some(ca)) = ConstIntAtom::from_int_atom(a) else {
-                    return false;
-                };
-                if !int_atom_mentions_var(a, cur_target) {
-                    continue;
-                }
-                match ca {
-                    ConstIntAtom::Cmp { .. } => {}
-                    ConstIntAtom::Congr { .. } => {
-                        if cur_neg {
-                            return false;
-                        }
-                    }
-                }
-            }
-            IntFormula::Rel { args, .. } => {
-                if args.contains(&cur_target) {
-                    return false;
-                }
-            }
-            IntFormula::Tp(v) => {
-                if *v == cur_target {
-                    return false;
-                }
-            }
-            IntFormula::Neg(p) => stack.push((p, cur_target, !cur_neg)),
-            IntFormula::ExAdom(p) => {
-                let Some(next_target) = cur_target.checked_add(1) else {
-                    return false;
-                };
-                if cur_neg {
-                    stack.push((p, next_target, true));
-                } else if int_mentions_var(p, next_target) {
-                    return false;
-                }
-            }
-            IntFormula::Conj(p, q) => {
-                if !cur_neg {
-                    stack.push((q, cur_target, false));
-                    stack.push((p, cur_target, false));
-                } else {
-                    let m1 = int_mentions_var(p, cur_target);
-                    let m2 = int_mentions_var(q, cur_target);
-                    match (m1, m2) {
-                        (false, _) => stack.push((q, cur_target, true)),
-                        (_, false) => stack.push((p, cur_target, true)),
-                        (true, true) => return false,
-                    }
-                }
-            }
-            IntFormula::Disj(p, q) => {
-                if cur_neg {
-                    stack.push((q, cur_target, true));
-                    stack.push((p, cur_target, true));
-                } else {
-                    let m1 = int_mentions_var(p, cur_target);
-                    let m2 = int_mentions_var(q, cur_target);
-                    match (m1, m2) {
-                        (false, false) => {}
-                        (false, true) => stack.push((q, cur_target, false)),
-                        (true, false) => stack.push((p, cur_target, false)),
-                        (true, true) => return false,
-                    }
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
-fn collect_int_conj_refs<'a>(f: &'a IntFormula, out: &mut Vec<&'a IntFormula>) {
-    let mut stack = vec![f];
-    while let Some(node) = stack.pop() {
-        match node {
-            IntFormula::Conj(a, b) => {
-                stack.push(b);
-                stack.push(a);
-            }
-            other => out.push(other),
-        }
-    }
-}
-
-fn is_lia_helly_window(body: &IntFormula) -> bool {
-    extract_lia_helly_from_body(body).is_some()
 }
 
 /// Statically classify an `IntFormula` into its optimal online incremental LIA execution tier.
@@ -1004,15 +615,15 @@ pub fn classify_lia_online(f: &IntFormula) -> OnlineLiaClass {
     }
 
     if let IntFormula::ExZ(body) = f {
-        if is_lia_helly_window(body) {
+        if extract_helly_from_body::<LiaDomain>(body, false).is_some() {
             return OnlineLiaClass::LiaHellyWindow;
         }
         return OnlineLiaClass::GeneralFallback;
     }
 
-    if !int_has_ex_z(f) {
+    if !scan_features::<LiaDomain>(f).has_ex_target {
         let mut all_zero_in = true;
-        if int_check_prop_past(f, 0, &mut all_zero_in) {
+        if check_prop_past::<LiaDomain>(f, 0, &mut all_zero_in) {
             return if all_zero_in {
                 OnlineLiaClass::PropSinceZeroIn
             } else {
@@ -1063,14 +674,7 @@ impl SlotAffineExpr {
     ) -> Option<ExactRat> {
         let mut acc = self.constant.clone();
         for (tv, coeff) in &self.coeffs {
-            let v = match tv {
-                TemplateVar::Slot(slot_id) => used_slots
-                    .binary_search(slot_id)
-                    .ok()
-                    .and_then(|pos| slot_vals.get(pos))
-                    .and_then(|o| o.clone())?,
-                TemplateVar::OuterEnv(idx) => env.get(*idx)?.clone(),
-            };
+            let v = tv_ready_value(*tv, used_slots, slot_vals, env)?;
             acc = acc.add(&coeff.mul(&v));
         }
         Some(acc)
@@ -1484,7 +1088,8 @@ fn extract_clauses_rec(
     negated: bool,
     slot_depth: usize,
 ) -> Option<Vec<ExAdomIntervalClause>> {
-    if core_has_temporal(f) || core_has_ex_r(f) {
+    let feat = scan_features::<LraDomain>(f);
+    if feat.has_temporal || feat.has_ex_target {
         return None;
     }
     enum Op<'a> {
@@ -1540,25 +1145,15 @@ fn extract_clauses_rec(
                     let next_depth = cur_depth.checked_add(1)?;
                     ops.push(Op::Enter(p, false, next_depth));
                 }
-                CoreFormula::Conj(p, q) if !cur_neg => {
-                    ops.push(Op::ExitConj(cur_depth));
-                    ops.push(Op::Enter(q, false, cur_depth));
-                    ops.push(Op::Enter(p, false, cur_depth));
-                }
-                CoreFormula::Conj(p, q) => {
-                    ops.push(Op::ExitDisj);
-                    ops.push(Op::Enter(q, true, cur_depth));
-                    ops.push(Op::Enter(p, true, cur_depth));
-                }
-                CoreFormula::Disj(p, q) if cur_neg => {
-                    ops.push(Op::ExitConj(cur_depth));
-                    ops.push(Op::Enter(q, true, cur_depth));
-                    ops.push(Op::Enter(p, true, cur_depth));
-                }
-                CoreFormula::Disj(p, q) => {
-                    ops.push(Op::ExitDisj);
-                    ops.push(Op::Enter(q, false, cur_depth));
-                    ops.push(Op::Enter(p, false, cur_depth));
+                CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q) => {
+                    let is_conj_branch = matches!(node, CoreFormula::Conj(..)) != cur_neg;
+                    ops.push(if is_conj_branch {
+                        Op::ExitConj(cur_depth)
+                    } else {
+                        Op::ExitDisj
+                    });
+                    ops.push(Op::Enter(q, cur_neg, cur_depth));
+                    ops.push(Op::Enter(p, cur_neg, cur_depth));
                 }
                 _ => return None,
             },
@@ -1736,6 +1331,18 @@ pub fn extract_shared_since_template(f: &CoreFormula) -> Option<SharedSinceTempl
     SharedSinceTemplate::extract(f)
 }
 
+fn slot_pos(used_slots: &[usize], slot: usize) -> Option<usize> {
+    used_slots.binary_search(&slot).ok()
+}
+
+fn clear_slot_positions<T>(slots: &mut [Option<T>], positions: &mut Vec<usize>) {
+    for pos in positions.drain(..) {
+        if let Some(slot_ref) = slots.get_mut(pos) {
+            *slot_ref = None;
+        }
+    }
+}
+
 fn tv_ready_value(
     tv: TemplateVar,
     used_slots: &[usize],
@@ -1743,9 +1350,7 @@ fn tv_ready_value(
     env: &[ExactRat],
 ) -> Option<ExactRat> {
     match tv {
-        TemplateVar::Slot(s) => used_slots
-            .binary_search(&s)
-            .ok()
+        TemplateVar::Slot(s) => slot_pos(used_slots, s)
             .and_then(|pos| slots.get(pos))
             .and_then(|o| o.clone()),
         TemplateVar::OuterEnv(e) => env.get(e).cloned(),
@@ -1758,9 +1363,7 @@ fn expr_all_slots_bound(
     slots: &[Option<ExactRat>],
 ) -> bool {
     expr.coeffs.iter().all(|(tv, _)| match tv {
-        TemplateVar::Slot(s) => used_slots
-            .binary_search(s)
-            .ok()
+        TemplateVar::Slot(s) => slot_pos(used_slots, *s)
             .and_then(|pos| slots.get(pos))
             .is_some_and(|o| o.is_some()),
         TemplateVar::OuterEnv(_) => true,
@@ -1865,54 +1468,40 @@ fn collect_clause_intervals(
                 let Some(fallback_pos) = first_unbound else {
                     let mut lo: Option<RuntimeRatBound> = None;
                     let mut hi: Option<RuntimeRatBound> = None;
+                    let mut push_lo = |value: ExactRat, strict: bool| {
+                        let b = RuntimeRatBound { value, strict };
+                        lo = Some(match lo.take() {
+                            None => b,
+                            Some(prev) => merge_rat_bound(prev, b, true, false),
+                        });
+                    };
+                    let mut push_hi = |value: ExactRat, strict: bool| {
+                        let b = RuntimeRatBound { value, strict };
+                        hi = Some(match hi.take() {
+                            None => b,
+                            Some(prev) => merge_rat_bound(prev, b, false, false),
+                        });
+                    };
                     for c in &clause.constraints {
                         match c {
                             TupleAtomConstraint::Lower { strict, bound } => {
                                 let Some(value) = bound.eval_sparse(used_slots, slots, env) else {
                                     return false;
                                 };
-                                let b = RuntimeRatBound {
-                                    value,
-                                    strict: *strict,
-                                };
-                                lo = Some(match lo {
-                                    None => b,
-                                    Some(prev) => tighter_lower(prev, b),
-                                });
+                                push_lo(value, *strict);
                             }
                             TupleAtomConstraint::Upper { strict, bound } => {
                                 let Some(value) = bound.eval_sparse(used_slots, slots, env) else {
                                     return false;
                                 };
-                                let b = RuntimeRatBound {
-                                    value,
-                                    strict: *strict,
-                                };
-                                hi = Some(match hi {
-                                    None => b,
-                                    Some(prev) => tighter_upper(prev, b),
-                                });
+                                push_hi(value, *strict);
                             }
                             TupleAtomConstraint::Eq { bound } => {
                                 let Some(v) = bound.eval_sparse(used_slots, slots, env) else {
                                     return false;
                                 };
-                                let lb = RuntimeRatBound {
-                                    value: v.clone(),
-                                    strict: false,
-                                };
-                                let ub = RuntimeRatBound {
-                                    value: v,
-                                    strict: false,
-                                };
-                                lo = Some(match lo {
-                                    None => lb,
-                                    Some(prev) => tighter_lower(prev, lb),
-                                });
-                                hi = Some(match hi {
-                                    None => ub,
-                                    Some(prev) => tighter_upper(prev, ub),
-                                });
+                                push_lo(v.clone(), false);
+                                push_hi(v, false);
                             }
                             TupleAtomConstraint::Guard { .. }
                             | TupleAtomConstraint::Rel { .. }
@@ -1937,9 +1526,7 @@ fn collect_clause_intervals(
                     } = c
                     {
                         let binds_unbound = args.iter().any(|tv| {
-                            matches!(tv, TemplateVar::Slot(s) if used_slots
-                                .binary_search(s)
-                                .ok()
+                            matches!(tv, TemplateVar::Slot(s) if slot_pos(used_slots, *s)
                                 .and_then(|pos| slots.get(pos))
                                 .is_some_and(|o| o.is_none()))
                         });
@@ -1968,73 +1555,62 @@ fn collect_clause_intervals(
                 tuples,
                 mut idx,
                 mut set_positions,
-            } => {
-                for pos in set_positions.drain(..) {
-                    if let Some(slot_ref) = slots.get_mut(pos) {
-                        *slot_ref = None;
-                    }
+            } => loop {
+                clear_slot_positions(slots, &mut set_positions);
+                if idx >= tuples.len() {
+                    break;
                 }
-                while idx < tuples.len() {
-                    let tuple = &tuples[idx];
-                    if tuple.len() != args.len() {
-                        idx += 1;
-                        continue;
-                    }
-                    let mut ok = true;
-                    for (&tv, val) in args.iter().zip(tuple.iter()) {
-                        match tv {
-                            TemplateVar::Slot(s) => {
-                                match used_slots
-                                    .binary_search(&s)
-                                    .ok()
-                                    .and_then(|pos| slots.get_mut(pos).map(|r| (pos, r)))
-                                {
-                                    Some((pos, slot_ref)) => {
-                                        if let Some(existing) = slot_ref {
-                                            if !existing.eq_rat(val) {
-                                                ok = false;
-                                                break;
-                                            }
-                                        } else {
-                                            *slot_ref = Some(val.clone());
-                                            set_positions.push(pos);
+                let tuple = &tuples[idx];
+                idx += 1;
+                if tuple.len() != args.len() {
+                    continue;
+                }
+                let mut ok = true;
+                for (&tv, val) in args.iter().zip(tuple.iter()) {
+                    match tv {
+                        TemplateVar::Slot(s) => {
+                            match slot_pos(used_slots, s)
+                                .and_then(|pos| slots.get_mut(pos).map(|r| (pos, r)))
+                            {
+                                Some((pos, slot_ref)) => {
+                                    if let Some(existing) = slot_ref {
+                                        if !existing.eq_rat(val) {
+                                            ok = false;
+                                            break;
                                         }
-                                    }
-                                    None => {
-                                        ok = false;
-                                        break;
+                                    } else {
+                                        *slot_ref = Some(val.clone());
+                                        set_positions.push(pos);
                                     }
                                 }
-                            }
-                            TemplateVar::OuterEnv(e) => {
-                                let Some(ev) = env.get(e) else {
-                                    return false;
-                                };
-                                if !ev.eq_rat(val) {
+                                None => {
                                     ok = false;
                                     break;
                                 }
                             }
                         }
-                    }
-                    if ok {
-                        frames.push(Frame::RelIter {
-                            args,
-                            tuples,
-                            idx: idx + 1,
-                            set_positions,
-                        });
-                        frames.push(Frame::Enter);
-                        break;
-                    }
-                    for pos in set_positions.drain(..) {
-                        if let Some(slot_ref) = slots.get_mut(pos) {
-                            *slot_ref = None;
+                        TemplateVar::OuterEnv(e) => {
+                            let Some(ev) = env.get(e) else {
+                                return false;
+                            };
+                            if !ev.eq_rat(val) {
+                                ok = false;
+                                break;
+                            }
                         }
                     }
-                    idx += 1;
                 }
-            }
+                if ok {
+                    frames.push(Frame::RelIter {
+                        args,
+                        tuples,
+                        idx,
+                        set_positions,
+                    });
+                    frames.push(Frame::Enter);
+                    break;
+                }
+            },
             Frame::AdomIter { fallback_pos, idx } => {
                 if idx > 0 {
                     if let Some(slot_ref) = slots.get_mut(fallback_pos) {
@@ -2057,36 +1633,28 @@ fn collect_clause_intervals(
     true
 }
 
-fn tighter_lower(a: RuntimeRatBound, b: RuntimeRatBound) -> RuntimeRatBound {
+fn merge_rat_bound(
+    a: RuntimeRatBound,
+    b: RuntimeRatBound,
+    prefer_greater: bool,
+    strict_and: bool,
+) -> RuntimeRatBound {
     match a.value.cmp(&b.value) {
-        Ordering::Greater => a,
-        Ordering::Less => b,
         Ordering::Equal => RuntimeRatBound {
             value: a.value,
-            strict: a.strict || b.strict,
+            strict: if strict_and {
+                a.strict && b.strict
+            } else {
+                a.strict || b.strict
+            },
         },
-    }
-}
-
-fn tighter_upper(a: RuntimeRatBound, b: RuntimeRatBound) -> RuntimeRatBound {
-    match a.value.cmp(&b.value) {
-        Ordering::Less => a,
-        Ordering::Greater => b,
-        Ordering::Equal => RuntimeRatBound {
-            value: a.value,
-            strict: a.strict || b.strict,
-        },
-    }
-}
-
-fn looser_upper(a: RuntimeRatBound, b: RuntimeRatBound) -> RuntimeRatBound {
-    match a.value.cmp(&b.value) {
-        Ordering::Greater => a,
-        Ordering::Less => b,
-        Ordering::Equal => RuntimeRatBound {
-            value: a.value,
-            strict: a.strict && b.strict,
-        },
+        ord => {
+            if (ord == Ordering::Greater) == prefer_greater {
+                a
+            } else {
+                b
+            }
+        }
     }
 }
 
@@ -2140,7 +1708,7 @@ fn merge_intervals_if_convex(mut intervals: Vec<RuntimeRatInterval>) -> Option<R
         }
         cur.upper = match (cur.upper, nxt.upper) {
             (None, _) | (_, None) => None,
-            (Some(u1), Some(u2)) => Some(looser_upper(u1, u2)),
+            (Some(u1), Some(u2)) => Some(merge_rat_bound(u1, u2, true, true)),
         };
     }
     Some(RuntimeConvexWitness::Interval(cur))
@@ -2170,717 +1738,26 @@ pub struct LraHellyMonitorSpec {
     once_bodies: Vec<CoreFormula>,
 }
 
-fn extract_lra_helly_from_body(body: &CoreFormula) -> Option<LraHellyMonitorSpec> {
-    if core_has_tp(body) {
-        return None;
-    }
-    let mut factors = Vec::new();
-    collect_conj_refs(body, &mut factors);
-    let mut window: Option<ExactRat> = None;
-    let mut static_factors = Vec::new();
-    let mut once_bodies = Vec::new();
-
-    for factor in factors {
-        match factor {
-            CoreFormula::Neg(inner) => match inner.as_ref() {
-                CoreFormula::Once(iv, once_body) if is_closed_zero_window(iv) => {
-                    let RightBound::Finite(w) = &iv.right else {
-                        return None;
-                    };
-                    if let Some(prev_w) = &window {
-                        if !w.eq_rat(prev_w) {
-                            return None;
-                        }
-                    } else {
-                        window = Some(w.clone());
-                    }
-                    check_lra_convex_1d(once_body, 0, true, true, false)?;
-                    once_bodies.push((**once_body).clone());
-                }
-                _ => {
-                    if core_has_rel(factor)
-                        || core_has_ex_adom(factor)
-                        || core_has_temporal(factor)
-                        || core_has_ex_r(factor)
-                    {
-                        return None;
-                    }
-                    check_lra_convex_1d(factor, 0, false, true, false)?;
-                    static_factors.push(factor.clone());
-                }
-            },
-            _ => {
-                if core_has_rel(factor)
-                    || core_has_ex_adom(factor)
-                    || core_has_temporal(factor)
-                    || core_has_ex_r(factor)
-                {
-                    return None;
-                }
-                check_lra_convex_1d(factor, 0, false, true, false)?;
-                static_factors.push(factor.clone());
-            }
-        }
-    }
-
-    let window = window?;
-    Some(LraHellyMonitorSpec {
-        window,
-        static_factors,
-        once_bodies,
-    })
+/// Per-event 1D LIA contribution produced by [`LiaHellyMonitorSpec::eval_event`]
+/// for direct consumption by `LiaHellyDeque`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiaHellyEventEval {
+    pub guard_ok: bool,
+    pub lower: Option<(ExactInt, bool)>,
+    pub upper: Option<(ExactInt, bool)>,
+    pub congr: Option<(ExactInt, ExactInt)>,
+    pub excl: Option<ExactInt>,
 }
 
-fn lra_lookup_val(stack: &[Option<ExactRat>], env: &[ExactRat], v: VarId) -> Option<ExactRat> {
-    if v < stack.len() {
-        stack[stack.len() - 1 - v].clone()
-    } else {
-        env.get(v - stack.len()).cloned()
-    }
+/// Extracted executable specification for a 1D closed-window `[0, W]` LIA policy
+/// (`OnlineLiaClass::LiaHellyWindow`) backed incrementally by `LiaHellyDeque`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiaHellyMonitorSpec {
+    window: ExactRat,
+    static_congr: Option<(ExactInt, ExactInt)>,
+    static_factors: Vec<IntFormula>,
+    once_bodies: Vec<IntFormula>,
 }
-
-fn eval_const_affine_with_stack(
-    e: &ConstAffineExpr,
-    stack: &[Option<ExactRat>],
-    env: &[ExactRat],
-) -> Option<(ExactRat, ExactRat)> {
-    // Target variable `x` is always at `stack[0]` (`v == stack.len() - 1`).
-    let target_v = stack.len() - 1;
-    let mut c_acc = ExactRat::zero();
-    let mut r_acc = ExactRat::zero();
-    let mut ops = vec![(e, ExactRat::one())];
-    while let Some((node, scale)) = ops.pop() {
-        match node {
-            ConstAffineExpr::Const(q) => {
-                r_acc = r_acc.add(&scale.mul(q));
-            }
-            ConstAffineExpr::Var(v) => {
-                if *v == target_v {
-                    c_acc = c_acc.add(&scale);
-                } else {
-                    let val = lra_lookup_val(stack, env, *v)?;
-                    r_acc = r_acc.add(&scale.mul(&val));
-                }
-            }
-            ConstAffineExpr::Add(a, b) => {
-                ops.push((b, scale.clone()));
-                ops.push((a, scale));
-            }
-            ConstAffineExpr::Sub(a, b) => {
-                ops.push((b, scale.neg()));
-                ops.push((a, scale));
-            }
-            ConstAffineExpr::Smul(q, a) => {
-                ops.push((a, scale.mul(q)));
-            }
-        }
-    }
-    Some((c_acc, r_acc))
-}
-
-fn eval_target_free_core(
-    f: &CoreFormula,
-    snap: &Snapshot,
-    adom: &[ExactRat],
-    stack: &mut Vec<Option<ExactRat>>,
-    env: &[ExactRat],
-) -> Option<bool> {
-    enum Op<'a> {
-        Enter(&'a CoreFormula),
-        ExitNeg,
-        AfterConjLeft(&'a CoreFormula),
-        AfterDisjLeft(&'a CoreFormula),
-        ExAdomStep { p: &'a CoreFormula, idx: usize },
-    }
-    let orig_len = stack.len();
-    let mut ops = vec![Op::Enter(f)];
-    let mut vals: Vec<bool> = Vec::new();
-    while let Some(op) = ops.pop() {
-        match op {
-            Op::Enter(node) => match node {
-                CoreFormula::Atom(a) => {
-                    let Some(ca) = ConstAffineAtom::from_arith_atom(a) else {
-                        stack.truncate(orig_len);
-                        return Some(false);
-                    };
-                    let Some((_, l)) = eval_const_affine_with_stack(&ca.lhs, stack, env) else {
-                        stack.truncate(orig_len);
-                        return None;
-                    };
-                    let Some((_, r)) = eval_const_affine_with_stack(&ca.rhs, stack, env) else {
-                        stack.truncate(orig_len);
-                        return None;
-                    };
-                    vals.push(ca.op.eval_rat(&l, &r));
-                }
-                CoreFormula::Rel { rel, args } => {
-                    let mut tuple = Vec::with_capacity(args.len());
-                    let mut ok = true;
-                    for &v in args {
-                        if v < stack.len() {
-                            let Some(val) = stack[stack.len() - 1 - v].clone() else {
-                                ok = false;
-                                break;
-                            };
-                            tuple.push(val);
-                        } else {
-                            let Some(val) = env.get(v - stack.len()).cloned() else {
-                                stack.truncate(orig_len);
-                                return None;
-                            };
-                            tuple.push(val);
-                        }
-                    }
-                    vals.push(ok && snap.holds(rel, &tuple));
-                }
-                CoreFormula::Tp(_) => vals.push(false),
-                CoreFormula::Neg(p) => {
-                    ops.push(Op::ExitNeg);
-                    ops.push(Op::Enter(p));
-                }
-                CoreFormula::Conj(p, q) => {
-                    ops.push(Op::AfterConjLeft(q));
-                    ops.push(Op::Enter(p));
-                }
-                CoreFormula::Disj(p, q) => {
-                    ops.push(Op::AfterDisjLeft(q));
-                    ops.push(Op::Enter(p));
-                }
-                CoreFormula::ExAdom(p) => {
-                    if adom.is_empty() {
-                        vals.push(false);
-                    } else {
-                        stack.push(Some(adom[0].clone()));
-                        ops.push(Op::ExAdomStep { p, idx: 0 });
-                        ops.push(Op::Enter(p));
-                    }
-                }
-                _ => vals.push(false),
-            },
-            Op::ExitNeg => {
-                let b = vals.pop().unwrap();
-                vals.push(!b);
-            }
-            Op::AfterConjLeft(q) => {
-                if *vals.last().unwrap() {
-                    vals.pop();
-                    ops.push(Op::Enter(q));
-                }
-            }
-            Op::AfterDisjLeft(q) => {
-                if !*vals.last().unwrap() {
-                    vals.pop();
-                    ops.push(Op::Enter(q));
-                }
-            }
-            Op::ExAdomStep { p, mut idx } => {
-                stack.pop();
-                if vals.pop().unwrap() {
-                    vals.push(true);
-                    continue;
-                }
-                idx += 1;
-                if idx < adom.len() {
-                    stack.push(Some(adom[idx].clone()));
-                    ops.push(Op::ExAdomStep { p, idx });
-                    ops.push(Op::Enter(p));
-                } else {
-                    vals.push(false);
-                }
-            }
-        }
-    }
-    stack.truncate(orig_len);
-    vals.pop()
-}
-
-struct LraEvalAcc {
-    guard_ok: bool,
-    lower: Option<LowerBound>,
-    upper: Option<UpperBound>,
-    excl: Option<ExactRat>,
-    multi_excl: bool,
-}
-
-impl LraEvalAcc {
-    fn new() -> Self {
-        Self {
-            guard_ok: true,
-            lower: None,
-            upper: None,
-            excl: None,
-            multi_excl: false,
-        }
-    }
-
-    fn tighten_lower(&mut self, lb: LowerBound) {
-        if let LowerBound::NegInf = lb {
-            return;
-        }
-        self.lower = Some(match self.lower.take() {
-            None => lb,
-            Some(prev) => prev.max_bound(&lb),
-        });
-    }
-
-    fn tighten_upper(&mut self, ub: UpperBound) {
-        if let UpperBound::PosInf = ub {
-            return;
-        }
-        self.upper = Some(match self.upper.take() {
-            None => ub,
-            Some(prev) => prev.min_bound(&ub),
-        });
-    }
-
-    fn add_excl(&mut self, x: ExactRat) {
-        if let Some(prev) = &self.excl {
-            if !prev.eq_rat(&x) {
-                self.multi_excl = true;
-            }
-        } else {
-            self.excl = Some(x);
-        }
-    }
-}
-
-fn eval_lra_helly_node(
-    node: &CoreFormula,
-    negated: bool,
-    snap: &Snapshot,
-    adom: &[ExactRat],
-    stack: &mut Vec<Option<ExactRat>>,
-    env: &[ExactRat],
-    acc: &mut LraEvalAcc,
-) -> Option<()> {
-    enum Op<'a> {
-        Eval(&'a CoreFormula, bool),
-        PopStack(usize),
-        TupleStep {
-            inner: &'a CoreFormula,
-            top_conjs: Vec<&'a CoreFormula>,
-            base_len: usize,
-            extra_slots: usize,
-        },
-        RelIter {
-            inner: &'a CoreFormula,
-            top_conjs: Vec<&'a CoreFormula>,
-            base_len: usize,
-            extra_slots: usize,
-            args: &'a [VarId],
-            tuples: &'a [Vec<ExactRat>],
-            idx: usize,
-            set_positions: Vec<usize>,
-        },
-        AdomIter {
-            inner: &'a CoreFormula,
-            top_conjs: Vec<&'a CoreFormula>,
-            base_len: usize,
-            extra_slots: usize,
-            fallback_idx: usize,
-            idx: usize,
-        },
-    }
-
-    let mut ops = vec![Op::Eval(node, negated)];
-    while let Some(op) = ops.pop() {
-        match op {
-            Op::Eval(cur_node, cur_neg) => {
-                if !acc.guard_ok || acc.multi_excl {
-                    continue;
-                }
-                let target_v = stack.len() - 1;
-                match cur_node {
-                    CoreFormula::Atom(a) => {
-                        let Some(ca) = ConstAffineAtom::from_arith_atom(a) else {
-                            acc.multi_excl = true;
-                            continue;
-                        };
-                        let (cl, rl) = eval_const_affine_with_stack(&ca.lhs, stack, env)?;
-                        let (cr, rr) = eval_const_affine_with_stack(&ca.rhs, stack, env)?;
-                        let coeff = cl.sub(&cr);
-                        let rhs = rr.sub(&rl);
-                        let eff_op = if cur_neg { neg_cmp_op(ca.op) } else { ca.op };
-                        match sign_split_bound(&coeff, &rhs, eff_op) {
-                            SignSplitBound::Guard(ok) => {
-                                acc.guard_ok &= ok;
-                            }
-                            SignSplitBound::Bound { op, threshold } => match op {
-                                CmpOp::Gt => acc.tighten_lower(LowerBound::Finite {
-                                    val: threshold,
-                                    strict: true,
-                                }),
-                                CmpOp::Ge => acc.tighten_lower(LowerBound::Finite {
-                                    val: threshold,
-                                    strict: false,
-                                }),
-                                CmpOp::Lt => acc.tighten_upper(UpperBound::Finite {
-                                    val: threshold,
-                                    strict: true,
-                                }),
-                                CmpOp::Le => acc.tighten_upper(UpperBound::Finite {
-                                    val: threshold,
-                                    strict: false,
-                                }),
-                                CmpOp::Eq => {
-                                    acc.tighten_lower(LowerBound::Finite {
-                                        val: threshold.clone(),
-                                        strict: false,
-                                    });
-                                    acc.tighten_upper(UpperBound::Finite {
-                                        val: threshold,
-                                        strict: false,
-                                    });
-                                }
-                                CmpOp::Ne => acc.add_excl(threshold),
-                            },
-                        }
-                    }
-                    CoreFormula::Rel { .. } => {
-                        let holds = eval_target_free_core(cur_node, snap, adom, stack, env)?;
-                        let ok = if cur_neg { !holds } else { holds };
-                        acc.guard_ok &= ok;
-                    }
-                    CoreFormula::Neg(p) => ops.push(Op::Eval(p, !cur_neg)),
-                    CoreFormula::Conj(p, q) if !cur_neg => {
-                        ops.push(Op::Eval(q, false));
-                        ops.push(Op::Eval(p, false));
-                    }
-                    CoreFormula::Conj(p, q) => {
-                        let m1 = core_mentions_var(p, target_v);
-                        let m2 = core_mentions_var(q, target_v);
-                        match (m1, m2) {
-                            (false, false) => {
-                                let ok = !(eval_target_free_core(p, snap, adom, stack, env)?
-                                    && eval_target_free_core(q, snap, adom, stack, env)?);
-                                acc.guard_ok &= ok;
-                            }
-                            (false, true) => {
-                                if eval_target_free_core(p, snap, adom, stack, env)? {
-                                    ops.push(Op::Eval(q, true));
-                                }
-                            }
-                            (true, false) => {
-                                if eval_target_free_core(q, snap, adom, stack, env)? {
-                                    ops.push(Op::Eval(p, true));
-                                }
-                            }
-                            (true, true) => acc.multi_excl = true,
-                        }
-                    }
-                    CoreFormula::Disj(p, q) if cur_neg => {
-                        ops.push(Op::Eval(q, true));
-                        ops.push(Op::Eval(p, true));
-                    }
-                    CoreFormula::Disj(p, q) => {
-                        let m1 = core_mentions_var(p, target_v);
-                        let m2 = core_mentions_var(q, target_v);
-                        match (m1, m2) {
-                            (false, false) => {
-                                let ok = eval_target_free_core(p, snap, adom, stack, env)?
-                                    || eval_target_free_core(q, snap, adom, stack, env)?;
-                                acc.guard_ok &= ok;
-                            }
-                            (false, true) => {
-                                if !eval_target_free_core(p, snap, adom, stack, env)? {
-                                    ops.push(Op::Eval(q, false));
-                                }
-                            }
-                            (true, false) => {
-                                if !eval_target_free_core(q, snap, adom, stack, env)? {
-                                    ops.push(Op::Eval(p, false));
-                                }
-                            }
-                            (true, true) => acc.multi_excl = true,
-                        }
-                    }
-                    CoreFormula::ExAdom(p) => {
-                        let Some(next_target) = target_v.checked_add(1) else {
-                            acc.multi_excl = true;
-                            continue;
-                        };
-                        if !core_mentions_var(p, next_target) {
-                            let inner_ok =
-                                eval_target_free_core(cur_node, snap, adom, stack, env)?;
-                            let ok = if cur_neg { !inner_ok } else { inner_ok };
-                            acc.guard_ok &= ok;
-                            continue;
-                        }
-                        if !cur_neg {
-                            acc.multi_excl = true;
-                            continue;
-                        }
-                        let mut inner: &CoreFormula = p.as_ref();
-                        let mut extra_slots: usize = 1;
-                        while let CoreFormula::ExAdom(next) = inner {
-                            extra_slots += 1;
-                            inner = next.as_ref();
-                        }
-                        let base_len = stack.len();
-                        for _ in 0..extra_slots {
-                            stack.push(None);
-                        }
-                        let mut top_conjs = Vec::new();
-                        collect_conj_refs(inner, &mut top_conjs);
-                        ops.push(Op::PopStack(extra_slots));
-                        ops.push(Op::TupleStep {
-                            inner,
-                            top_conjs,
-                            base_len,
-                            extra_slots,
-                        });
-                    }
-                    _ => acc.multi_excl = true,
-                }
-            }
-            Op::PopStack(count) => {
-                for _ in 0..count {
-                    stack.pop();
-                }
-            }
-            Op::TupleStep {
-                inner,
-                top_conjs,
-                base_len,
-                extra_slots,
-            } => {
-                if !acc.guard_ok || acc.multi_excl {
-                    continue;
-                }
-                let full_len = base_len + extra_slots;
-                let first_unbound = (base_len..full_len).find(|&idx| stack[idx].is_none());
-                let Some(fallback_idx) = first_unbound else {
-                    ops.push(Op::Eval(inner, true));
-                    continue;
-                };
-                let mut matched_rel: Option<(&[VarId], &[Vec<ExactRat>])> = None;
-                for &c in &top_conjs {
-                    if let CoreFormula::Rel { rel, args } = c {
-                        let binds_unbound = args.iter().any(|&v| {
-                            v < full_len
-                                && full_len - 1 - v >= base_len
-                                && stack[full_len - 1 - v].is_none()
-                        });
-                        if binds_unbound {
-                            matched_rel = Some((args.as_slice(), snap.tuples_for(rel)));
-                            break;
-                        }
-                    }
-                }
-                if let Some((args, tuples)) = matched_rel {
-                    ops.push(Op::RelIter {
-                        inner,
-                        top_conjs,
-                        base_len,
-                        extra_slots,
-                        args,
-                        tuples,
-                        idx: 0,
-                        set_positions: Vec::new(),
-                    });
-                } else {
-                    ops.push(Op::AdomIter {
-                        inner,
-                        top_conjs,
-                        base_len,
-                        extra_slots,
-                        fallback_idx,
-                        idx: 0,
-                    });
-                }
-            }
-            Op::RelIter {
-                inner,
-                top_conjs,
-                base_len,
-                extra_slots,
-                args,
-                tuples,
-                mut idx,
-                mut set_positions,
-            } => {
-                for pos in set_positions.drain(..) {
-                    stack[pos] = None;
-                }
-                if !acc.guard_ok || acc.multi_excl {
-                    continue;
-                }
-                let full_len = base_len + extra_slots;
-                while idx < tuples.len() {
-                    let tuple = &tuples[idx];
-                    if tuple.len() != args.len() {
-                        idx += 1;
-                        continue;
-                    }
-                    let mut ok = true;
-                    for (&v, val) in args.iter().zip(tuple.iter()) {
-                        if v < full_len {
-                            let s_idx = full_len - 1 - v;
-                            if s_idx == 0 {
-                                ok = false;
-                                break;
-                            }
-                            if let Some(existing) = &stack[s_idx] {
-                                if !existing.eq_rat(val) {
-                                    ok = false;
-                                    break;
-                                }
-                            } else {
-                                stack[s_idx] = Some(val.clone());
-                                set_positions.push(s_idx);
-                            }
-                        } else {
-                            let Some(ev) = env.get(v - full_len) else {
-                                return None;
-                            };
-                            if !ev.eq_rat(val) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if ok {
-                        ops.push(Op::RelIter {
-                            inner,
-                            top_conjs: top_conjs.clone(),
-                            base_len,
-                            extra_slots,
-                            args,
-                            tuples,
-                            idx: idx + 1,
-                            set_positions,
-                        });
-                        ops.push(Op::TupleStep {
-                            inner,
-                            top_conjs,
-                            base_len,
-                            extra_slots,
-                        });
-                        break;
-                    }
-                    for pos in set_positions.drain(..) {
-                        stack[pos] = None;
-                    }
-                    idx += 1;
-                }
-            }
-            Op::AdomIter {
-                inner,
-                top_conjs,
-                base_len,
-                extra_slots,
-                fallback_idx,
-                idx,
-            } => {
-                if idx > 0 {
-                    stack[fallback_idx] = None;
-                }
-                if !acc.guard_ok || acc.multi_excl {
-                    continue;
-                }
-                if idx < adom.len() {
-                    stack[fallback_idx] = Some(adom[idx].clone());
-                    ops.push(Op::AdomIter {
-                        inner,
-                        top_conjs: top_conjs.clone(),
-                        base_len,
-                        extra_slots,
-                        fallback_idx,
-                        idx: idx + 1,
-                    });
-                    ops.push(Op::TupleStep {
-                        inner,
-                        top_conjs,
-                        base_len,
-                        extra_slots,
-                    });
-                }
-            }
-        }
-    }
-    Some(())
-}
-
-impl LraHellyMonitorSpec {
-    /// Extract a validated `LraHellyMonitorSpec` from `ExR(body)` if and only if
-    /// [`classify_lra_online`] returns [`OnlineLraClass::LraHellyWindow`].
-    pub fn extract(f: &CoreFormula) -> Option<Self> {
-        if !f.is_past_only() || !f.all_intervals_well_formed() || !f.event_guarded_adom() {
-            return None;
-        }
-        let CoreFormula::ExR(body) = f else {
-            return None;
-        };
-        extract_lra_helly_from_body(body)
-    }
-
-    pub fn window(&self) -> &ExactRat {
-        &self.window
-    }
-
-    pub fn min_env_len(&self) -> usize {
-        let mut req = 0usize;
-        for sf in &self.static_factors {
-            req = req.max(sf.min_env_len_at(1));
-        }
-        for ob in &self.once_bodies {
-            req = req.max(ob.min_env_len_at(1));
-        }
-        req
-    }
-
-    /// Evaluate all active-domain universal constraints at a single event `(snap, env)`.
-    ///
-    /// Returns `None` if `snap`/`env` contains malformed rationals, `env` is shorter than
-    /// `self.min_env_len()`, or two or more distinct finite exclusions hold simultaneously at this
-    /// event while `guard_ok == true`, signaling safe dynamic fallback to `CTRAPlan`.
-    pub fn eval_event(&self, snap: &Snapshot, env: &[ExactRat]) -> Option<LraHellyEventEval> {
-        if !snap.is_wf()
-            || !env.iter().all(crate::trace::exact_rat_is_wf)
-            || env.len() < self.min_env_len()
-        {
-            return None;
-        }
-        let adom = snap.active_domain_values();
-        let mut stack = vec![None];
-        let mut acc = LraEvalAcc::new();
-        for sf in &self.static_factors {
-            eval_lra_helly_node(sf, false, snap, &adom, &mut stack, env, &mut acc)?;
-        }
-        for ob in &self.once_bodies {
-            eval_lra_helly_node(ob, true, snap, &adom, &mut stack, env, &mut acc)?;
-        }
-        if !acc.guard_ok {
-            return Some(LraHellyEventEval {
-                guard_ok: false,
-                lower: None,
-                upper: None,
-                excl: None,
-            });
-        }
-        if acc.multi_excl {
-            return None;
-        }
-        let lower = match acc.lower {
-            Some(LowerBound::Finite { val, strict }) => Some((val, strict)),
-            _ => None,
-        };
-        let upper = match acc.upper {
-            Some(UpperBound::Finite { val, strict }) => Some((val, strict)),
-            _ => None,
-        };
-        Some(LraHellyEventEval {
-            guard_ok: true,
-            lower,
-            upper,
-            excl: acc.excl,
-        })
-    }
-}
-
-// ----------------------------------------------------------------------------
-// `LiaHellyMonitorSpec` (`IntFormula` -> `LiaHellyDeque`)
-// ----------------------------------------------------------------------------
 
 fn extended_gcd_int(a: &ExactInt, b: &ExactInt) -> (ExactInt, ExactInt, ExactInt) {
     // Assumes b > 0, a >= 0; returns (g, s, t) with g > 0 and s * a + t * b == g.
@@ -2904,19 +1781,25 @@ fn extended_gcd_int(a: &ExactInt, b: &ExactInt) -> (ExactInt, ExactInt, ExactInt
     (old_r, old_s, old_t)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn int_congr_holds(val: &ExactInt, rem: &ExactInt, modulus: usize) -> bool {
+    let m = ExactInt::from_usize(modulus);
+    let (_, diff_rem) = val.sub(rem).div_rem_euclid_pos(&m);
+    diff_rem.is_zero()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum ExactCrtAcc {
+    #[default]
     Any,
-    Mod { m: ExactInt, r: ExactInt },
+    Mod {
+        m: ExactInt,
+        r: ExactInt,
+    },
     Inconsistent,
 }
 
 impl ExactCrtAcc {
-    fn from_linear_congr(
-        coeff: &ExactInt,
-        rhs: &ExactInt,
-        modulus: usize,
-    ) -> Self {
+    fn from_linear_congr(coeff: &ExactInt, rhs: &ExactInt, modulus: usize) -> Self {
         let m = ExactInt::from_usize(modulus);
         if coeff.is_zero() {
             let (_, rem) = rhs.div_rem_euclid_pos(&m);
@@ -2965,282 +1848,268 @@ impl ExactCrtAcc {
             }
         }
     }
-}
 
-/// Per-event 1D LIA contribution produced by [`LiaHellyMonitorSpec::eval_event`]
-/// for direct consumption by `LiaHellyDeque`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiaHellyEventEval {
-    pub guard_ok: bool,
-    pub lower: Option<(ExactInt, bool)>,
-    pub upper: Option<(ExactInt, bool)>,
-    pub congr: Option<(ExactInt, ExactInt)>,
-    pub excl: Option<ExactInt>,
-}
-
-/// Extracted executable specification for a 1D closed-window `[0, W]` LIA policy
-/// (`OnlineLiaClass::LiaHellyWindow`) backed incrementally by `LiaHellyDeque`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiaHellyMonitorSpec {
-    window: ExactRat,
-    static_congr: Option<(ExactInt, ExactInt)>,
-    static_factors: Vec<IntFormula>,
-    once_bodies: Vec<IntFormula>,
-}
-
-fn int_poly_mentions_any_above(p: &IntPoly, min_excluded: VarId) -> bool {
-    let mut stack = vec![p];
-    while let Some(node) = stack.pop() {
-        match node {
-            IntPoly::Const(_) => {}
-            IntPoly::Var(v) => {
-                if *v >= min_excluded {
-                    return true;
-                }
-            }
-            IntPoly::Add(a, b) | IntPoly::Sub(a, b) | IntPoly::Mul(a, b) => {
-                stack.push(b);
-                stack.push(a);
-            }
+    fn into_pair(self) -> Option<Option<(ExactInt, ExactInt)>> {
+        match self {
+            ExactCrtAcc::Any => Some(None),
+            ExactCrtAcc::Mod { m, r } => Some(Some((m, r))),
+            ExactCrtAcc::Inconsistent => None,
         }
     }
-    false
 }
 
-fn eval_const_int_affine_with_stack(
-    e: &ConstIntAffineExpr,
-    stack: &[Option<ExactInt>],
-    env: &[ExactInt],
-) -> Option<(ExactInt, ExactInt)> {
+fn record_excl<V>(
+    excl: &mut Option<V>,
+    multi_excl: &mut bool,
+    val: V,
+    eq: impl Fn(&V, &V) -> bool,
+) {
+    if let Some(prev) = excl {
+        if !eq(prev, &val) {
+            *multi_excl = true;
+        }
+    } else {
+        *excl = Some(val);
+    }
+}
+
+struct LraEvalAcc {
+    guard_ok: bool,
+    lower: Option<LowerBound>,
+    upper: Option<UpperBound>,
+    excl: Option<ExactRat>,
+    multi_excl: bool,
+}
+
+impl LraEvalAcc {
+    fn new() -> Self {
+        Self {
+            guard_ok: true,
+            lower: None,
+            upper: None,
+            excl: None,
+            multi_excl: false,
+        }
+    }
+
+    fn tighten_lower(&mut self, lb: LowerBound) {
+        if let LowerBound::NegInf = lb {
+            return;
+        }
+        self.lower = Some(match self.lower.take() {
+            None => lb,
+            Some(prev) => prev.max_bound(&lb),
+        });
+    }
+
+    fn tighten_upper(&mut self, ub: UpperBound) {
+        if let UpperBound::PosInf = ub {
+            return;
+        }
+        self.upper = Some(match self.upper.take() {
+            None => ub,
+            Some(prev) => prev.min_bound(&ub),
+        });
+    }
+
+    fn add_excl(&mut self, x: ExactRat) {
+        record_excl(&mut self.excl, &mut self.multi_excl, x, |a, b| a.eq_rat(b));
+    }
+}
+
+impl HellyEvalAcc for LraEvalAcc {
+    fn guard_ok(&self) -> bool {
+        self.guard_ok
+    }
+
+    fn and_guard_ok(&mut self, ok: bool) {
+        self.guard_ok &= ok;
+    }
+
+    fn multi_excl(&self) -> bool {
+        self.multi_excl
+    }
+
+    fn set_multi_excl(&mut self) {
+        self.multi_excl = true;
+    }
+}
+
+struct LiaEvalAcc {
+    guard_ok: bool,
+    lower: Option<ExactInt>,
+    upper: Option<ExactInt>,
+    congr: ExactCrtAcc,
+    excl: Option<ExactInt>,
+    multi_excl: bool,
+}
+
+impl LiaEvalAcc {
+    fn new() -> Self {
+        Self {
+            guard_ok: true,
+            lower: None,
+            upper: None,
+            congr: ExactCrtAcc::Any,
+            excl: None,
+            multi_excl: false,
+        }
+    }
+
+    fn tighten_lower(&mut self, lb: ExactInt) {
+        self.lower = Some(match self.lower.take() {
+            None => lb,
+            Some(prev) => if prev.lt_int(&lb) { lb } else { prev },
+        });
+    }
+
+    fn tighten_upper(&mut self, ub: ExactInt) {
+        self.upper = Some(match self.upper.take() {
+            None => ub,
+            Some(prev) => if ub.lt_int(&prev) { ub } else { prev },
+        });
+    }
+
+    fn add_excl(&mut self, x: ExactInt) {
+        record_excl(&mut self.excl, &mut self.multi_excl, x, |a, b| a.eq_int(b));
+    }
+}
+
+impl HellyEvalAcc for LiaEvalAcc {
+    fn guard_ok(&self) -> bool {
+        self.guard_ok
+    }
+
+    fn and_guard_ok(&mut self, ok: bool) {
+        self.guard_ok &= ok;
+    }
+
+    fn multi_excl(&self) -> bool {
+        self.multi_excl
+    }
+
+    fn set_multi_excl(&mut self) {
+        self.multi_excl = true;
+    }
+}
+
+fn eval_affine_with_stack<D: HellyDomain>(
+    e: &D::AffineExpr,
+    stack: &[Option<D::Val>],
+    env: &[D::Val],
+) -> Option<(D::Val, D::Val)> {
+    // Target variable `x` is always at `stack[0]` (`v == stack.len() - 1`).
     let target_v = stack.len() - 1;
-    let mut c_acc = ExactInt::zero();
-    let mut r_acc = ExactInt::zero();
-    let mut ops = vec![(e, ExactInt::one())];
+    let mut c_acc = D::val_zero();
+    let mut r_acc = D::val_zero();
+    let mut ops = vec![(e, D::val_one())];
     while let Some((node, scale)) = ops.pop() {
-        match node {
-            ConstIntAffineExpr::Const(c) => {
-                r_acc = r_acc.add(&scale.mul(c));
+        match D::affine_view(node) {
+            AffineView::Const(q) => {
+                r_acc = D::val_add(&r_acc, &D::val_mul(&scale, q));
             }
-            ConstIntAffineExpr::Var(v) => {
-                if *v == target_v {
-                    c_acc = c_acc.add(&scale);
+            AffineView::Var(v) => {
+                if v == target_v {
+                    c_acc = D::val_add(&c_acc, &scale);
                 } else {
-                    let val = lia_lookup_val(stack, env, *v)?;
-                    r_acc = r_acc.add(&scale.mul(&val));
+                    let val = if v < stack.len() {
+                        stack[stack.len() - 1 - v].clone()?
+                    } else {
+                        env.get(v - stack.len()).cloned()?
+                    };
+                    r_acc = D::val_add(&r_acc, &D::val_mul(&scale, &val));
                 }
             }
-            ConstIntAffineExpr::Add(a, b) => {
+            AffineView::Add(a, b) => {
                 ops.push((b, scale.clone()));
                 ops.push((a, scale));
             }
-            ConstIntAffineExpr::Sub(a, b) => {
-                ops.push((b, scale.neg()));
+            AffineView::Sub(a, b) => {
+                ops.push((b, D::val_neg(&scale)));
                 ops.push((a, scale));
             }
-            ConstIntAffineExpr::Smul(q, a) => {
-                ops.push((a, scale.mul(q)));
+            AffineView::Smul(q, a) => {
+                ops.push((a, D::val_mul(&scale, q)));
             }
         }
     }
     Some((c_acc, r_acc))
 }
 
-fn lia_lookup_val(stack: &[Option<ExactInt>], env: &[ExactInt], v: VarId) -> Option<ExactInt> {
-    if v < stack.len() {
-        stack[stack.len() - 1 - v].clone()
-    } else {
-        env.get(v - stack.len()).cloned()
-    }
-}
-
-fn extract_lia_helly_from_body(body: &IntFormula) -> Option<LiaHellyMonitorSpec> {
-    if int_has_tp(body) {
-        return None;
-    }
-    let mut factors = Vec::new();
-    collect_int_conj_refs(body, &mut factors);
-    let mut window: Option<ExactRat> = None;
-    let mut static_crt = ExactCrtAcc::Any;
-    let mut static_factors = Vec::new();
-    let mut once_bodies = Vec::new();
-
-    for factor in factors {
-        match factor {
-            IntFormula::Neg(inner) => match inner.as_ref() {
-                IntFormula::Once(iv, once_body) if is_closed_zero_window(iv) => {
-                    let RightBound::Finite(w) = &iv.right else {
-                        return None;
-                    };
-                    if let Some(prev_w) = &window {
-                        if !w.eq_rat(prev_w) {
-                            return None;
-                        }
-                    } else {
-                        window = Some(w.clone());
-                    }
-                    if !check_lia_convex_1d(once_body, 0, true) {
-                        return None;
-                    }
-                    once_bodies.push((**once_body).clone());
-                }
-                _ => {
-                    if int_has_rel(factor)
-                        || int_has_ex_adom(factor)
-                        || int_has_temporal(factor)
-                        || int_has_ex_z(factor)
-                    {
-                        return None;
-                    }
-                    if !check_lia_convex_1d(factor, 0, false) {
-                        return None;
-                    }
-                    static_factors.push(factor.clone());
-                }
-            },
-            IntFormula::Atom(IntArithAtom::Congr { expr, modulus, rem })
-                if *modulus > 0 && !int_poly_mentions_any_above(expr, 1) =>
-            {
-                let Ok(Some(ConstIntAtom::Congr { expr: ce, .. })) =
-                    ConstIntAtom::from_int_atom(&IntArithAtom::Congr {
-                        expr: expr.clone(),
-                        modulus: *modulus,
-                        rem: rem.clone(),
-                    })
-                else {
-                    return None;
-                };
-                let dummy_stack = vec![None];
-                let (c, r_off) = eval_const_int_affine_with_stack(&ce, &dummy_stack, &[])?;
-                let piece = ExactCrtAcc::from_linear_congr(&c, &rem.sub(&r_off), *modulus);
-                static_crt.merge(piece);
-                if matches!(static_crt, ExactCrtAcc::Inconsistent) {
-                    return None;
-                }
-            }
-            _ => {
-                if int_has_rel(factor)
-                    || int_has_ex_adom(factor)
-                    || int_has_temporal(factor)
-                    || int_has_ex_z(factor)
-                {
-                    return None;
-                }
-                if !check_lia_convex_1d(factor, 0, false) {
-                    return None;
-                }
-                static_factors.push(factor.clone());
-            }
+fn resolve_rel_tuple<V: Clone>(
+    args: &[VarId],
+    stack: &[Option<V>],
+    env: &[V],
+) -> Option<Option<Vec<V>>> {
+    let mut tuple = Vec::with_capacity(args.len());
+    for &v in args {
+        if v < stack.len() {
+            let Some(val) = stack[stack.len() - 1 - v].clone() else {
+                return Some(None);
+            };
+            tuple.push(val);
+        } else {
+            let Some(val) = env.get(v - stack.len()).cloned() else {
+                return None;
+            };
+            tuple.push(val);
         }
     }
-
-    let window = window?;
-    let static_congr = match static_crt {
-        ExactCrtAcc::Any => None,
-        ExactCrtAcc::Mod { m, r } => Some((m, r)),
-        ExactCrtAcc::Inconsistent => return None,
-    };
-    Some(LiaHellyMonitorSpec {
-        window,
-        static_congr,
-        static_factors,
-        once_bodies,
-    })
+    Some(Some(tuple))
 }
 
-fn eval_target_free_int(
-    f: &IntFormula,
-    snap: &IntSnapshot,
-    adom: &[ExactInt],
-    stack: &mut Vec<Option<ExactInt>>,
-    env: &[ExactInt],
+fn eval_target_free<D: HellyDomain>(
+    f: &D::Formula,
+    snap: &D::Snap,
+    adom: &[D::Val],
+    stack: &mut Vec<Option<D::Val>>,
+    env: &[D::Val],
 ) -> Option<bool> {
-    enum Op<'a> {
-        Enter(&'a IntFormula),
+    enum Op<'a, F> {
+        Enter(&'a F),
         ExitNeg,
-        AfterConjLeft(&'a IntFormula),
-        AfterDisjLeft(&'a IntFormula),
-        ExAdomStep { p: &'a IntFormula, idx: usize },
+        AfterConjLeft(&'a F),
+        AfterDisjLeft(&'a F),
+        ExAdomStep { p: &'a F, idx: usize },
     }
     let orig_len = stack.len();
     let mut ops = vec![Op::Enter(f)];
     let mut vals: Vec<bool> = Vec::new();
     while let Some(op) = ops.pop() {
         match op {
-            Op::Enter(node) => match node {
-                IntFormula::Atom(a) => {
-                    let Ok(Some(ca)) = ConstIntAtom::from_int_atom(a) else {
+            Op::Enter(node) => match D::view(node) {
+                FormulaView::Atom(a) => match D::eval_target_free_atom(a, stack, env) {
+                    TargetFreeAtomEval::NonAffine => {
                         stack.truncate(orig_len);
                         return Some(false);
-                    };
-                    let b = match ca {
-                        ConstIntAtom::Cmp { op, lhs, rhs } => {
-                            let Some((_, l)) = eval_const_int_affine_with_stack(&lhs, stack, env)
-                            else {
-                                stack.truncate(orig_len);
-                                return None;
-                            };
-                            let Some((_, r)) = eval_const_int_affine_with_stack(&rhs, stack, env)
-                            else {
-                                stack.truncate(orig_len);
-                                return None;
-                            };
-                            match op {
-                                CmpOp::Eq => l.eq_int(&r),
-                                CmpOp::Ne => !l.eq_int(&r),
-                                CmpOp::Lt => l.lt_int(&r),
-                                CmpOp::Le => l.le_int(&r),
-                                CmpOp::Gt => r.lt_int(&l),
-                                CmpOp::Ge => r.le_int(&l),
-                            }
-                        }
-                        ConstIntAtom::Congr { expr, modulus, rem } => {
-                            let Some((_, val)) =
-                                eval_const_int_affine_with_stack(&expr, stack, env)
-                            else {
-                                stack.truncate(orig_len);
-                                return None;
-                            };
-                            let m = ExactInt::from_usize(modulus);
-                            let (_, diff_rem) = val.sub(&rem).div_rem_euclid_pos(&m);
-                            diff_rem.is_zero()
-                        }
-                    };
-                    vals.push(b);
-                }
-                IntFormula::Rel { rel, args } => {
-                    let mut tuple = Vec::with_capacity(args.len());
-                    let mut ok = true;
-                    for &v in args {
-                        if v < stack.len() {
-                            let Some(val) = stack[stack.len() - 1 - v].clone() else {
-                                ok = false;
-                                break;
-                            };
-                            tuple.push(val);
-                        } else {
-                            let Some(val) = env.get(v - stack.len()).cloned() else {
-                                stack.truncate(orig_len);
-                                return None;
-                            };
-                            tuple.push(val);
-                        }
                     }
-                    vals.push(ok && snap.holds(rel, &tuple));
+                    TargetFreeAtomEval::ShortEnv => {
+                        stack.truncate(orig_len);
+                        return None;
+                    }
+                    TargetFreeAtomEval::Bool(b) => vals.push(b),
+                },
+                FormulaView::Rel { rel, args } => {
+                    let Some(maybe_tuple) = resolve_rel_tuple(args, stack, env) else {
+                        stack.truncate(orig_len);
+                        return None;
+                    };
+                    vals.push(maybe_tuple.is_some_and(|tuple| D::snap_holds(snap, rel, &tuple)));
                 }
-                IntFormula::Tp(_) => vals.push(false),
-                IntFormula::Neg(p) => {
+                FormulaView::Tp(_) => vals.push(false),
+                FormulaView::Neg(p) => {
                     ops.push(Op::ExitNeg);
                     ops.push(Op::Enter(p));
                 }
-                IntFormula::Conj(p, q) => {
+                FormulaView::Conj(p, q) => {
                     ops.push(Op::AfterConjLeft(q));
                     ops.push(Op::Enter(p));
                 }
-                IntFormula::Disj(p, q) => {
+                FormulaView::Disj(p, q) => {
                     ops.push(Op::AfterDisjLeft(q));
                     ops.push(Op::Enter(p));
                 }
-                IntFormula::ExAdom(p) => {
+                FormulaView::ExAdom(p) => {
                     if adom.is_empty() {
                         vals.push(false);
                     } else {
@@ -3288,95 +2157,37 @@ fn eval_target_free_int(
     vals.pop()
 }
 
-struct LiaEvalAcc {
-    guard_ok: bool,
-    lower: Option<ExactInt>,
-    upper: Option<ExactInt>,
-    congr: ExactCrtAcc,
-    excl: Option<ExactInt>,
-    multi_excl: bool,
-}
-
-impl LiaEvalAcc {
-    fn new() -> Self {
-        Self {
-            guard_ok: true,
-            lower: None,
-            upper: None,
-            congr: ExactCrtAcc::Any,
-            excl: None,
-            multi_excl: false,
-        }
-    }
-
-    fn tighten_lower(&mut self, lb: ExactInt) {
-        self.lower = Some(match self.lower.take() {
-            None => lb,
-            Some(prev) => {
-                if prev.lt_int(&lb) {
-                    lb
-                } else {
-                    prev
-                }
-            }
-        });
-    }
-
-    fn tighten_upper(&mut self, ub: ExactInt) {
-        self.upper = Some(match self.upper.take() {
-            None => ub,
-            Some(prev) => {
-                if ub.lt_int(&prev) {
-                    ub
-                } else {
-                    prev
-                }
-            }
-        });
-    }
-
-    fn add_excl(&mut self, x: ExactInt) {
-        if let Some(prev) = &self.excl {
-            if !prev.eq_int(&x) {
-                self.multi_excl = true;
-            }
-        } else {
-            self.excl = Some(x);
-        }
-    }
-}
-
-fn eval_lia_helly_node(
-    node: &IntFormula,
+fn eval_helly_node<D: HellyDomain>(
+    node: &D::Formula,
     negated: bool,
-    snap: &IntSnapshot,
-    adom: &[ExactInt],
-    stack: &mut Vec<Option<ExactInt>>,
-    env: &[ExactInt],
-    acc: &mut LiaEvalAcc,
+    snap: &D::Snap,
+    adom: &[D::Val],
+    stack: &mut Vec<Option<D::Val>>,
+    env: &[D::Val],
+    acc: &mut D::Acc,
 ) -> Option<()> {
-    enum Op<'a> {
-        Eval(&'a IntFormula, bool),
+    enum Op<'a, F, V> {
+        Eval(&'a F, bool),
         PopStack(usize),
         TupleStep {
-            inner: &'a IntFormula,
-            top_conjs: Vec<&'a IntFormula>,
+            inner: &'a F,
+            top_conjs: Vec<&'a F>,
             base_len: usize,
             extra_slots: usize,
         },
         RelIter {
-            inner: &'a IntFormula,
-            top_conjs: Vec<&'a IntFormula>,
+            inner: &'a F,
+            top_conjs: Vec<&'a F>,
             base_len: usize,
             extra_slots: usize,
             args: &'a [VarId],
-            tuples: &'a [Vec<ExactInt>],
+            tuples: &'a [Vec<V>],
             idx: usize,
             set_positions: Vec<usize>,
         },
         AdomIter {
-            inner: &'a IntFormula,
-            top_conjs: Vec<&'a IntFormula>,
+            inner: &'a F,
+            top_conjs: Vec<&'a F>,
             base_len: usize,
             extra_slots: usize,
             fallback_idx: usize,
@@ -3388,144 +2199,81 @@ fn eval_lia_helly_node(
     while let Some(op) = ops.pop() {
         match op {
             Op::Eval(cur_node, cur_neg) => {
-                if !acc.guard_ok || acc.multi_excl {
+                if !acc.guard_ok() || acc.multi_excl() {
                     continue;
                 }
                 let target_v = stack.len() - 1;
-                match cur_node {
-                    IntFormula::Atom(a) => {
-                        let Ok(Some(ca)) = ConstIntAtom::from_int_atom(a) else {
-                            acc.multi_excl = true;
-                            continue;
-                        };
-                        match ca {
-                            ConstIntAtom::Cmp { op, lhs, rhs } => {
-                                let (cl, rl) = eval_const_int_affine_with_stack(&lhs, stack, env)?;
-                                let (cr, rr) = eval_const_int_affine_with_stack(&rhs, stack, env)?;
-                                let coeff = cl.sub(&cr);
-                                let rhs_val = rr.sub(&rl);
-                                let eff_op = if cur_neg { neg_cmp_op(op) } else { op };
-                                match lia_sign_split_bound(&coeff, &rhs_val, eff_op) {
-                                    LiaSplitBound::Guard(ok) => acc.guard_ok &= ok,
-                                    LiaSplitBound::Lower(lb) => acc.tighten_lower(lb),
-                                    LiaSplitBound::Upper(ub) => acc.tighten_upper(ub),
-                                    LiaSplitBound::Exact(x) => {
-                                        acc.tighten_lower(x.clone());
-                                        acc.tighten_upper(x);
-                                    }
-                                    LiaSplitBound::Neq(x) => acc.add_excl(x),
+                let view = D::view(cur_node);
+                match view {
+                    FormulaView::Atom(a) => {
+                        D::eval_helly_atom(a, cur_neg, stack, env, acc)?;
+                    }
+                    FormulaView::Rel { .. } => {
+                        let holds = eval_target_free::<D>(cur_node, snap, adom, stack, env)?;
+                        acc.and_guard_ok(if cur_neg { !holds } else { holds });
+                    }
+                    FormulaView::Neg(p) => ops.push(Op::Eval(p, !cur_neg)),
+                    FormulaView::Conj(p, q) | FormulaView::Disj(p, q) => {
+                        let is_and_branch = matches!(view, FormulaView::Conj(..)) != cur_neg;
+                        if is_and_branch {
+                            ops.push(Op::Eval(q, cur_neg));
+                            ops.push(Op::Eval(p, cur_neg));
+                        } else {
+                            let m1 = mentions_var::<D>(p, target_v);
+                            let m2 = mentions_var::<D>(q, target_v);
+                            let lit_true = |b: bool| if cur_neg { !b } else { b };
+                            match (m1, m2) {
+                                (false, false) => {
+                                    let ok = lit_true(eval_target_free::<D>(
+                                        p, snap, adom, stack, env,
+                                    )?) || lit_true(eval_target_free::<D>(
+                                        q, snap, adom, stack, env,
+                                    )?);
+                                    acc.and_guard_ok(ok);
                                 }
-                            }
-                            ConstIntAtom::Congr { expr, modulus, rem } => {
-                                let (coeff, off) =
-                                    eval_const_int_affine_with_stack(&expr, stack, env)?;
-                                if coeff.is_zero() {
-                                    let m = ExactInt::from_usize(modulus);
-                                    let (_, diff_rem) = off.sub(&rem).div_rem_euclid_pos(&m);
-                                    let holds = diff_rem.is_zero();
-                                    acc.guard_ok &= if cur_neg { !holds } else { holds };
-                                } else if cur_neg {
-                                    acc.multi_excl = true;
-                                } else {
-                                    let piece = ExactCrtAcc::from_linear_congr(
-                                        &coeff,
-                                        &rem.sub(&off),
-                                        modulus,
-                                    );
-                                    acc.congr.merge(piece);
-                                    if matches!(acc.congr, ExactCrtAcc::Inconsistent) {
-                                        acc.guard_ok = false;
+                                (false, true) => {
+                                    if !lit_true(eval_target_free::<D>(p, snap, adom, stack, env)?)
+                                    {
+                                        ops.push(Op::Eval(q, cur_neg));
                                     }
                                 }
+                                (true, false) => {
+                                    if !lit_true(eval_target_free::<D>(q, snap, adom, stack, env)?)
+                                    {
+                                        ops.push(Op::Eval(p, cur_neg));
+                                    }
+                                }
+                                (true, true) => acc.set_multi_excl(),
                             }
                         }
                     }
-                    IntFormula::Rel { .. } => {
-                        let holds = eval_target_free_int(cur_node, snap, adom, stack, env)?;
-                        let ok = if cur_neg { !holds } else { holds };
-                        acc.guard_ok &= ok;
-                    }
-                    IntFormula::Neg(p) => ops.push(Op::Eval(p, !cur_neg)),
-                    IntFormula::Conj(p, q) if !cur_neg => {
-                        ops.push(Op::Eval(q, false));
-                        ops.push(Op::Eval(p, false));
-                    }
-                    IntFormula::Conj(p, q) => {
-                        let m1 = int_mentions_var(p, target_v);
-                        let m2 = int_mentions_var(q, target_v);
-                        match (m1, m2) {
-                            (false, false) => {
-                                let ok = !(eval_target_free_int(p, snap, adom, stack, env)?
-                                    && eval_target_free_int(q, snap, adom, stack, env)?);
-                                acc.guard_ok &= ok;
-                            }
-                            (false, true) => {
-                                if eval_target_free_int(p, snap, adom, stack, env)? {
-                                    ops.push(Op::Eval(q, true));
-                                }
-                            }
-                            (true, false) => {
-                                if eval_target_free_int(q, snap, adom, stack, env)? {
-                                    ops.push(Op::Eval(p, true));
-                                }
-                            }
-                            (true, true) => acc.multi_excl = true,
-                        }
-                    }
-                    IntFormula::Disj(p, q) if cur_neg => {
-                        ops.push(Op::Eval(q, true));
-                        ops.push(Op::Eval(p, true));
-                    }
-                    IntFormula::Disj(p, q) => {
-                        let m1 = int_mentions_var(p, target_v);
-                        let m2 = int_mentions_var(q, target_v);
-                        match (m1, m2) {
-                            (false, false) => {
-                                let ok = eval_target_free_int(p, snap, adom, stack, env)?
-                                    || eval_target_free_int(q, snap, adom, stack, env)?;
-                                acc.guard_ok &= ok;
-                            }
-                            (false, true) => {
-                                if !eval_target_free_int(p, snap, adom, stack, env)? {
-                                    ops.push(Op::Eval(q, false));
-                                }
-                            }
-                            (true, false) => {
-                                if !eval_target_free_int(q, snap, adom, stack, env)? {
-                                    ops.push(Op::Eval(p, false));
-                                }
-                            }
-                            (true, true) => acc.multi_excl = true,
-                        }
-                    }
-                    IntFormula::ExAdom(p) => {
+                    FormulaView::ExAdom(p) => {
                         let Some(next_target) = target_v.checked_add(1) else {
-                            acc.multi_excl = true;
+                            acc.set_multi_excl();
                             continue;
                         };
-                        if !int_mentions_var(p, next_target) {
+                        if !mentions_var::<D>(p, next_target) {
                             let inner_ok =
-                                eval_target_free_int(cur_node, snap, adom, stack, env)?;
-                            let ok = if cur_neg { !inner_ok } else { inner_ok };
-                            acc.guard_ok &= ok;
+                                eval_target_free::<D>(cur_node, snap, adom, stack, env)?;
+                            acc.and_guard_ok(if cur_neg { !inner_ok } else { inner_ok });
                             continue;
                         }
                         if !cur_neg {
-                            acc.multi_excl = true;
+                            acc.set_multi_excl();
                             continue;
                         }
-                        let mut inner: &IntFormula = p.as_ref();
+                        let mut inner: &D::Formula = p;
                         let mut extra_slots: usize = 1;
-                        while let IntFormula::ExAdom(next) = inner {
+                        while let FormulaView::ExAdom(next) = D::view(inner) {
                             extra_slots += 1;
-                            inner = next.as_ref();
+                            inner = next;
                         }
                         let base_len = stack.len();
                         for _ in 0..extra_slots {
                             stack.push(None);
                         }
                         let mut top_conjs = Vec::new();
-                        collect_int_conj_refs(inner, &mut top_conjs);
+                        collect_conj_refs::<D>(inner, &mut top_conjs);
                         ops.push(Op::PopStack(extra_slots));
                         ops.push(Op::TupleStep {
                             inner,
@@ -3534,13 +2282,11 @@ fn eval_lia_helly_node(
                             extra_slots,
                         });
                     }
-                    _ => acc.multi_excl = true,
+                    _ => acc.set_multi_excl(),
                 }
             }
             Op::PopStack(count) => {
-                for _ in 0..count {
-                    stack.pop();
-                }
+                stack.truncate(stack.len() - count);
             }
             Op::TupleStep {
                 inner,
@@ -3548,7 +2294,7 @@ fn eval_lia_helly_node(
                 base_len,
                 extra_slots,
             } => {
-                if !acc.guard_ok || acc.multi_excl {
+                if !acc.guard_ok() || acc.multi_excl() {
                     continue;
                 }
                 let full_len = base_len + extra_slots;
@@ -3557,16 +2303,16 @@ fn eval_lia_helly_node(
                     ops.push(Op::Eval(inner, true));
                     continue;
                 };
-                let mut matched_rel: Option<(&[VarId], &[Vec<ExactInt>])> = None;
+                let mut matched_rel: Option<(&[VarId], &[Vec<D::Val>])> = None;
                 for &c in &top_conjs {
-                    if let IntFormula::Rel { rel, args } = c {
+                    if let FormulaView::Rel { rel, args } = D::view(c) {
                         let binds_unbound = args.iter().any(|&v| {
                             v < full_len
                                 && full_len - 1 - v >= base_len
                                 && stack[full_len - 1 - v].is_none()
                         });
                         if binds_unbound {
-                            matched_rel = Some((args.as_slice(), snap.tuples_for(rel)));
+                            matched_rel = Some((args, D::snap_tuples_for(snap, rel)));
                             break;
                         }
                     }
@@ -3602,72 +2348,64 @@ fn eval_lia_helly_node(
                 tuples,
                 mut idx,
                 mut set_positions,
-            } => {
-                for pos in set_positions.drain(..) {
-                    stack[pos] = None;
+            } => loop {
+                clear_slot_positions(stack, &mut set_positions);
+                if !acc.guard_ok() || acc.multi_excl() || idx >= tuples.len() {
+                    break;
                 }
-                if !acc.guard_ok || acc.multi_excl {
+                let tuple = &tuples[idx];
+                idx += 1;
+                if tuple.len() != args.len() {
                     continue;
                 }
                 let full_len = base_len + extra_slots;
-                while idx < tuples.len() {
-                    let tuple = &tuples[idx];
-                    if tuple.len() != args.len() {
-                        idx += 1;
-                        continue;
-                    }
-                    let mut ok = true;
-                    for (&v, val) in args.iter().zip(tuple.iter()) {
-                        if v < full_len {
-                            let s_idx = full_len - 1 - v;
-                            if s_idx == 0 {
+                let mut ok = true;
+                for (&v, val) in args.iter().zip(tuple.iter()) {
+                    if v < full_len {
+                        let s_idx = full_len - 1 - v;
+                        if s_idx == 0 {
+                            ok = false;
+                            break;
+                        }
+                        if let Some(existing) = &stack[s_idx] {
+                            if !D::val_eq(existing, val) {
                                 ok = false;
                                 break;
-                            }
-                            if let Some(existing) = &stack[s_idx] {
-                                if !existing.eq_int(val) {
-                                    ok = false;
-                                    break;
-                                }
-                            } else {
-                                stack[s_idx] = Some(val.clone());
-                                set_positions.push(s_idx);
                             }
                         } else {
-                            let Some(ev) = env.get(v - full_len) else {
-                                return None;
-                            };
-                            if !ev.eq_int(val) {
-                                ok = false;
-                                break;
-                            }
+                            stack[s_idx] = Some(val.clone());
+                            set_positions.push(s_idx);
+                        }
+                    } else {
+                        let Some(ev) = env.get(v - full_len) else {
+                            return None;
+                        };
+                        if !D::val_eq(ev, val) {
+                            ok = false;
+                            break;
                         }
                     }
-                    if ok {
-                        ops.push(Op::RelIter {
-                            inner,
-                            top_conjs: top_conjs.clone(),
-                            base_len,
-                            extra_slots,
-                            args,
-                            tuples,
-                            idx: idx + 1,
-                            set_positions,
-                        });
-                        ops.push(Op::TupleStep {
-                            inner,
-                            top_conjs,
-                            base_len,
-                            extra_slots,
-                        });
-                        break;
-                    }
-                    for pos in set_positions.drain(..) {
-                        stack[pos] = None;
-                    }
-                    idx += 1;
                 }
-            }
+                if ok {
+                    ops.push(Op::RelIter {
+                        inner,
+                        top_conjs: top_conjs.clone(),
+                        base_len,
+                        extra_slots,
+                        args,
+                        tuples,
+                        idx,
+                        set_positions,
+                    });
+                    ops.push(Op::TupleStep {
+                        inner,
+                        top_conjs,
+                        base_len,
+                        extra_slots,
+                    });
+                    break;
+                }
+            },
             Op::AdomIter {
                 inner,
                 top_conjs,
@@ -3679,7 +2417,7 @@ fn eval_lia_helly_node(
                 if idx > 0 {
                     stack[fallback_idx] = None;
                 }
-                if !acc.guard_ok || acc.multi_excl {
+                if !acc.guard_ok() || acc.multi_excl() {
                     continue;
                 }
                 if idx < adom.len() {
@@ -3705,6 +2443,558 @@ fn eval_lia_helly_node(
     Some(())
 }
 
+fn eval_helly_factors<D: HellyDomain>(
+    static_factors: &[D::Formula],
+    once_bodies: &[D::Formula],
+    snap: &D::Snap,
+    adom: &[D::Val],
+    env: &[D::Val],
+    acc: &mut D::Acc,
+) -> Option<()> {
+    let mut stack = vec![None];
+    for sf in static_factors {
+        if !acc.guard_ok() || acc.multi_excl() {
+            break;
+        }
+        eval_helly_node::<D>(sf, false, snap, adom, &mut stack, env, acc)?;
+    }
+    for ob in once_bodies {
+        if !acc.guard_ok() || acc.multi_excl() {
+            break;
+        }
+        eval_helly_node::<D>(ob, true, snap, adom, &mut stack, env, acc)?;
+    }
+    Some(())
+}
+
+fn extract_helly_from_body<D: HellyDomain>(
+    body: &D::Formula,
+    build_spec: bool,
+) -> Option<Option<D::MonitorSpec>> {
+    if scan_features::<D>(body).has_tp {
+        return None;
+    }
+    let mut factors = Vec::new();
+    collect_conj_refs::<D>(body, &mut factors);
+    let mut window: Option<&ExactRat> = None;
+    let mut state = D::ExtractState::default();
+    let mut static_factors = Vec::new();
+    let mut once_bodies = Vec::new();
+
+    for factor in factors {
+        if let FormulaView::Neg(inner) = D::view(factor) {
+            if let FormulaView::Once(iv, once_body) = D::view(inner) {
+                if is_closed_zero_window(iv) {
+                    let RightBound::Finite(w) = &iv.right else {
+                        return None;
+                    };
+                    if let Some(prev_w) = window {
+                        if !w.eq_rat(prev_w) {
+                            return None;
+                        }
+                    } else {
+                        window = Some(w);
+                    }
+                    check_convex_1d::<D>(once_body, 0, true, true, false)?;
+                    if build_spec {
+                        once_bodies.push(once_body.clone());
+                    }
+                    continue;
+                }
+            }
+        }
+        if D::try_absorb_static_factor(factor, &mut state)? {
+            continue;
+        }
+        let feat = scan_features::<D>(factor);
+        if feat.has_rel || feat.has_ex_adom || feat.has_temporal || feat.has_ex_target {
+            return None;
+        }
+        check_convex_1d::<D>(factor, 0, false, true, false)?;
+        if build_spec {
+            static_factors.push(factor.clone());
+        }
+    }
+
+    let window = window?;
+    if !build_spec {
+        return Some(None);
+    }
+    Some(Some(D::build_monitor_spec(
+        window.clone(),
+        state,
+        static_factors,
+        once_bodies,
+    )?))
+}
+
+impl HellyDomain for LraDomain {
+    type Formula = CoreFormula;
+    type Atom = ArithAtom;
+    type Snap = Snapshot;
+    type Val = ExactRat;
+    type AffineExpr = ConstAffineExpr;
+    type Acc = LraEvalAcc;
+    type MonitorSpec = LraHellyMonitorSpec;
+    type ExtractState = ();
+
+    fn view(f: &CoreFormula) -> FormulaView<'_, CoreFormula, ArithAtom> {
+        match f {
+            CoreFormula::Atom(a) => FormulaView::Atom(a),
+            CoreFormula::Rel { rel, args } => FormulaView::Rel { rel, args },
+            CoreFormula::Tp(v) => FormulaView::Tp(*v),
+            CoreFormula::Neg(p) => FormulaView::Neg(p),
+            CoreFormula::Conj(p, q) => FormulaView::Conj(p, q),
+            CoreFormula::Disj(p, q) => FormulaView::Disj(p, q),
+            CoreFormula::ExAdom(p) => FormulaView::ExAdom(p),
+            CoreFormula::ExR(p) => FormulaView::ExTarget(p),
+            CoreFormula::Prev(iv, p) => FormulaView::Prev(iv, p),
+            CoreFormula::Once(iv, p) => FormulaView::Once(iv, p),
+            CoreFormula::Since(iv, p, q) => FormulaView::Since(iv, p, q),
+            CoreFormula::Next(_, p) | CoreFormula::Eventually(_, p) => FormulaView::FutureUnary(p),
+            CoreFormula::Until(_, p, q) => FormulaView::FutureBinary(p, q),
+        }
+    }
+
+    fn atom_is_affine(a: &ArithAtom) -> bool {
+        ConstAffineAtom::from_arith_atom(a).is_some()
+    }
+
+    fn atom_mentions_var(a: &ArithAtom, target: VarId) -> bool {
+        poly_mentions_any(&a.lhs, |v| v == target) || poly_mentions_any(&a.rhs, |v| v == target)
+    }
+
+    fn atom_mentions_any_below(a: &ArithAtom, bound: VarId) -> bool {
+        poly_mentions_any(&a.lhs, |v| v < bound) || poly_mentions_any(&a.rhs, |v| v < bound)
+    }
+
+    fn classify_atom_target(
+        a: &ArithAtom,
+        target: VarId,
+        negated: bool,
+        allow_ne: bool,
+    ) -> Option<BoundDir> {
+        classify_lra_atom_target(a, target, negated, allow_ne)
+    }
+
+    fn affine_view(e: &ConstAffineExpr) -> AffineView<'_, ConstAffineExpr, ExactRat> {
+        match e {
+            ConstAffineExpr::Const(q) => AffineView::Const(q),
+            ConstAffineExpr::Var(v) => AffineView::Var(*v),
+            ConstAffineExpr::Add(a, b) => AffineView::Add(a, b),
+            ConstAffineExpr::Sub(a, b) => AffineView::Sub(a, b),
+            ConstAffineExpr::Smul(q, a) => AffineView::Smul(q, a),
+        }
+    }
+
+    fn val_zero() -> ExactRat {
+        ExactRat::zero()
+    }
+
+    fn val_one() -> ExactRat {
+        ExactRat::one()
+    }
+
+    fn val_add(a: &ExactRat, b: &ExactRat) -> ExactRat {
+        a.add(b)
+    }
+
+    fn val_mul(a: &ExactRat, b: &ExactRat) -> ExactRat {
+        a.mul(b)
+    }
+
+    fn val_neg(a: &ExactRat) -> ExactRat {
+        a.neg()
+    }
+
+    fn val_eq(a: &ExactRat, b: &ExactRat) -> bool {
+        a.eq_rat(b)
+    }
+
+    fn snap_holds(snap: &Snapshot, rel: &str, tuple: &[ExactRat]) -> bool {
+        snap.holds(rel, tuple)
+    }
+
+    fn snap_tuples_for<'a>(snap: &'a Snapshot, rel: &str) -> &'a [Vec<ExactRat>] {
+        snap.tuples_for(rel)
+    }
+
+    fn try_absorb_static_factor(_: &CoreFormula, _: &mut ()) -> Option<bool> {
+        Some(false)
+    }
+
+    fn build_monitor_spec(
+        window: ExactRat,
+        _: (),
+        static_factors: Vec<CoreFormula>,
+        once_bodies: Vec<CoreFormula>,
+    ) -> Option<LraHellyMonitorSpec> {
+        Some(LraHellyMonitorSpec {
+            window,
+            static_factors,
+            once_bodies,
+        })
+    }
+
+    fn eval_target_free_atom(
+        a: &ArithAtom,
+        stack: &[Option<ExactRat>],
+        env: &[ExactRat],
+    ) -> TargetFreeAtomEval {
+        let Some(ca) = ConstAffineAtom::from_arith_atom(a) else {
+            return TargetFreeAtomEval::NonAffine;
+        };
+        let Some((_, l)) = eval_affine_with_stack::<Self>(&ca.lhs, stack, env) else {
+            return TargetFreeAtomEval::ShortEnv;
+        };
+        let Some((_, r)) = eval_affine_with_stack::<Self>(&ca.rhs, stack, env) else {
+            return TargetFreeAtomEval::ShortEnv;
+        };
+        TargetFreeAtomEval::Bool(ca.op.eval_rat(&l, &r))
+    }
+
+    fn eval_helly_atom(
+        a: &ArithAtom,
+        negated: bool,
+        stack: &[Option<ExactRat>],
+        env: &[ExactRat],
+        acc: &mut LraEvalAcc,
+    ) -> Option<()> {
+        let Some(ca) = ConstAffineAtom::from_arith_atom(a) else {
+            acc.multi_excl = true;
+            return Some(());
+        };
+        let (cl, rl) = eval_affine_with_stack::<Self>(&ca.lhs, stack, env)?;
+        let (cr, rr) = eval_affine_with_stack::<Self>(&ca.rhs, stack, env)?;
+        let coeff = cl.sub(&cr);
+        let rhs = rr.sub(&rl);
+        let eff_op = if negated { neg_cmp_op(ca.op) } else { ca.op };
+        match sign_split_bound(&coeff, &rhs, eff_op) {
+            SignSplitBound::Guard(ok) => acc.guard_ok &= ok,
+            SignSplitBound::Bound { op, threshold } => match op {
+                CmpOp::Gt | CmpOp::Ge => acc.tighten_lower(LowerBound::Finite {
+                    val: threshold,
+                    strict: op == CmpOp::Gt,
+                }),
+                CmpOp::Lt | CmpOp::Le => acc.tighten_upper(UpperBound::Finite {
+                    val: threshold,
+                    strict: op == CmpOp::Lt,
+                }),
+                CmpOp::Eq => {
+                    acc.tighten_lower(LowerBound::Finite {
+                        val: threshold.clone(),
+                        strict: false,
+                    });
+                    acc.tighten_upper(UpperBound::Finite {
+                        val: threshold,
+                        strict: false,
+                    });
+                }
+                CmpOp::Ne => acc.add_excl(threshold),
+            },
+        }
+        Some(())
+    }
+}
+
+impl HellyDomain for LiaDomain {
+    type Formula = IntFormula;
+    type Atom = IntArithAtom;
+    type Snap = IntSnapshot;
+    type Val = ExactInt;
+    type AffineExpr = ConstIntAffineExpr;
+    type Acc = LiaEvalAcc;
+    type MonitorSpec = LiaHellyMonitorSpec;
+    type ExtractState = ExactCrtAcc;
+
+    fn view(f: &IntFormula) -> FormulaView<'_, IntFormula, IntArithAtom> {
+        match f {
+            IntFormula::Atom(a) => FormulaView::Atom(a),
+            IntFormula::Rel { rel, args } => FormulaView::Rel { rel, args },
+            IntFormula::Tp(v) => FormulaView::Tp(*v),
+            IntFormula::Neg(p) => FormulaView::Neg(p),
+            IntFormula::Conj(p, q) => FormulaView::Conj(p, q),
+            IntFormula::Disj(p, q) => FormulaView::Disj(p, q),
+            IntFormula::ExAdom(p) => FormulaView::ExAdom(p),
+            IntFormula::ExZ(p) => FormulaView::ExTarget(p),
+            IntFormula::Prev(iv, p) => FormulaView::Prev(iv, p),
+            IntFormula::Once(iv, p) => FormulaView::Once(iv, p),
+            IntFormula::Since(iv, p, q) => FormulaView::Since(iv, p, q),
+            IntFormula::Next(_, p) | IntFormula::Eventually(_, p) => FormulaView::FutureUnary(p),
+            IntFormula::Until(_, p, q) => FormulaView::FutureBinary(p, q),
+        }
+    }
+
+    fn atom_is_affine(a: &IntArithAtom) -> bool {
+        matches!(ConstIntAtom::from_int_atom(a), Ok(Some(_)))
+    }
+
+    fn atom_mentions_var(a: &IntArithAtom, target: VarId) -> bool {
+        int_atom_mentions_any(a, |v| v == target)
+    }
+
+    fn atom_mentions_any_below(a: &IntArithAtom, bound: VarId) -> bool {
+        int_atom_mentions_any(a, |v| v < bound)
+    }
+
+    fn classify_atom_target(
+        a: &IntArithAtom,
+        target: VarId,
+        negated: bool,
+        _allow_ne: bool,
+    ) -> Option<BoundDir> {
+        let Ok(Some(ca)) = ConstIntAtom::from_int_atom(a) else {
+            return None;
+        };
+        if !Self::atom_mentions_var(a, target) {
+            return Some(BoundDir::None);
+        }
+        match ca {
+            ConstIntAtom::Cmp { .. } => Some(BoundDir::None),
+            ConstIntAtom::Congr { .. } => (!negated).then_some(BoundDir::None),
+        }
+    }
+
+    fn affine_view(e: &ConstIntAffineExpr) -> AffineView<'_, ConstIntAffineExpr, ExactInt> {
+        match e {
+            ConstIntAffineExpr::Const(c) => AffineView::Const(c),
+            ConstIntAffineExpr::Var(v) => AffineView::Var(*v),
+            ConstIntAffineExpr::Add(a, b) => AffineView::Add(a, b),
+            ConstIntAffineExpr::Sub(a, b) => AffineView::Sub(a, b),
+            ConstIntAffineExpr::Smul(q, a) => AffineView::Smul(q, a),
+        }
+    }
+
+    fn val_zero() -> ExactInt {
+        ExactInt::zero()
+    }
+
+    fn val_one() -> ExactInt {
+        ExactInt::one()
+    }
+
+    fn val_add(a: &ExactInt, b: &ExactInt) -> ExactInt {
+        a.add(b)
+    }
+
+    fn val_mul(a: &ExactInt, b: &ExactInt) -> ExactInt {
+        a.mul(b)
+    }
+
+    fn val_neg(a: &ExactInt) -> ExactInt {
+        a.neg()
+    }
+
+    fn val_eq(a: &ExactInt, b: &ExactInt) -> bool {
+        a.eq_int(b)
+    }
+
+    fn snap_holds(snap: &IntSnapshot, rel: &str, tuple: &[ExactInt]) -> bool {
+        snap.holds(rel, tuple)
+    }
+
+    fn snap_tuples_for<'a>(snap: &'a IntSnapshot, rel: &str) -> &'a [Vec<ExactInt>] {
+        snap.tuples_for(rel)
+    }
+
+    fn try_absorb_static_factor(
+        factor: &IntFormula,
+        state: &mut ExactCrtAcc,
+    ) -> Option<bool> {
+        let IntFormula::Atom(a @ IntArithAtom::Congr { expr, modulus, rem }) = factor else {
+            return Some(false);
+        };
+        if *modulus == 0 || int_poly_mentions_any(expr, |v| v >= 1) {
+            return Some(false);
+        }
+        let Ok(Some(ConstIntAtom::Congr { expr: ce, .. })) = ConstIntAtom::from_int_atom(a)
+        else {
+            return None;
+        };
+        let (c, r_off) = eval_affine_with_stack::<Self>(&ce, &[None], &[])?;
+        let piece = ExactCrtAcc::from_linear_congr(&c, &rem.sub(&r_off), *modulus);
+        state.merge(piece);
+        if matches!(state, ExactCrtAcc::Inconsistent) {
+            return None;
+        }
+        Some(true)
+    }
+
+    fn build_monitor_spec(
+        window: ExactRat,
+        state: ExactCrtAcc,
+        static_factors: Vec<IntFormula>,
+        once_bodies: Vec<IntFormula>,
+    ) -> Option<LiaHellyMonitorSpec> {
+        let static_congr = state.into_pair()?;
+        Some(LiaHellyMonitorSpec {
+            window,
+            static_congr,
+            static_factors,
+            once_bodies,
+        })
+    }
+
+    fn eval_target_free_atom(
+        a: &IntArithAtom,
+        stack: &[Option<ExactInt>],
+        env: &[ExactInt],
+    ) -> TargetFreeAtomEval {
+        let Ok(Some(ca)) = ConstIntAtom::from_int_atom(a) else {
+            return TargetFreeAtomEval::NonAffine;
+        };
+        let b = match ca {
+            ConstIntAtom::Cmp { op, lhs, rhs } => {
+                let Some((_, l)) = eval_affine_with_stack::<Self>(&lhs, stack, env) else {
+                    return TargetFreeAtomEval::ShortEnv;
+                };
+                let Some((_, r)) = eval_affine_with_stack::<Self>(&rhs, stack, env) else {
+                    return TargetFreeAtomEval::ShortEnv;
+                };
+                match op {
+                    CmpOp::Eq => l.eq_int(&r),
+                    CmpOp::Ne => !l.eq_int(&r),
+                    CmpOp::Lt => l.lt_int(&r),
+                    CmpOp::Le => l.le_int(&r),
+                    CmpOp::Gt => r.lt_int(&l),
+                    CmpOp::Ge => r.le_int(&l),
+                }
+            }
+            ConstIntAtom::Congr { expr, modulus, rem } => {
+                let Some((_, val)) = eval_affine_with_stack::<Self>(&expr, stack, env) else {
+                    return TargetFreeAtomEval::ShortEnv;
+                };
+                int_congr_holds(&val, &rem, modulus)
+            }
+        };
+        TargetFreeAtomEval::Bool(b)
+    }
+
+    fn eval_helly_atom(
+        a: &IntArithAtom,
+        negated: bool,
+        stack: &[Option<ExactInt>],
+        env: &[ExactInt],
+        acc: &mut LiaEvalAcc,
+    ) -> Option<()> {
+        let Ok(Some(ca)) = ConstIntAtom::from_int_atom(a) else {
+            acc.multi_excl = true;
+            return Some(());
+        };
+        match ca {
+            ConstIntAtom::Cmp { op, lhs, rhs } => {
+                let (cl, rl) = eval_affine_with_stack::<Self>(&lhs, stack, env)?;
+                let (cr, rr) = eval_affine_with_stack::<Self>(&rhs, stack, env)?;
+                let coeff = cl.sub(&cr);
+                let rhs_val = rr.sub(&rl);
+                let eff_op = if negated { neg_cmp_op(op) } else { op };
+                match lia_sign_split_bound(&coeff, &rhs_val, eff_op) {
+                    LiaSplitBound::Guard(ok) => acc.guard_ok &= ok,
+                    LiaSplitBound::Lower(lb) => acc.tighten_lower(lb),
+                    LiaSplitBound::Upper(ub) => acc.tighten_upper(ub),
+                    LiaSplitBound::Exact(x) => {
+                        acc.tighten_lower(x.clone());
+                        acc.tighten_upper(x);
+                    }
+                    LiaSplitBound::Neq(x) => acc.add_excl(x),
+                }
+            }
+            ConstIntAtom::Congr { expr, modulus, rem } => {
+                let (coeff, off) = eval_affine_with_stack::<Self>(&expr, stack, env)?;
+                if coeff.is_zero() {
+                    let holds = int_congr_holds(&off, &rem, modulus);
+                    acc.guard_ok &= if negated { !holds } else { holds };
+                } else if negated {
+                    acc.multi_excl = true;
+                } else {
+                    let piece = ExactCrtAcc::from_linear_congr(&coeff, &rem.sub(&off), modulus);
+                    acc.congr.merge(piece);
+                    if matches!(acc.congr, ExactCrtAcc::Inconsistent) {
+                        acc.guard_ok = false;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+impl LraHellyMonitorSpec {
+    /// Extract a validated `LraHellyMonitorSpec` from `ExR(body)` if and only if
+    /// [`classify_lra_online`] returns [`OnlineLraClass::LraHellyWindow`].
+    pub fn extract(f: &CoreFormula) -> Option<Self> {
+        if !f.is_past_only() || !f.all_intervals_well_formed() || !f.event_guarded_adom() {
+            return None;
+        }
+        let CoreFormula::ExR(body) = f else {
+            return None;
+        };
+        extract_helly_from_body::<LraDomain>(body, true).flatten()
+    }
+
+    pub fn window(&self) -> &ExactRat {
+        &self.window
+    }
+
+    pub fn min_env_len(&self) -> usize {
+        self.static_factors
+            .iter()
+            .chain(self.once_bodies.iter())
+            .map(|f| f.min_env_len_at(1))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Evaluate all active-domain universal constraints at a single event `(snap, env)`.
+    ///
+    /// Returns `None` if `snap`/`env` contains malformed rationals, `env` is shorter than
+    /// `self.min_env_len()`, or two or more distinct finite exclusions hold simultaneously at this
+    /// event while `guard_ok == true`, signaling safe dynamic fallback to `CTRAPlan`.
+    pub fn eval_event(&self, snap: &Snapshot, env: &[ExactRat]) -> Option<LraHellyEventEval> {
+        if !snap.is_wf()
+            || !env.iter().all(crate::trace::exact_rat_is_wf)
+            || env.len() < self.min_env_len()
+        {
+            return None;
+        }
+        let adom = snap.active_domain_values();
+        let mut acc = LraEvalAcc::new();
+        eval_helly_factors::<LraDomain>(
+            &self.static_factors,
+            &self.once_bodies,
+            snap,
+            &adom,
+            env,
+            &mut acc,
+        )?;
+        if !acc.guard_ok {
+            return Some(LraHellyEventEval {
+                guard_ok: false,
+                lower: None,
+                upper: None,
+                excl: None,
+            });
+        }
+        if acc.multi_excl {
+            return None;
+        }
+        let lower = match acc.lower {
+            Some(LowerBound::Finite { val, strict }) => Some((val, strict)),
+            _ => None,
+        };
+        let upper = match acc.upper {
+            Some(UpperBound::Finite { val, strict }) => Some((val, strict)),
+            _ => None,
+        };
+        Some(LraHellyEventEval {
+            guard_ok: true,
+            lower,
+            upper,
+            excl: acc.excl,
+        })
+    }
+}
+
 impl LiaHellyMonitorSpec {
     /// Extract a validated `LiaHellyMonitorSpec` from `ExZ(body)` if and only if
     /// [`classify_lia_online`] returns [`OnlineLiaClass::LiaHellyWindow`].
@@ -3719,7 +3009,7 @@ impl LiaHellyMonitorSpec {
         let IntFormula::ExZ(body) = f else {
             return None;
         };
-        extract_lia_helly_from_body(body)
+        extract_helly_from_body::<LiaDomain>(body, true).flatten()
     }
 
     pub fn window(&self) -> &ExactRat {
@@ -3731,14 +3021,12 @@ impl LiaHellyMonitorSpec {
     }
 
     pub fn min_env_len(&self) -> usize {
-        let mut req = 0usize;
-        for sf in &self.static_factors {
-            req = req.max(sf.min_env_len_at(1));
-        }
-        for ob in &self.once_bodies {
-            req = req.max(ob.min_env_len_at(1));
-        }
-        req
+        self.static_factors
+            .iter()
+            .chain(self.once_bodies.iter())
+            .map(|f| f.min_env_len_at(1))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Evaluate all active-domain universal constraints at a single integer event `(snap, env)`.
@@ -3751,14 +3039,15 @@ impl LiaHellyMonitorSpec {
             return None;
         }
         let adom = snap.active_domain_values();
-        let mut stack = vec![None];
         let mut acc = LiaEvalAcc::new();
-        for sf in &self.static_factors {
-            eval_lia_helly_node(sf, false, snap, &adom, &mut stack, env, &mut acc)?;
-        }
-        for ob in &self.once_bodies {
-            eval_lia_helly_node(ob, true, snap, &adom, &mut stack, env, &mut acc)?;
-        }
+        eval_helly_factors::<LiaDomain>(
+            &self.static_factors,
+            &self.once_bodies,
+            snap,
+            &adom,
+            env,
+            &mut acc,
+        )?;
         if !acc.guard_ok {
             return Some(LiaHellyEventEval {
                 guard_ok: false,
@@ -3771,18 +3060,14 @@ impl LiaHellyMonitorSpec {
         if acc.multi_excl {
             return None;
         }
-        let congr = match acc.congr {
-            ExactCrtAcc::Any => None,
-            ExactCrtAcc::Mod { m, r } => Some((m, r)),
-            ExactCrtAcc::Inconsistent => {
-                return Some(LiaHellyEventEval {
-                    guard_ok: false,
-                    lower: None,
-                    upper: None,
-                    congr: None,
-                    excl: None,
-                });
-            }
+        let Some(congr) = acc.congr.into_pair() else {
+            return Some(LiaHellyEventEval {
+                guard_ok: false,
+                lower: None,
+                upper: None,
+                congr: None,
+                excl: None,
+            });
         };
         Some(LiaHellyEventEval {
             guard_ok: true,

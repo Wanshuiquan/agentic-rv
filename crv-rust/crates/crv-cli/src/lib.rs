@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crv_core::{CompileError, ExactRat, compile_lra, try_eval_plan_trace};
+use crv_core::{CompileError, CoreFormula, ExactRat, compile_lra, try_eval_plan_trace};
 use crv_cuda::{AdaptiveDispatcher, CpuSimBackend, GpuBoundsMode, GpuTemporalBackend};
 use crv_cuda_ffi::CudaHardwareBackend;
 use crv_dogwood::{
@@ -114,12 +114,16 @@ pub fn format_compile_error(err: CompileError) -> String {
     }
 }
 
-pub fn check_policy_file(policy_path: &Path) -> Result<PolicyCheckReport, String> {
+fn load_core_formula(policy_path: &Path) -> Result<CoreFormula, String> {
     let raw = fs::read_to_string(policy_path)
         .map_err(|e| format!("failed to read `{}`: {e}", policy_path.display()))?;
     let spec = parse_core_formula_str(&raw)
         .map_err(|e| format!("invalid policy JSON `{}`: {e}", policy_path.display()))?;
-    let formula = spec.to_core_formula()?;
+    spec.to_core_formula()
+}
+
+pub fn check_policy_file(policy_path: &Path) -> Result<PolicyCheckReport, String> {
+    let formula = load_core_formula(policy_path)?;
     let past_only = formula.is_past_only();
     let event_guarded_adom = formula.event_guarded_adom();
     match compile_lra(&formula) {
@@ -150,11 +154,7 @@ pub fn eval_core_files(
     if trace_paths.is_empty() {
         return Err("at least one --trace file is required".to_string());
     }
-    let raw_policy = fs::read_to_string(policy_path)
-        .map_err(|e| format!("failed to read `{}`: {e}", policy_path.display()))?;
-    let spec = parse_core_formula_str(&raw_policy)
-        .map_err(|e| format!("invalid policy JSON `{}`: {e}", policy_path.display()))?;
-    let formula = spec.to_core_formula()?;
+    let formula = load_core_formula(policy_path)?;
     // Compile strictly once before reading or evaluating any trace.
     let plan = compile_lra(&formula).map_err(format_compile_error)?;
 
@@ -315,7 +315,6 @@ pub fn eval_dogwood_files(
         .map_err(|e| format!("failed to read `{}`: {e}", policy_path.display()))?;
     let policy = parse_dogwood_policy_str(&raw_policy)
         .map_err(|e| format!("invalid Dogwood policy JSON `{}`: {e}", policy_path.display()))?;
-    policy.validate_unique_leaf_ids()?;
     let raw_trace = fs::read_to_string(trace_path)
         .map_err(|e| format!("failed to read `{}`: {e}", trace_path.display()))?;
     let events = parse_dogwood_events_str(&raw_trace)?;

@@ -1,19 +1,19 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::str::FromStr;
 
+use crv_bench::claim12::IterJsonObj;
 use crv_bench::generators::SplitMix64;
 use crv_bench::provenance::try_alloc_vec;
 use crv_bench::z3_oracle::{
     Z3Status, collect_smtlib_tokens, core_formula_to_smt_queries_batch, future_window_index_range,
-    past_window_index_range, push_smt_term_fragment, run_z3_queries,
+    past_window_index_range, push_smt_term_fragment, run_z3_queries, run_z3_smtlib_script,
 };
 use crv_cli::schema::{CoreFormulaSpec, parse_core_trace_str, parse_rational_text};
-use crv_core::iter_json::IterJsonValue;
+use crv_core::iter_json::{IterJsonValue, write_escaped_str};
 use crv_core::rqc::{LowerBound, UpperBound};
 use crv_core::{
     ArithAtom, CmpOp, CoreFormula, ExactInt, ExactRat, IndexedTrace, IntArithAtom, IntFormula,
@@ -27,7 +27,7 @@ use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Error as _, SerializeMap as _};
 use serde::Serialize;
 
-use crate::config::{Z3BaselineConfig, Z3Logic, Z3Mode};
+use crate::config::Z3BaselineConfig;
 use crate::monitor::IncrementalZ3Monitor;
 
 // ============================================================================
@@ -110,53 +110,16 @@ pub enum IntFormulaSpec {
     ExZ { body: Box<IntFormulaSpec> },
 }
 
-fn write_json_escaped_str(w: &mut impl Write, s: &str) -> std::io::Result<()> {
-    w.write_all(b"\"")?;
-    let bytes = s.as_bytes();
-    let mut start = 0usize;
-    for (idx, &b) in bytes.iter().enumerate() {
-        let esc: Option<&[u8]> = match b {
-            b'"' => Some(b"\\\""),
-            b'\\' => Some(b"\\\\"),
-            b'\x08' => Some(b"\\b"),
-            b'\x0c' => Some(b"\\f"),
-            b'\n' => Some(b"\\n"),
-            b'\r' => Some(b"\\r"),
-            b'\t' => Some(b"\\t"),
-            c if c < 0x20 => {
-                if start < idx {
-                    w.write_all(&bytes[start..idx])?;
-                }
-                write!(w, "\\u{:04x}", c)?;
-                start = idx + 1;
-                None
-            }
-            _ => None,
-        };
-        if let Some(seq) = esc {
-            if start < idx {
-                w.write_all(&bytes[start..idx])?;
-            }
-            w.write_all(seq)?;
-            start = idx + 1;
-        }
-    }
-    if start < bytes.len() {
-        w.write_all(&bytes[start..])?;
-    }
-    w.write_all(b"\"")
-}
-
 fn write_int_poly_spec_json(w: &mut impl Write, p: &IntPolySpec) -> std::io::Result<()> {
     w.write_all(b"{\"constant\":")?;
-    write_json_escaped_str(w, &p.constant)?;
+    write_escaped_str(w, &p.constant)?;
     w.write_all(b",\"terms\":[")?;
     for (idx, (var, coeff)) in p.terms.iter().enumerate() {
         if idx > 0 {
             w.write_all(b",")?;
         }
         write!(w, "[{var},")?;
-        write_json_escaped_str(w, coeff)?;
+        write_escaped_str(w, coeff)?;
         w.write_all(b"]")?;
     }
     w.write_all(b"]}")
@@ -164,7 +127,7 @@ fn write_int_poly_spec_json(w: &mut impl Write, p: &IntPolySpec) -> std::io::Res
 
 fn write_int_interval_spec_json(w: &mut impl Write, iv: &IntIntervalSpec) -> std::io::Result<()> {
     w.write_all(b"{\"lower\":")?;
-    write_json_escaped_str(w, &iv.lower)?;
+    write_escaped_str(w, &iv.lower)?;
     write!(
         w,
         ",\"left_open\":{},\"upper\":",
@@ -172,7 +135,7 @@ fn write_int_interval_spec_json(w: &mut impl Write, iv: &IntIntervalSpec) -> std
     )?;
     match &iv.upper {
         None => w.write_all(b"null")?,
-        Some(u) => write_json_escaped_str(w, u)?,
+        Some(u) => write_escaped_str(w, u)?,
     }
     write!(
         w,
@@ -236,7 +199,7 @@ impl IntFormulaSpec {
                         w.write_all(b"{\"op\":\"IntCmp\",\"poly\":")?;
                         write_int_poly_spec_json(w, poly)?;
                         w.write_all(b",\"cmp\":")?;
-                        write_json_escaped_str(w, cmp)?;
+                        write_escaped_str(w, cmp)?;
                         w.write_all(b"}")?;
                     }
                     IntFormulaSpec::Congr {
@@ -247,9 +210,9 @@ impl IntFormulaSpec {
                         w.write_all(b"{\"op\":\"Congr\",\"poly\":")?;
                         write_int_poly_spec_json(w, poly)?;
                         w.write_all(b",\"modulus\":")?;
-                        write_json_escaped_str(w, modulus)?;
+                        write_escaped_str(w, modulus)?;
                         w.write_all(b",\"remainder\":")?;
-                        write_json_escaped_str(w, remainder)?;
+                        write_escaped_str(w, remainder)?;
                         w.write_all(b"}")?;
                     }
                     IntFormulaSpec::Rel { rel, vars } => {
@@ -262,37 +225,42 @@ impl IntFormulaSpec {
                         }
                         w.write_all(b"]}")?;
                     }
-                    IntFormulaSpec::Tp { var } => {
-                        write!(w, "{{\"op\":\"Tp\",\"var\":{var}}}")?;
-                    }
+                    IntFormulaSpec::Tp { var } => write!(w, "{{\"op\":\"Tp\",\"var\":{var}}}")?,
                     IntFormulaSpec::Neg { sub } => {
                         w.write_all(b"{\"op\":\"Neg\",\"sub\":")?;
                         ops.push(Op::Raw("}"));
                         ops.push(Op::Enter(sub));
                     }
-                    IntFormulaSpec::Conj { lhs, rhs } => {
-                        w.write_all(b"{\"op\":\"Conj\",\"lhs\":")?;
+                    IntFormulaSpec::ExAdom { body } | IntFormulaSpec::ExZ { body } => {
+                        let tag = if matches!(node, IntFormulaSpec::ExAdom { .. }) {
+                            "ExAdom"
+                        } else {
+                            "ExZ"
+                        };
+                        write!(w, "{{\"op\":\"{tag}\",\"body\":")?;
+                        ops.push(Op::Raw("}"));
+                        ops.push(Op::Enter(body));
+                    }
+                    IntFormulaSpec::Conj { lhs, rhs } | IntFormulaSpec::Disj { lhs, rhs } => {
+                        let tag = if matches!(node, IntFormulaSpec::Conj { .. }) {
+                            "Conj"
+                        } else {
+                            "Disj"
+                        };
+                        write!(w, "{{\"op\":\"{tag}\",\"lhs\":")?;
                         ops.push(Op::Raw("}"));
                         ops.push(Op::Enter(rhs));
                         ops.push(Op::Raw(",\"rhs\":"));
                         ops.push(Op::Enter(lhs));
                     }
-                    IntFormulaSpec::Disj { lhs, rhs } => {
-                        w.write_all(b"{\"op\":\"Disj\",\"lhs\":")?;
-                        ops.push(Op::Raw("}"));
-                        ops.push(Op::Enter(rhs));
-                        ops.push(Op::Raw(",\"rhs\":"));
-                        ops.push(Op::Enter(lhs));
-                    }
-                    IntFormulaSpec::Prev { interval, sub } => {
-                        w.write_all(b"{\"op\":\"Prev\",\"interval\":")?;
-                        write_int_interval_spec_json(w, interval)?;
-                        w.write_all(b",\"sub\":")?;
-                        ops.push(Op::Raw("}"));
-                        ops.push(Op::Enter(sub));
-                    }
-                    IntFormulaSpec::Once { interval, sub } => {
-                        w.write_all(b"{\"op\":\"Once\",\"interval\":")?;
+                    IntFormulaSpec::Prev { interval, sub }
+                    | IntFormulaSpec::Once { interval, sub } => {
+                        let tag = if matches!(node, IntFormulaSpec::Prev { .. }) {
+                            "Prev"
+                        } else {
+                            "Once"
+                        };
+                        write!(w, "{{\"op\":\"{tag}\",\"interval\":")?;
                         write_int_interval_spec_json(w, interval)?;
                         w.write_all(b",\"sub\":")?;
                         ops.push(Op::Raw("}"));
@@ -306,16 +274,6 @@ impl IntFormulaSpec {
                         ops.push(Op::Enter(rhs));
                         ops.push(Op::Raw(",\"rhs\":"));
                         ops.push(Op::Enter(lhs));
-                    }
-                    IntFormulaSpec::ExAdom { body } => {
-                        w.write_all(b"{\"op\":\"ExAdom\",\"body\":")?;
-                        ops.push(Op::Raw("}"));
-                        ops.push(Op::Enter(body));
-                    }
-                    IntFormulaSpec::ExZ { body } => {
-                        w.write_all(b"{\"op\":\"ExZ\",\"body\":")?;
-                        ops.push(Op::Raw("}"));
-                        ops.push(Op::Enter(body));
                     }
                 },
             }
@@ -333,7 +291,7 @@ impl IntFormulaSpec {
 impl LiaPolicyFileSpec {
     pub fn write_json(&self, w: &mut impl Write) -> std::io::Result<()> {
         w.write_all(b"{\"logic\":")?;
-        write_json_escaped_str(w, &self.logic)?;
+        write_escaped_str(w, &self.logic)?;
         w.write_all(b",\"formula\":")?;
         self.formula.write_json(w)?;
         w.write_all(b"}")
@@ -351,108 +309,131 @@ impl Serialize for IntFormulaSpec {
         if self.depth_exceeds_limit(MAX_SAFE_SERDE_DEPTH) {
             return Err(S::Error::custom(SERDE_SER_DEPTH_ERR));
         }
-        match self {
-            IntFormulaSpec::IntCmp { poly, cmp } => {
-                let mut m = serializer.serialize_map(Some(3))?;
-                m.serialize_entry("op", "IntCmp")?;
-                m.serialize_entry("poly", poly)?;
-                m.serialize_entry("cmp", cmp)?;
+        macro_rules! ser_map {
+            ($op:expr $(, $k:expr => $v:expr)*) => {{
+                let count = 1usize $(+ { let _ = $k; 1usize })*;
+                let mut m = serializer.serialize_map(Some(count))?;
+                m.serialize_entry("op", $op)?;
+                $(m.serialize_entry($k, $v)?;)*
                 m.end()
-            }
+            }};
+        }
+        match self {
+            IntFormulaSpec::IntCmp { poly, cmp } => ser_map!("IntCmp", "poly" => poly, "cmp" => cmp),
             IntFormulaSpec::Congr {
                 poly,
                 modulus,
                 remainder,
-            } => {
-                let mut m = serializer.serialize_map(Some(4))?;
-                m.serialize_entry("op", "Congr")?;
-                m.serialize_entry("poly", poly)?;
-                m.serialize_entry("modulus", modulus)?;
-                m.serialize_entry("remainder", remainder)?;
-                m.end()
-            }
-            IntFormulaSpec::Rel { rel, vars } => {
-                let mut m = serializer.serialize_map(Some(3))?;
-                m.serialize_entry("op", "Rel")?;
-                m.serialize_entry("rel", rel)?;
-                m.serialize_entry("vars", vars)?;
-                m.end()
-            }
-            IntFormulaSpec::Tp { var } => {
-                let mut m = serializer.serialize_map(Some(2))?;
-                m.serialize_entry("op", "Tp")?;
-                m.serialize_entry("var", var)?;
-                m.end()
-            }
-            IntFormulaSpec::Neg { sub } => {
-                let mut m = serializer.serialize_map(Some(2))?;
-                m.serialize_entry("op", "Neg")?;
-                m.serialize_entry("sub", sub)?;
-                m.end()
-            }
-            IntFormulaSpec::Conj { lhs, rhs } => {
-                let mut m = serializer.serialize_map(Some(3))?;
-                m.serialize_entry("op", "Conj")?;
-                m.serialize_entry("lhs", lhs)?;
-                m.serialize_entry("rhs", rhs)?;
-                m.end()
-            }
-            IntFormulaSpec::Disj { lhs, rhs } => {
-                let mut m = serializer.serialize_map(Some(3))?;
-                m.serialize_entry("op", "Disj")?;
-                m.serialize_entry("lhs", lhs)?;
-                m.serialize_entry("rhs", rhs)?;
-                m.end()
-            }
+            } => ser_map!("Congr", "poly" => poly, "modulus" => modulus, "remainder" => remainder),
+            IntFormulaSpec::Rel { rel, vars } => ser_map!("Rel", "rel" => rel, "vars" => vars),
+            IntFormulaSpec::Tp { var } => ser_map!("Tp", "var" => var),
+            IntFormulaSpec::Neg { sub } => ser_map!("Neg", "sub" => sub),
+            IntFormulaSpec::Conj { lhs, rhs } => ser_map!("Conj", "lhs" => lhs, "rhs" => rhs),
+            IntFormulaSpec::Disj { lhs, rhs } => ser_map!("Disj", "lhs" => lhs, "rhs" => rhs),
             IntFormulaSpec::Prev { interval, sub } => {
-                let mut m = serializer.serialize_map(Some(3))?;
-                m.serialize_entry("op", "Prev")?;
-                m.serialize_entry("interval", interval)?;
-                m.serialize_entry("sub", sub)?;
-                m.end()
+                ser_map!("Prev", "interval" => interval, "sub" => sub)
             }
             IntFormulaSpec::Once { interval, sub } => {
-                let mut m = serializer.serialize_map(Some(3))?;
-                m.serialize_entry("op", "Once")?;
-                m.serialize_entry("interval", interval)?;
-                m.serialize_entry("sub", sub)?;
-                m.end()
+                ser_map!("Once", "interval" => interval, "sub" => sub)
             }
             IntFormulaSpec::Since { interval, lhs, rhs } => {
-                let mut m = serializer.serialize_map(Some(4))?;
-                m.serialize_entry("op", "Since")?;
-                m.serialize_entry("interval", interval)?;
-                m.serialize_entry("lhs", lhs)?;
-                m.serialize_entry("rhs", rhs)?;
-                m.end()
+                ser_map!("Since", "interval" => interval, "lhs" => lhs, "rhs" => rhs)
             }
-            IntFormulaSpec::ExAdom { body } => {
-                let mut m = serializer.serialize_map(Some(2))?;
-                m.serialize_entry("op", "ExAdom")?;
-                m.serialize_entry("body", body)?;
-                m.end()
-            }
-            IntFormulaSpec::ExZ { body } => {
-                let mut m = serializer.serialize_map(Some(2))?;
-                m.serialize_entry("op", "ExZ")?;
-                m.serialize_entry("body", body)?;
-                m.end()
-            }
+            IntFormulaSpec::ExAdom { body } => ser_map!("ExAdom", "body" => body),
+            IntFormulaSpec::ExZ { body } => ser_map!("ExZ", "body" => body),
         }
     }
+}
+
+enum IntAstExit<Iv> {
+    Neg,
+    Conj,
+    Disj,
+    Prev(Iv),
+    Once(Iv),
+    Since(Iv),
+    ExAdom,
+    ExZ,
+}
+
+fn pop1<T>(vals: &mut Vec<T>, ctx: &str) -> Result<T, String> {
+    vals.pop()
+        .ok_or_else(|| format!("internal error: empty stack for {ctx}"))
+}
+
+fn pop2<T>(vals: &mut Vec<T>, ctx: &str) -> Result<(T, T), String> {
+    let rhs = vals
+        .pop()
+        .ok_or_else(|| format!("internal error: missing rhs for {ctx}"))?;
+    let lhs = vals
+        .pop()
+        .ok_or_else(|| format!("internal error: missing lhs for {ctx}"))?;
+    Ok((lhs, rhs))
+}
+
+fn apply_spec_exit(
+    exit: IntAstExit<IntIntervalSpec>,
+    vals: &mut Vec<IntFormulaSpec>,
+) -> Result<(), String> {
+    let node = match exit {
+        IntAstExit::Neg => IntFormulaSpec::Neg {
+            sub: Box::new(pop1(vals, "Neg")?),
+        },
+        IntAstExit::Conj => {
+            let (lhs, rhs) = pop2(vals, "Conj")?;
+            IntFormulaSpec::Conj {
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            }
+        }
+        IntAstExit::Disj => {
+            let (lhs, rhs) = pop2(vals, "Disj")?;
+            IntFormulaSpec::Disj {
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            }
+        }
+        IntAstExit::Prev(interval) => IntFormulaSpec::Prev {
+            interval,
+            sub: Box::new(pop1(vals, "Prev")?),
+        },
+        IntAstExit::Once(interval) => IntFormulaSpec::Once {
+            interval,
+            sub: Box::new(pop1(vals, "Once")?),
+        },
+        IntAstExit::Since(interval) => {
+            let (lhs, rhs) = pop2(vals, "Since")?;
+            IntFormulaSpec::Since {
+                interval,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            }
+        }
+        IntAstExit::ExAdom => IntFormulaSpec::ExAdom {
+            body: Box::new(pop1(vals, "ExAdom")?),
+        },
+        IntAstExit::ExZ => IntFormulaSpec::ExZ {
+            body: Box::new(pop1(vals, "ExZ")?),
+        },
+    };
+    vals.push(node);
+    Ok(())
 }
 
 impl Drop for IntFormulaSpec {
     fn drop(&mut self) {
         #[inline]
-        fn is_leaf(n: &IntFormulaSpec) -> bool {
-            matches!(
-                n,
+        fn take_non_leaf(slot: &mut Box<IntFormulaSpec>, stack: &mut Vec<IntFormulaSpec>) {
+            let is_leaf = matches!(
+                slot.as_ref(),
                 IntFormulaSpec::IntCmp { .. }
                     | IntFormulaSpec::Congr { .. }
                     | IntFormulaSpec::Rel { .. }
                     | IntFormulaSpec::Tp { .. }
-            )
+            );
+            if !is_leaf {
+                stack.push(std::mem::replace(slot.as_mut(), IntFormulaSpec::Tp { var: 0 }));
+            }
         }
         #[inline]
         fn drain(n: &mut IntFormulaSpec, stack: &mut Vec<IntFormulaSpec>) {
@@ -463,25 +444,15 @@ impl Drop for IntFormulaSpec {
                 | IntFormulaSpec::Tp { .. } => {}
                 IntFormulaSpec::Neg { sub }
                 | IntFormulaSpec::Prev { sub, .. }
-                | IntFormulaSpec::Once { sub, .. } => {
-                    if !is_leaf(sub) {
-                        stack.push(std::mem::replace(sub.as_mut(), IntFormulaSpec::Tp { var: 0 }));
-                    }
-                }
+                | IntFormulaSpec::Once { sub, .. } => take_non_leaf(sub, stack),
                 IntFormulaSpec::ExAdom { body } | IntFormulaSpec::ExZ { body } => {
-                    if !is_leaf(body) {
-                        stack.push(std::mem::replace(body.as_mut(), IntFormulaSpec::Tp { var: 0 }));
-                    }
+                    take_non_leaf(body, stack);
                 }
                 IntFormulaSpec::Conj { lhs, rhs }
                 | IntFormulaSpec::Disj { lhs, rhs }
                 | IntFormulaSpec::Since { lhs, rhs, .. } => {
-                    if !is_leaf(rhs) {
-                        stack.push(std::mem::replace(rhs.as_mut(), IntFormulaSpec::Tp { var: 0 }));
-                    }
-                    if !is_leaf(lhs) {
-                        stack.push(std::mem::replace(lhs.as_mut(), IntFormulaSpec::Tp { var: 0 }));
-                    }
+                    take_non_leaf(rhs, stack);
+                    take_non_leaf(lhs, stack);
                 }
             }
         }
@@ -497,19 +468,13 @@ impl Clone for IntFormulaSpec {
     fn clone(&self) -> Self {
         enum Op<'a> {
             Enter(&'a IntFormulaSpec),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-            ExitPrev(IntIntervalSpec),
-            ExitOnce(IntIntervalSpec),
-            ExitSince(IntIntervalSpec),
-            ExitExAdom,
-            ExitExZ,
+            Exit(IntAstExit<IntIntervalSpec>),
         }
         let mut ops = vec![Op::Enter(self)];
         let mut vals: Vec<IntFormulaSpec> = Vec::new();
         while let Some(op) = ops.pop() {
             match op {
+                Op::Exit(exit) => apply_spec_exit(exit, &mut vals).expect("IntFormulaSpec::clone"),
                 Op::Enter(node) => match node {
                     IntFormulaSpec::IntCmp { poly, cmp } => vals.push(IntFormulaSpec::IntCmp {
                         poly: poly.clone(),
@@ -530,76 +495,41 @@ impl Clone for IntFormulaSpec {
                     }),
                     IntFormulaSpec::Tp { var } => vals.push(IntFormulaSpec::Tp { var: *var }),
                     IntFormulaSpec::Neg { sub } => {
-                        ops.push(Op::ExitNeg);
+                        ops.push(Op::Exit(IntAstExit::Neg));
                         ops.push(Op::Enter(sub));
                     }
                     IntFormulaSpec::Conj { lhs, rhs } => {
-                        ops.push(Op::ExitConj);
+                        ops.push(Op::Exit(IntAstExit::Conj));
                         ops.push(Op::Enter(rhs));
                         ops.push(Op::Enter(lhs));
                     }
                     IntFormulaSpec::Disj { lhs, rhs } => {
-                        ops.push(Op::ExitDisj);
+                        ops.push(Op::Exit(IntAstExit::Disj));
                         ops.push(Op::Enter(rhs));
                         ops.push(Op::Enter(lhs));
                     }
                     IntFormulaSpec::Prev { interval, sub } => {
-                        ops.push(Op::ExitPrev(interval.clone()));
+                        ops.push(Op::Exit(IntAstExit::Prev(interval.clone())));
                         ops.push(Op::Enter(sub));
                     }
                     IntFormulaSpec::Once { interval, sub } => {
-                        ops.push(Op::ExitOnce(interval.clone()));
+                        ops.push(Op::Exit(IntAstExit::Once(interval.clone())));
                         ops.push(Op::Enter(sub));
                     }
                     IntFormulaSpec::Since { interval, lhs, rhs } => {
-                        ops.push(Op::ExitSince(interval.clone()));
+                        ops.push(Op::Exit(IntAstExit::Since(interval.clone())));
                         ops.push(Op::Enter(rhs));
                         ops.push(Op::Enter(lhs));
                     }
                     IntFormulaSpec::ExAdom { body } => {
-                        ops.push(Op::ExitExAdom);
+                        ops.push(Op::Exit(IntAstExit::ExAdom));
                         ops.push(Op::Enter(body));
                     }
                     IntFormulaSpec::ExZ { body } => {
-                        ops.push(Op::ExitExZ);
+                        ops.push(Op::Exit(IntAstExit::ExZ));
                         ops.push(Op::Enter(body));
                     }
                 },
-                Op::ExitNeg => {
-                    let sub = Box::new(vals.pop().expect("ExitNeg"));
-                    vals.push(IntFormulaSpec::Neg { sub });
-                }
-                Op::ExitConj => {
-                    let rhs = Box::new(vals.pop().expect("ExitConj rhs"));
-                    let lhs = Box::new(vals.pop().expect("ExitConj lhs"));
-                    vals.push(IntFormulaSpec::Conj { lhs, rhs });
-                }
-                Op::ExitDisj => {
-                    let rhs = Box::new(vals.pop().expect("ExitDisj rhs"));
-                    let lhs = Box::new(vals.pop().expect("ExitDisj lhs"));
-                    vals.push(IntFormulaSpec::Disj { lhs, rhs });
-                }
-                Op::ExitPrev(interval) => {
-                    let sub = Box::new(vals.pop().expect("ExitPrev"));
-                    vals.push(IntFormulaSpec::Prev { interval, sub });
-                }
-                Op::ExitOnce(interval) => {
-                    let sub = Box::new(vals.pop().expect("ExitOnce"));
-                    vals.push(IntFormulaSpec::Once { interval, sub });
-                }
-                Op::ExitSince(interval) => {
-                    let rhs = Box::new(vals.pop().expect("ExitSince rhs"));
-                    let lhs = Box::new(vals.pop().expect("ExitSince lhs"));
-                    vals.push(IntFormulaSpec::Since { interval, lhs, rhs });
-                }
-                Op::ExitExAdom => {
-                    let body = Box::new(vals.pop().expect("ExitExAdom"));
-                    vals.push(IntFormulaSpec::ExAdom { body });
-                }
-                Op::ExitExZ => {
-                    let body = Box::new(vals.pop().expect("ExitExZ"));
-                    vals.push(IntFormulaSpec::ExZ { body });
-                }
             }
         }
         vals.pop().expect("cloned IntFormulaSpec")
@@ -635,35 +565,42 @@ impl std::fmt::Debug for IntFormulaSpec {
                     IntFormulaSpec::Rel { rel, vars } => {
                         write!(out, "Rel {{ rel: {rel:?}, vars: {vars:?} }}")?;
                     }
-                    IntFormulaSpec::Tp { var } => {
-                        write!(out, "Tp {{ var: {var:?} }}")?;
-                    }
+                    IntFormulaSpec::Tp { var } => write!(out, "Tp {{ var: {var:?} }}")?,
                     IntFormulaSpec::Neg { sub } => {
                         out.push_str("Neg { sub: ");
                         stack.push(Op::Literal(" }"));
                         stack.push(Op::Enter(sub));
                     }
-                    IntFormulaSpec::Conj { lhs, rhs } => {
-                        out.push_str("Conj { lhs: ");
+                    IntFormulaSpec::ExAdom { body } | IntFormulaSpec::ExZ { body } => {
+                        let tag = if matches!(node, IntFormulaSpec::ExAdom { .. }) {
+                            "ExAdom"
+                        } else {
+                            "ExZ"
+                        };
+                        write!(out, "{tag} {{ body: ")?;
+                        stack.push(Op::Literal(" }"));
+                        stack.push(Op::Enter(body));
+                    }
+                    IntFormulaSpec::Conj { lhs, rhs } | IntFormulaSpec::Disj { lhs, rhs } => {
+                        let tag = if matches!(node, IntFormulaSpec::Conj { .. }) {
+                            "Conj"
+                        } else {
+                            "Disj"
+                        };
+                        write!(out, "{tag} {{ lhs: ")?;
                         stack.push(Op::Literal(" }"));
                         stack.push(Op::Enter(rhs));
                         stack.push(Op::Literal(", rhs: "));
                         stack.push(Op::Enter(lhs));
                     }
-                    IntFormulaSpec::Disj { lhs, rhs } => {
-                        out.push_str("Disj { lhs: ");
-                        stack.push(Op::Literal(" }"));
-                        stack.push(Op::Enter(rhs));
-                        stack.push(Op::Literal(", rhs: "));
-                        stack.push(Op::Enter(lhs));
-                    }
-                    IntFormulaSpec::Prev { interval, sub } => {
-                        write!(out, "Prev {{ interval: {interval:?}, sub: ")?;
-                        stack.push(Op::Literal(" }"));
-                        stack.push(Op::Enter(sub));
-                    }
-                    IntFormulaSpec::Once { interval, sub } => {
-                        write!(out, "Once {{ interval: {interval:?}, sub: ")?;
+                    IntFormulaSpec::Prev { interval, sub }
+                    | IntFormulaSpec::Once { interval, sub } => {
+                        let tag = if matches!(node, IntFormulaSpec::Prev { .. }) {
+                            "Prev"
+                        } else {
+                            "Once"
+                        };
+                        write!(out, "{tag} {{ interval: {interval:?}, sub: ")?;
                         stack.push(Op::Literal(" }"));
                         stack.push(Op::Enter(sub));
                     }
@@ -673,16 +610,6 @@ impl std::fmt::Debug for IntFormulaSpec {
                         stack.push(Op::Enter(rhs));
                         stack.push(Op::Literal(", rhs: "));
                         stack.push(Op::Enter(lhs));
-                    }
-                    IntFormulaSpec::ExAdom { body } => {
-                        out.push_str("ExAdom { body: ");
-                        stack.push(Op::Literal(" }"));
-                        stack.push(Op::Enter(body));
-                    }
-                    IntFormulaSpec::ExZ { body } => {
-                        out.push_str("ExZ { body: ");
-                        stack.push(Op::Literal(" }"));
-                        stack.push(Op::Enter(body));
                     }
                 },
             }
@@ -841,15 +768,8 @@ fn parse_cmp_op(raw: &str) -> Result<CmpOp, String> {
 impl IntPolySpec {
     pub fn to_int_poly(&self) -> Result<IntPoly, String> {
         let c = parse_exact_int(&self.constant)?;
-        let mut acc = IntPoly::constant(c);
-        let mut first_nonzero = !matches!(acc, IntPoly::Const(ref v) if v.eq_int(&ExactInt::zero()));
-        if self.terms.is_empty() {
-            return Ok(acc);
-        }
-        if !first_nonzero {
-            acc = IntPoly::constant(ExactInt::zero());
-        }
-        for (idx, (var, coeff_str)) in self.terms.iter().enumerate() {
+        let mut acc = (!c.eq_int(&ExactInt::zero())).then(|| IntPoly::constant(c));
+        for (var, coeff_str) in &self.terms {
             let coeff = parse_exact_int(coeff_str)?;
             let term = if coeff.eq_int(&ExactInt::one()) {
                 IntPoly::var(*var)
@@ -859,14 +779,12 @@ impl IntPolySpec {
                     Box::new(IntPoly::var(*var)),
                 )
             };
-            if idx == 0 && !first_nonzero {
-                acc = term;
-                first_nonzero = true;
-            } else {
-                acc = IntPoly::Add(Box::new(acc), Box::new(term));
-            }
+            acc = Some(match acc {
+                None => term,
+                Some(prev) => IntPoly::Add(Box::new(prev), Box::new(term)),
+            });
         }
-        Ok(acc)
+        Ok(acc.unwrap_or_else(|| IntPoly::constant(ExactInt::zero())))
     }
 }
 
@@ -890,14 +808,7 @@ impl IntFormulaSpec {
     pub fn to_int_formula(&self) -> Result<IntFormula, String> {
         enum Op<'a> {
             Enter(&'a IntFormulaSpec),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-            ExitPrev(Interval),
-            ExitOnce(Interval),
-            ExitSince(Interval),
-            ExitExAdom,
-            ExitExZ,
+            Exit(IntAstExit<Interval>),
         }
         let mut ops = vec![Op::Enter(self)];
         let mut vals: Vec<IntFormula> = Vec::new();
@@ -933,80 +844,72 @@ impl IntFormulaSpec {
                     }),
                     IntFormulaSpec::Tp { var } => vals.push(IntFormula::Tp(*var)),
                     IntFormulaSpec::Neg { sub } => {
-                        ops.push(Op::ExitNeg);
+                        ops.push(Op::Exit(IntAstExit::Neg));
                         ops.push(Op::Enter(sub));
                     }
                     IntFormulaSpec::Conj { lhs, rhs } => {
-                        ops.push(Op::ExitConj);
+                        ops.push(Op::Exit(IntAstExit::Conj));
                         ops.push(Op::Enter(rhs));
                         ops.push(Op::Enter(lhs));
                     }
                     IntFormulaSpec::Disj { lhs, rhs } => {
-                        ops.push(Op::ExitDisj);
+                        ops.push(Op::Exit(IntAstExit::Disj));
                         ops.push(Op::Enter(rhs));
                         ops.push(Op::Enter(lhs));
                     }
                     IntFormulaSpec::Prev { interval, sub } => {
-                        ops.push(Op::ExitPrev(interval.to_interval()?));
+                        ops.push(Op::Exit(IntAstExit::Prev(interval.to_interval()?)));
                         ops.push(Op::Enter(sub));
                     }
                     IntFormulaSpec::Once { interval, sub } => {
-                        ops.push(Op::ExitOnce(interval.to_interval()?));
+                        ops.push(Op::Exit(IntAstExit::Once(interval.to_interval()?)));
                         ops.push(Op::Enter(sub));
                     }
                     IntFormulaSpec::Since { interval, lhs, rhs } => {
-                        ops.push(Op::ExitSince(interval.to_interval()?));
+                        ops.push(Op::Exit(IntAstExit::Since(interval.to_interval()?)));
                         ops.push(Op::Enter(rhs));
                         ops.push(Op::Enter(lhs));
                     }
                     IntFormulaSpec::ExAdom { body } => {
-                        ops.push(Op::ExitExAdom);
+                        ops.push(Op::Exit(IntAstExit::ExAdom));
                         ops.push(Op::Enter(body));
                     }
                     IntFormulaSpec::ExZ { body } => {
-                        ops.push(Op::ExitExZ);
+                        ops.push(Op::Exit(IntAstExit::ExZ));
                         ops.push(Op::Enter(body));
                     }
                 },
-                Op::ExitNeg => {
-                    let sub = vals.pop().ok_or_else(|| "internal error: ExitNeg".to_string())?;
-                    vals.push(IntFormula::Neg(Box::new(sub)));
-                }
-                Op::ExitConj => {
-                    let rhs = vals.pop().ok_or_else(|| "internal error: ExitConj rhs".to_string())?;
-                    let lhs = vals.pop().ok_or_else(|| "internal error: ExitConj lhs".to_string())?;
-                    vals.push(IntFormula::Conj(Box::new(lhs), Box::new(rhs)));
-                }
-                Op::ExitDisj => {
-                    let rhs = vals.pop().ok_or_else(|| "internal error: ExitDisj rhs".to_string())?;
-                    let lhs = vals.pop().ok_or_else(|| "internal error: ExitDisj lhs".to_string())?;
-                    vals.push(IntFormula::Disj(Box::new(lhs), Box::new(rhs)));
-                }
-                Op::ExitPrev(iv) => {
-                    let sub = vals.pop().ok_or_else(|| "internal error: ExitPrev".to_string())?;
-                    vals.push(IntFormula::Prev(iv, Box::new(sub)));
-                }
-                Op::ExitOnce(iv) => {
-                    let sub = vals.pop().ok_or_else(|| "internal error: ExitOnce".to_string())?;
-                    vals.push(IntFormula::Once(iv, Box::new(sub)));
-                }
-                Op::ExitSince(iv) => {
-                    let rhs = vals.pop().ok_or_else(|| "internal error: ExitSince rhs".to_string())?;
-                    let lhs = vals.pop().ok_or_else(|| "internal error: ExitSince lhs".to_string())?;
-                    vals.push(IntFormula::Since(iv, Box::new(lhs), Box::new(rhs)));
-                }
-                Op::ExitExAdom => {
-                    let body = vals.pop().ok_or_else(|| "internal error: ExitExAdom".to_string())?;
-                    vals.push(IntFormula::ExAdom(Box::new(body)));
-                }
-                Op::ExitExZ => {
-                    let body = vals.pop().ok_or_else(|| "internal error: ExitExZ".to_string())?;
-                    vals.push(IntFormula::ExZ(Box::new(body)));
+                Op::Exit(exit) => {
+                    let node = match exit {
+                        IntAstExit::Neg => IntFormula::Neg(Box::new(pop1(&mut vals, "Neg")?)),
+                        IntAstExit::Conj => {
+                            let (l, r) = pop2(&mut vals, "Conj")?;
+                            IntFormula::Conj(Box::new(l), Box::new(r))
+                        }
+                        IntAstExit::Disj => {
+                            let (l, r) = pop2(&mut vals, "Disj")?;
+                            IntFormula::Disj(Box::new(l), Box::new(r))
+                        }
+                        IntAstExit::Prev(iv) => {
+                            IntFormula::Prev(iv, Box::new(pop1(&mut vals, "Prev")?))
+                        }
+                        IntAstExit::Once(iv) => {
+                            IntFormula::Once(iv, Box::new(pop1(&mut vals, "Once")?))
+                        }
+                        IntAstExit::Since(iv) => {
+                            let (l, r) = pop2(&mut vals, "Since")?;
+                            IntFormula::Since(iv, Box::new(l), Box::new(r))
+                        }
+                        IntAstExit::ExAdom => {
+                            IntFormula::ExAdom(Box::new(pop1(&mut vals, "ExAdom")?))
+                        }
+                        IntAstExit::ExZ => IntFormula::ExZ(Box::new(pop1(&mut vals, "ExZ")?)),
+                    };
+                    vals.push(node);
                 }
             }
         }
-        vals.pop()
-            .ok_or_else(|| "internal error: empty IntFormulaSpec conversion stack".to_string())
+        pop1(&mut vals, "IntFormulaSpec::to_int_formula")
     }
 }
 
@@ -1023,7 +926,8 @@ pub fn parse_int_trace_str(raw: &str) -> Result<IntIndexedTrace, String> {
             trimmed,
             &format!("IntTraceEventLine line {}", line_no + 1),
         )?;
-        let ts_raw = suite2_str(&val, "ts", "IntTraceEventLine")
+        let ts_raw = IterJsonObj::new(&val, "IntTraceEventLine")
+            .req_str("ts")
             .map_err(|e| format!("invalid LIA trace line {}: {e}", line_no + 1))?;
         let t_rat = parse_rational_text(&ts_raw).or_else(|_| {
             BigInt::from_str(ts_raw.trim())
@@ -1118,76 +1022,54 @@ fn resolve_suite2_path(manifest_path: &Path, rel: &str) -> PathBuf {
     PathBuf::from(rel)
 }
 
-fn has_nested_or_negated_ex_r(f: &CoreFormula) -> bool {
-    fn has_ex_r(root: &CoreFormula) -> bool {
-        let mut stack = vec![root];
-        while let Some(f) = stack.pop() {
-            match f {
-                CoreFormula::ExR(_) => return true,
-                CoreFormula::Atom(_) | CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {}
-                CoreFormula::Neg(p)
-                | CoreFormula::Prev(_, p)
-                | CoreFormula::Once(_, p)
-                | CoreFormula::Next(_, p)
-                | CoreFormula::Eventually(_, p)
-                | CoreFormula::ExAdom(p) => stack.push(p),
-                CoreFormula::Conj(p, q)
-                | CoreFormula::Disj(p, q)
-                | CoreFormula::Since(_, p, q)
-                | CoreFormula::Until(_, p, q) => {
-                    stack.push(q);
-                    stack.push(p);
-                }
+fn any_subformula(root: &CoreFormula, pred: impl Fn(&CoreFormula) -> bool) -> bool {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        if pred(cur) {
+            return true;
+        }
+        match cur {
+            CoreFormula::Atom(_) | CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {}
+            CoreFormula::Neg(p)
+            | CoreFormula::Prev(_, p)
+            | CoreFormula::Once(_, p)
+            | CoreFormula::Next(_, p)
+            | CoreFormula::Eventually(_, p)
+            | CoreFormula::ExAdom(p)
+            | CoreFormula::ExR(p) => stack.push(p),
+            CoreFormula::Conj(p, q)
+            | CoreFormula::Disj(p, q)
+            | CoreFormula::Since(_, p, q)
+            | CoreFormula::Until(_, p, q) => {
+                stack.push(q);
+                stack.push(p);
             }
         }
-        false
     }
-    fn has_neg_or_temp(root: &CoreFormula) -> bool {
-        let mut stack = vec![root];
-        while let Some(f) = stack.pop() {
-            match f {
-                CoreFormula::Atom(_) | CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {}
-                CoreFormula::Neg(_)
-                | CoreFormula::Prev(_, _)
-                | CoreFormula::Once(_, _)
-                | CoreFormula::Since(_, _, _)
-                | CoreFormula::Next(_, _)
-                | CoreFormula::Eventually(_, _)
-                | CoreFormula::Until(_, _, _) => return true,
-                CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q) => {
-                    stack.push(q);
-                    stack.push(p);
-                }
-                CoreFormula::ExAdom(p) | CoreFormula::ExR(p) => stack.push(p),
-            }
-        }
-        false
-    }
+    false
+}
+
+/// Returns `true` when `f` contains non-Skolemizable `ExR` quantifiers (nested, negated, or under temporal/boolean combinators).
+pub fn has_nested_or_negated_quantifier(f: &CoreFormula) -> bool {
     match f {
-        CoreFormula::ExR(inner) => has_ex_r(inner) || has_neg_or_temp(inner),
-        other => has_ex_r(other),
+        CoreFormula::ExR(inner) => any_subformula(inner, |n| {
+            matches!(
+                n,
+                CoreFormula::ExR(_)
+                    | CoreFormula::Neg(_)
+                    | CoreFormula::Prev(_, _)
+                    | CoreFormula::Once(_, _)
+                    | CoreFormula::Since(_, _, _)
+                    | CoreFormula::Next(_, _)
+                    | CoreFormula::Eventually(_, _)
+                    | CoreFormula::Until(_, _, _)
+            )
+        }),
+        other => any_subformula(other, |n| matches!(n, CoreFormula::ExR(_))),
     }
 }
 
-fn suite2_req<'a>(obj: &'a IterJsonValue, key: &str, ctx: &str) -> Result<&'a IterJsonValue, String> {
-    obj.get(key)
-        .ok_or_else(|| format!("missing field `{key}` in {ctx}"))
-}
-
-fn suite2_str(obj: &IterJsonValue, key: &str, ctx: &str) -> Result<String, String> {
-    suite2_req(obj, key, ctx)?
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| format!("expected string `{key}` in {ctx}"))
-}
-
-fn suite2_bool(obj: &IterJsonValue, key: &str, ctx: &str) -> Result<bool, String> {
-    suite2_req(obj, key, ctx)?
-        .as_bool()
-        .ok_or_else(|| format!("expected bool `{key}` in {ctx}"))
-}
-
-fn suite2_usize(v: &IterJsonValue, ctx: &str) -> Result<usize, String> {
+fn json_usize(v: &IterJsonValue, ctx: &str) -> Result<usize, String> {
     v.as_u64()
         .and_then(|u| usize::try_from(u).ok())
         .ok_or_else(|| format!("expected unsigned integer in {ctx}"))
@@ -1326,57 +1208,49 @@ impl<'de> Visitor<'de> for BoundedIterJsonSeed {
     }
 }
 
-impl<'de> serde::Deserialize<'de> for IntPolySpec {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let val = BoundedIterJsonSeed {
-            depth: 0,
-            max_depth: MAX_SERDE_CONTAINER_DEPTH,
+macro_rules! impl_bounded_deserialize {
+    ($ty:ty, $decode:ident) => {
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let val = BoundedIterJsonSeed {
+                    depth: 0,
+                    max_depth: MAX_SERDE_CONTAINER_DEPTH,
+                }
+                .deserialize(deserializer)?;
+                $decode(&val).map_err(serde::de::Error::custom)
+            }
         }
-        .deserialize(deserializer)?;
-        decode_int_poly_spec_trusted(&val).map_err(serde::de::Error::custom)
-    }
+    };
+    ($ty:ty, $decode:ident, $exceeds:expr) => {
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let val = BoundedIterJsonSeed {
+                    depth: 0,
+                    max_depth: MAX_SERDE_CONTAINER_DEPTH,
+                }
+                .deserialize(deserializer)?;
+                let spec = $decode(&val).map_err(serde::de::Error::custom)?;
+                if ($exceeds)(&spec) {
+                    return Err(serde::de::Error::custom(SERDE_DE_DEPTH_ERR));
+                }
+                Ok(spec)
+            }
+        }
+    };
 }
 
-impl<'de> serde::Deserialize<'de> for IntIntervalSpec {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let val = BoundedIterJsonSeed {
-            depth: 0,
-            max_depth: MAX_SERDE_CONTAINER_DEPTH,
-        }
-        .deserialize(deserializer)?;
-        decode_int_interval_spec_trusted(&val).map_err(serde::de::Error::custom)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for IntFormulaSpec {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let val = BoundedIterJsonSeed {
-            depth: 0,
-            max_depth: MAX_SERDE_CONTAINER_DEPTH,
-        }
-        .deserialize(deserializer)?;
-        let spec = decode_int_formula_spec_value_trusted(&val).map_err(serde::de::Error::custom)?;
-        if spec.depth_exceeds_limit(MAX_SAFE_SERDE_DEPTH) {
-            return Err(serde::de::Error::custom(SERDE_DE_DEPTH_ERR));
-        }
-        Ok(spec)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for LiaPolicyFileSpec {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let val = BoundedIterJsonSeed {
-            depth: 0,
-            max_depth: MAX_SERDE_CONTAINER_DEPTH,
-        }
-        .deserialize(deserializer)?;
-        let spec = decode_lia_policy_file_value_trusted(&val).map_err(serde::de::Error::custom)?;
-        if spec.formula.depth_exceeds_limit(MAX_SAFE_SERDE_DEPTH) {
-            return Err(serde::de::Error::custom(SERDE_DE_DEPTH_ERR));
-        }
-        Ok(spec)
-    }
-}
+impl_bounded_deserialize!(IntPolySpec, decode_int_poly_spec_trusted);
+impl_bounded_deserialize!(IntIntervalSpec, decode_int_interval_spec_trusted);
+impl_bounded_deserialize!(
+    IntFormulaSpec,
+    decode_int_formula_spec_value_trusted,
+    |s: &IntFormulaSpec| s.depth_exceeds_limit(MAX_SAFE_SERDE_DEPTH)
+);
+impl_bounded_deserialize!(
+    LiaPolicyFileSpec,
+    decode_lia_policy_file_value_trusted,
+    |s: &LiaPolicyFileSpec| s.formula.depth_exceeds_limit(MAX_SAFE_SERDE_DEPTH)
+);
 
 /// Decodes an `IntPolySpec` from an `IterJsonValue` after verifying unique keys across the full subtree.
 pub fn decode_int_poly_spec(v: &IterJsonValue) -> Result<IntPolySpec, String> {
@@ -1388,8 +1262,9 @@ fn decode_int_poly_spec_trusted(v: &IterJsonValue) -> Result<IntPolySpec, String
     if v.as_object().is_none() {
         return Err("expected JSON object in IntPolySpec".to_string());
     }
-    let constant = suite2_str(v, "constant", "IntPolySpec")?;
-    let terms = match v.get("terms") {
+    let obj = IterJsonObj::new(v, "IntPolySpec");
+    let constant = obj.req_str("constant")?;
+    let terms = match obj.get("terms") {
         None => Vec::new(),
         Some(t_val) => {
             let arr = t_val
@@ -1403,7 +1278,7 @@ fn decode_int_poly_spec_trusted(v: &IterJsonValue) -> Result<IntPolySpec, String
                 if items.len() != 2 {
                     return Err("expected [var, coeff] pair in IntPolySpec.terms".to_string());
                 }
-                let var = suite2_usize(&items[0], "IntPolySpec.terms[0]")?;
+                let var = json_usize(&items[0], "IntPolySpec.terms[0]")?;
                 let coeff = items[1]
                     .as_str()
                     .ok_or_else(|| "expected string coeff in IntPolySpec.terms[1]".to_string())?
@@ -1426,23 +1301,12 @@ fn decode_int_interval_spec_trusted(v: &IterJsonValue) -> Result<IntIntervalSpec
     if v.as_object().is_none() {
         return Err("expected JSON object in IntIntervalSpec".to_string());
     }
-    let lower = suite2_str(v, "lower", "IntIntervalSpec")?;
-    let left_open = suite2_bool(v, "left_open", "IntIntervalSpec")?;
-    let upper = match v.get("upper") {
-        None => None,
-        Some(u) if u.is_null() => None,
-        Some(u) => Some(
-            u.as_str()
-                .ok_or_else(|| "expected string `upper` in IntIntervalSpec".to_string())?
-                .to_string(),
-        ),
-    };
-    let right_open = suite2_bool(v, "right_open", "IntIntervalSpec")?;
+    let obj = IterJsonObj::new(v, "IntIntervalSpec");
     Ok(IntIntervalSpec {
-        lower,
-        left_open,
-        upper,
-        right_open,
+        lower: obj.req_str("lower")?,
+        left_open: obj.req_bool("left_open")?,
+        upper: obj.opt_str("upper")?,
+        right_open: obj.req_bool("right_open")?,
     })
 }
 
@@ -1456,123 +1320,84 @@ pub fn decode_int_formula_spec_value(root: &IterJsonValue) -> Result<IntFormulaS
 fn decode_int_formula_spec_value_trusted(root: &IterJsonValue) -> Result<IntFormulaSpec, String> {
     enum Op<'a> {
         Enter(&'a IterJsonValue),
-        ExitNeg,
-        ExitConj,
-        ExitDisj,
-        ExitPrev(IntIntervalSpec),
-        ExitOnce(IntIntervalSpec),
-        ExitSince(IntIntervalSpec),
-        ExitExAdom,
-        ExitExZ,
+        Exit(IntAstExit<IntIntervalSpec>),
     }
     let mut ops = vec![Op::Enter(root)];
     let mut vals: Vec<IntFormulaSpec> = Vec::new();
     while let Some(op) = ops.pop() {
         match op {
+            Op::Exit(exit) => apply_spec_exit(exit, &mut vals)?,
             Op::Enter(node) => {
                 if node.as_object().is_none() {
                     return Err("expected JSON object in IntFormulaSpec".to_string());
                 }
-                let tag = suite2_str(node, "op", "IntFormulaSpec")?;
+                let obj = IterJsonObj::new(node, "IntFormulaSpec");
+                let tag = obj.req_str("op")?;
                 match tag.as_str() {
                     "IntCmp" => {
-                        let poly = decode_int_poly_spec_trusted(suite2_req(
-                            node,
-                            "poly",
-                            "IntFormulaSpec::IntCmp",
-                        )?)?;
-                        let cmp = suite2_str(node, "cmp", "IntFormulaSpec::IntCmp")?;
-                        vals.push(IntFormulaSpec::IntCmp { poly, cmp });
+                        let o = IterJsonObj::new(node, "IntFormulaSpec::IntCmp");
+                        vals.push(IntFormulaSpec::IntCmp {
+                            poly: decode_int_poly_spec_trusted(o.req_val("poly")?)?,
+                            cmp: o.req_str("cmp")?,
+                        });
                     }
                     "Congr" => {
-                        let poly = decode_int_poly_spec_trusted(suite2_req(
-                            node,
-                            "poly",
-                            "IntFormulaSpec::Congr",
-                        )?)?;
-                        let modulus = suite2_str(node, "modulus", "IntFormulaSpec::Congr")?;
-                        let remainder = suite2_str(node, "remainder", "IntFormulaSpec::Congr")?;
+                        let o = IterJsonObj::new(node, "IntFormulaSpec::Congr");
                         vals.push(IntFormulaSpec::Congr {
-                            poly,
-                            modulus,
-                            remainder,
+                            poly: decode_int_poly_spec_trusted(o.req_val("poly")?)?,
+                            modulus: o.req_str("modulus")?,
+                            remainder: o.req_str("remainder")?,
                         });
                     }
                     "Rel" => {
-                        let rel = suite2_usize(suite2_req(node, "rel", "IntFormulaSpec::Rel")?, "IntFormulaSpec::Rel.rel")?;
-                        let vars_arr = suite2_req(node, "vars", "IntFormulaSpec::Rel")?
-                            .as_array()
-                            .ok_or_else(|| "expected array `vars` in IntFormulaSpec::Rel".to_string())?;
+                        let o = IterJsonObj::new(node, "IntFormulaSpec::Rel");
+                        let rel = json_usize(o.req_val("rel")?, "IntFormulaSpec::Rel.rel")?;
+                        let vars_arr = o.req_array("vars")?;
                         let mut vars = Vec::with_capacity(vars_arr.len());
                         for item in vars_arr {
-                            vars.push(suite2_usize(item, "IntFormulaSpec::Rel.vars")?);
+                            vars.push(json_usize(item, "IntFormulaSpec::Rel.vars")?);
                         }
                         vals.push(IntFormulaSpec::Rel { rel, vars });
                     }
                     "Tp" => {
-                        let var = suite2_usize(suite2_req(node, "var", "IntFormulaSpec::Tp")?, "IntFormulaSpec::Tp.var")?;
-                        vals.push(IntFormulaSpec::Tp { var });
+                        let o = IterJsonObj::new(node, "IntFormulaSpec::Tp");
+                        vals.push(IntFormulaSpec::Tp {
+                            var: json_usize(o.req_val("var")?, "IntFormulaSpec::Tp.var")?,
+                        });
                     }
                     "Neg" => {
-                        let sub = suite2_req(node, "sub", "IntFormulaSpec::Neg")?;
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(sub));
+                        ops.push(Op::Exit(IntAstExit::Neg));
+                        ops.push(Op::Enter(IterJsonObj::new(node, "IntFormulaSpec::Neg").req_val("sub")?));
                     }
-                    "Conj" => {
-                        let lhs = suite2_req(node, "lhs", "IntFormulaSpec::Conj")?;
-                        let rhs = suite2_req(node, "rhs", "IntFormulaSpec::Conj")?;
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(rhs));
-                        ops.push(Op::Enter(lhs));
+                    "Conj" | "Disj" => {
+                        let exit = if tag == "Conj" { IntAstExit::Conj } else { IntAstExit::Disj };
+                        let o = IterJsonObj::new(node, "IntFormulaSpec");
+                        ops.push(Op::Exit(exit));
+                        ops.push(Op::Enter(o.req_val("rhs")?));
+                        ops.push(Op::Enter(o.req_val("lhs")?));
                     }
-                    "Disj" => {
-                        let lhs = suite2_req(node, "lhs", "IntFormulaSpec::Disj")?;
-                        let rhs = suite2_req(node, "rhs", "IntFormulaSpec::Disj")?;
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(rhs));
-                        ops.push(Op::Enter(lhs));
-                    }
-                    "Prev" => {
-                        let interval = decode_int_interval_spec_trusted(suite2_req(
-                            node,
-                            "interval",
-                            "IntFormulaSpec::Prev",
-                        )?)?;
-                        let sub = suite2_req(node, "sub", "IntFormulaSpec::Prev")?;
-                        ops.push(Op::ExitPrev(interval));
-                        ops.push(Op::Enter(sub));
-                    }
-                    "Once" => {
-                        let interval = decode_int_interval_spec_trusted(suite2_req(
-                            node,
-                            "interval",
-                            "IntFormulaSpec::Once",
-                        )?)?;
-                        let sub = suite2_req(node, "sub", "IntFormulaSpec::Once")?;
-                        ops.push(Op::ExitOnce(interval));
-                        ops.push(Op::Enter(sub));
+                    "Prev" | "Once" => {
+                        let o = IterJsonObj::new(node, "IntFormulaSpec");
+                        let iv = decode_int_interval_spec_trusted(o.req_val("interval")?)?;
+                        let exit = if tag == "Prev" {
+                            IntAstExit::Prev(iv)
+                        } else {
+                            IntAstExit::Once(iv)
+                        };
+                        ops.push(Op::Exit(exit));
+                        ops.push(Op::Enter(o.req_val("sub")?));
                     }
                     "Since" => {
-                        let interval = decode_int_interval_spec_trusted(suite2_req(
-                            node,
-                            "interval",
-                            "IntFormulaSpec::Since",
-                        )?)?;
-                        let lhs = suite2_req(node, "lhs", "IntFormulaSpec::Since")?;
-                        let rhs = suite2_req(node, "rhs", "IntFormulaSpec::Since")?;
-                        ops.push(Op::ExitSince(interval));
-                        ops.push(Op::Enter(rhs));
-                        ops.push(Op::Enter(lhs));
+                        let o = IterJsonObj::new(node, "IntFormulaSpec::Since");
+                        let iv = decode_int_interval_spec_trusted(o.req_val("interval")?)?;
+                        ops.push(Op::Exit(IntAstExit::Since(iv)));
+                        ops.push(Op::Enter(o.req_val("rhs")?));
+                        ops.push(Op::Enter(o.req_val("lhs")?));
                     }
-                    "ExAdom" => {
-                        let body = suite2_req(node, "body", "IntFormulaSpec::ExAdom")?;
-                        ops.push(Op::ExitExAdom);
-                        ops.push(Op::Enter(body));
-                    }
-                    "ExZ" => {
-                        let body = suite2_req(node, "body", "IntFormulaSpec::ExZ")?;
-                        ops.push(Op::ExitExZ);
-                        ops.push(Op::Enter(body));
+                    "ExAdom" | "ExZ" => {
+                        let exit = if tag == "ExAdom" { IntAstExit::ExAdom } else { IntAstExit::ExZ };
+                        ops.push(Op::Exit(exit));
+                        ops.push(Op::Enter(IterJsonObj::new(node, "IntFormulaSpec").req_val("body")?));
                     }
                     other => {
                         let preview = preview_bounded_str(other, 64);
@@ -1580,45 +1405,9 @@ fn decode_int_formula_spec_value_trusted(root: &IterJsonValue) -> Result<IntForm
                     }
                 }
             }
-            Op::ExitNeg => {
-                let sub = Box::new(vals.pop().ok_or("internal error: ExitNeg")?);
-                vals.push(IntFormulaSpec::Neg { sub });
-            }
-            Op::ExitConj => {
-                let rhs = Box::new(vals.pop().ok_or("internal error: ExitConj rhs")?);
-                let lhs = Box::new(vals.pop().ok_or("internal error: ExitConj lhs")?);
-                vals.push(IntFormulaSpec::Conj { lhs, rhs });
-            }
-            Op::ExitDisj => {
-                let rhs = Box::new(vals.pop().ok_or("internal error: ExitDisj rhs")?);
-                let lhs = Box::new(vals.pop().ok_or("internal error: ExitDisj lhs")?);
-                vals.push(IntFormulaSpec::Disj { lhs, rhs });
-            }
-            Op::ExitPrev(interval) => {
-                let sub = Box::new(vals.pop().ok_or("internal error: ExitPrev")?);
-                vals.push(IntFormulaSpec::Prev { interval, sub });
-            }
-            Op::ExitOnce(interval) => {
-                let sub = Box::new(vals.pop().ok_or("internal error: ExitOnce")?);
-                vals.push(IntFormulaSpec::Once { interval, sub });
-            }
-            Op::ExitSince(interval) => {
-                let rhs = Box::new(vals.pop().ok_or("internal error: ExitSince rhs")?);
-                let lhs = Box::new(vals.pop().ok_or("internal error: ExitSince lhs")?);
-                vals.push(IntFormulaSpec::Since { interval, lhs, rhs });
-            }
-            Op::ExitExAdom => {
-                let body = Box::new(vals.pop().ok_or("internal error: ExitExAdom")?);
-                vals.push(IntFormulaSpec::ExAdom { body });
-            }
-            Op::ExitExZ => {
-                let body = Box::new(vals.pop().ok_or("internal error: ExitExZ")?);
-                vals.push(IntFormulaSpec::ExZ { body });
-            }
         }
     }
-    vals.pop()
-        .ok_or_else(|| "internal error: empty decode_int_formula_spec_value stack".to_string())
+    pop1(&mut vals, "decode_int_formula_spec_value")
 }
 
 /// Decodes a `LiaPolicyFileSpec` from an already-parsed `IterJsonValue` iteratively,
@@ -1632,18 +1421,15 @@ fn decode_lia_policy_file_value_trusted(val: &IterJsonValue) -> Result<LiaPolicy
     if val.as_object().is_none() {
         return Err("expected JSON object in LiaPolicyFileSpec".to_string());
     }
-    let logic = suite2_str(val, "logic", "LiaPolicyFileSpec")?;
+    let obj = IterJsonObj::new(val, "LiaPolicyFileSpec");
+    let logic = obj.req_str("logic")?;
     if Suite2Logic::parse(&logic)? != Suite2Logic::Lia {
         let preview = preview_bounded_str(&logic, 64);
         return Err(format!(
             "expected LIA logic in LiaPolicyFileSpec, got `{preview}`"
         ));
     }
-    let formula = decode_int_formula_spec_value_trusted(suite2_req(
-        val,
-        "formula",
-        "LiaPolicyFileSpec",
-    )?)?;
+    let formula = decode_int_formula_spec_value_trusted(obj.req_val("formula")?)?;
     Ok(LiaPolicyFileSpec { logic, formula })
 }
 
@@ -1661,45 +1447,23 @@ pub fn parse_lia_policy_file_iter(raw: &str) -> Result<LiaPolicyFileSpec, String
 
 fn parse_suite2_manifest_iter(raw: &str) -> Result<Suite2Manifest, String> {
     let val = IterJsonValue::parse_unique(raw, "Suite2Manifest")?;
-    let policies_arr = suite2_req(&val, "policies", "Suite2Manifest")?
-        .as_array()
-        .ok_or_else(|| "expected array `policies` in Suite2Manifest".to_string())?;
+    let root = IterJsonObj::new(&val, "Suite2Manifest");
+    let policies_arr = root.req_array("policies")?;
     let mut policies = Vec::with_capacity(policies_arr.len());
     for p in policies_arr {
-        let id = suite2_str(p, "id", "Suite2PolicyEntry")?;
-        let name = suite2_str(p, "name", "Suite2PolicyEntry")?;
-        let logic_raw = suite2_str(p, "logic", "Suite2PolicyEntry")?;
-        let logic = Suite2Logic::parse(&logic_raw)?;
-        let policy_file = suite2_str(p, "policy_file", "Suite2PolicyEntry")?;
-        let traces_arr = suite2_req(p, "traces", "Suite2PolicyEntry")?
-            .as_array()
-            .ok_or_else(|| "expected array `traces` in Suite2PolicyEntry".to_string())?;
+        let po = IterJsonObj::new(p, "Suite2PolicyEntry");
+        let id = po.req_str("id")?;
+        let name = po.req_str("name")?;
+        let logic = Suite2Logic::parse(&po.req_str("logic")?)?;
+        let policy_file = po.req_str("policy_file")?;
+        let traces_arr = po.req_array("traces")?;
         let mut traces = Vec::with_capacity(traces_arr.len());
         for t in traces_arr {
-            let _ = t.as_unique_object("Suite2TraceEntry")?;
-            let t_name = suite2_str(t, "name", "Suite2TraceEntry")?;
-            let trace_file = suite2_str(t, "trace_file", "Suite2TraceEntry")?;
-            let expected_verdicts = match t.get("expected_verdicts") {
-                None => None,
-                Some(ev) if ev.is_null() => None,
-                Some(ev) => {
-                    let arr = ev
-                        .as_array()
-                        .ok_or_else(|| "expected array `expected_verdicts`".to_string())?;
-                    let mut out = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        out.push(
-                            item.as_bool()
-                                .ok_or_else(|| "expected bool in expected_verdicts".to_string())?,
-                        );
-                    }
-                    Some(out)
-                }
-            };
+            let to = IterJsonObj::from_unique(t, "Suite2TraceEntry")?;
             traces.push(Suite2TraceEntry {
-                name: t_name,
-                trace_file,
-                expected_verdicts,
+                name: to.req_str("name")?,
+                trace_file: to.req_str("trace_file")?,
+                expected_verdicts: to.opt_bool_vec("expected_verdicts")?,
             });
         }
         policies.push(Suite2PolicyEntry {
@@ -1975,47 +1739,28 @@ fn int_formula_smt_prevalidated(
                         push_smt_term_fragment(&mut out, var_name);
                         let _ = write!(out, " {global_i})");
                     }
-                    IntFormula::Conj(_, _) => {
+                    IntFormula::Conj(_, _) | IntFormula::Disj(_, _) => {
+                        let is_conj = matches!(node, IntFormula::Conj(_, _));
                         let mut pending = vec![node];
                         let mut leaves = Vec::new();
                         while let Some(cur) = pending.pop() {
                             let stripped = strip_even_negs_int(cur);
-                            if let IntFormula::Conj(p, q) = stripped {
-                                pending.push(q);
-                                pending.push(p);
-                            } else {
-                                leaves.push(stripped);
-                            }
-                        }
-                        if leaves.len() == 1 {
-                            ops.push(EmitOp::Enter { node: leaves[0], idx });
-                        } else {
-                            out.push_str("(and ");
-                            ops.push(EmitOp::Text(")"));
-                            for (pos, leaf) in leaves.into_iter().enumerate().rev() {
-                                ops.push(EmitOp::Enter { node: leaf, idx });
-                                if pos > 0 {
-                                    ops.push(EmitOp::Text(" "));
+                            match stripped {
+                                IntFormula::Conj(p, q) if is_conj => {
+                                    pending.push(q);
+                                    pending.push(p);
                                 }
-                            }
-                        }
-                    }
-                    IntFormula::Disj(_, _) => {
-                        let mut pending = vec![node];
-                        let mut leaves = Vec::new();
-                        while let Some(cur) = pending.pop() {
-                            let stripped = strip_even_negs_int(cur);
-                            if let IntFormula::Disj(p, q) = stripped {
-                                pending.push(q);
-                                pending.push(p);
-                            } else {
-                                leaves.push(stripped);
+                                IntFormula::Disj(p, q) if !is_conj => {
+                                    pending.push(q);
+                                    pending.push(p);
+                                }
+                                _ => leaves.push(stripped),
                             }
                         }
                         if leaves.len() == 1 {
                             ops.push(EmitOp::Enter { node: leaves[0], idx });
                         } else {
-                            out.push_str("(or ");
+                            out.push_str(if is_conj { "(and " } else { "(or " });
                             ops.push(EmitOp::Text(")"));
                             for (pos, leaf) in leaves.into_iter().enumerate().rev() {
                                 ops.push(EmitOp::Enter { node: leaf, idx });
@@ -2027,10 +1772,7 @@ fn int_formula_smt_prevalidated(
                     }
                     IntFormula::Prev(iv, p) => {
                         if idx > 0 && iv.contains(&trace.ts()[idx].sub(&trace.ts()[idx - 1])) {
-                            ops.push(EmitOp::Enter {
-                                node: p,
-                                idx: idx - 1,
-                            });
+                            ops.push(EmitOp::Enter { node: p, idx: idx - 1 });
                         } else {
                             out.push_str("false");
                         }
@@ -2039,23 +1781,21 @@ fn int_formula_smt_prevalidated(
                         if idx + 1 < trace.ts().len()
                             && iv.contains(&trace.ts()[idx + 1].sub(&trace.ts()[idx]))
                         {
-                            ops.push(EmitOp::Enter {
-                                node: p,
-                                idx: idx + 1,
-                            });
+                            ops.push(EmitOp::Enter { node: p, idx: idx + 1 });
                         } else {
                             out.push_str("false");
                         }
                     }
-                    IntFormula::Once(iv, p) => {
-                        let range = past_window_index_range(trace.ts(), idx, iv);
+                    IntFormula::Once(iv, p) | IntFormula::Eventually(iv, p) => {
+                        let range = if matches!(node, IntFormula::Once(_, _)) {
+                            past_window_index_range(trace.ts(), idx, iv)
+                        } else {
+                            future_window_index_range(trace.ts(), idx, iv)
+                        };
                         if range.is_empty() {
                             out.push_str("false");
                         } else if range.len() == 1 {
-                            ops.push(EmitOp::Enter {
-                                node: p,
-                                idx: range.start,
-                            });
+                            ops.push(EmitOp::Enter { node: p, idx: range.start });
                         } else {
                             out.push_str("(or ");
                             ops.push(EmitOp::Text(")"));
@@ -2067,28 +1807,13 @@ fn int_formula_smt_prevalidated(
                             }
                         }
                     }
-                    IntFormula::Eventually(iv, p) => {
-                        let range = future_window_index_range(trace.ts(), idx, iv);
-                        if range.is_empty() {
-                            out.push_str("false");
-                        } else if range.len() == 1 {
-                            ops.push(EmitOp::Enter {
-                                node: p,
-                                idx: range.start,
-                            });
+                    IntFormula::Since(iv, p, q) | IntFormula::Until(iv, p, q) => {
+                        let is_since = matches!(node, IntFormula::Since(_, _, _));
+                        let range = if is_since {
+                            past_window_index_range(trace.ts(), idx, iv)
                         } else {
-                            out.push_str("(or ");
-                            ops.push(EmitOp::Text(")"));
-                            for (pos, j) in range.enumerate().rev() {
-                                ops.push(EmitOp::Enter { node: p, idx: j });
-                                if pos > 0 {
-                                    ops.push(EmitOp::Text(" "));
-                                }
-                            }
-                        }
-                    }
-                    IntFormula::Since(iv, p, q) => {
-                        let range = past_window_index_range(trace.ts(), idx, iv);
+                            future_window_index_range(trace.ts(), idx, iv)
+                        };
                         if range.is_empty() {
                             out.push_str("false");
                         } else {
@@ -2097,40 +1822,12 @@ fn int_formula_smt_prevalidated(
                                 ops.push(EmitOp::Text(")"));
                             }
                             for (pos, j) in range.enumerate().rev() {
-                                let p_count = idx - j;
-                                if p_count == 0 {
+                                let p_range = if is_since { (j + 1)..(idx + 1) } else { idx..j };
+                                if p_range.is_empty() {
                                     ops.push(EmitOp::Enter { node: q, idx: j });
                                 } else {
                                     ops.push(EmitOp::Text(")"));
-                                    for k in ((j + 1)..=idx).rev() {
-                                        ops.push(EmitOp::Enter { node: p, idx: k });
-                                        ops.push(EmitOp::Text(" "));
-                                    }
-                                    ops.push(EmitOp::Enter { node: q, idx: j });
-                                    ops.push(EmitOp::Text("(and "));
-                                }
-                                if pos > 0 {
-                                    ops.push(EmitOp::Text(" "));
-                                }
-                            }
-                        }
-                    }
-                    IntFormula::Until(iv, p, q) => {
-                        let range = future_window_index_range(trace.ts(), idx, iv);
-                        if range.is_empty() {
-                            out.push_str("false");
-                        } else {
-                            if range.len() > 1 {
-                                out.push_str("(or ");
-                                ops.push(EmitOp::Text(")"));
-                            }
-                            for (pos, j) in range.enumerate().rev() {
-                                let p_count = j - idx;
-                                if p_count == 0 {
-                                    ops.push(EmitOp::Enter { node: q, idx: j });
-                                } else {
-                                    ops.push(EmitOp::Text(")"));
-                                    for k in (idx..j).rev() {
+                                    for k in p_range.rev() {
                                         ops.push(EmitOp::Enter { node: p, idx: k });
                                         ops.push(EmitOp::Text(" "));
                                     }
@@ -2269,52 +1966,7 @@ pub fn run_z3_lia_raw_assertions(assertions: &[String], timeout_ms: u32) -> Resu
         push_smt_term_fragment(&mut script, assertion);
         script.push_str(")\n(check-sat)\n(pop 1)\n");
     }
-    let mut child = Command::new("/usr/bin/z3")
-        .arg("-in")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn z3: {e}"))?;
-
-    let mut stdin = child.stdin.take().ok_or("z3 stdin")?;
-    let mut stdout_pipe = child.stdout.take().ok_or("z3 stdout")?;
-    let mut stderr_pipe = child.stderr.take().ok_or("z3 stderr")?;
-
-    let mut stdout_str = String::new();
-    let (write_res, read_err_res, read_out_res) = std::thread::scope(|s| {
-        let writer = s.spawn(move || -> Result<(), String> {
-            stdin
-                .write_all(script.as_bytes())
-                .map_err(|e| format!("write z3 stdin: {e}"))?;
-            drop(stdin);
-            Ok(())
-        });
-        let err_reader = s.spawn(move || -> Result<Vec<u8>, String> {
-            let mut buf = Vec::new();
-            stderr_pipe
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("read z3 stderr: {e}"))?;
-            Ok(buf)
-        });
-        let out_res = stdout_pipe
-            .read_to_string(&mut stdout_str)
-            .map_err(|e| format!("read z3 stdout: {e}"));
-        let w_res = writer
-            .join()
-            .map_err(|_| "z3 stdin writer panicked".to_string())
-            .and_then(|r| r);
-        let e_res = err_reader
-            .join()
-            .map_err(|_| "z3 stderr reader panicked".to_string())
-            .and_then(|r| r);
-        (w_res, e_res, out_res)
-    });
-
-    let status = child.wait().map_err(|e| format!("wait z3: {e}"))?;
-    write_res?;
-    let stderr_bytes = read_err_res?;
-    read_out_res?;
+    let (status, stdout_str, stderr_str) = run_z3_smtlib_script(&script)?;
 
     let res: Vec<bool> = stdout_str
         .lines()
@@ -2330,13 +1982,12 @@ pub fn run_z3_lia_raw_assertions(assertions: &[String], timeout_ms: u32) -> Resu
         })
         .collect::<Result<Vec<_>, _>>()?;
     if !status.success() || res.len() != assertions.len() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(format!(
             "z3 LIA mismatch/error (exit={}, expected {}, got {}): stderr=`{}`",
             status,
             assertions.len(),
             res.len(),
-            stderr.trim()
+            stderr_str.trim()
         ));
     }
     Ok(res)
@@ -2345,6 +1996,31 @@ pub fn run_z3_lia_raw_assertions(assertions: &[String], timeout_ms: u32) -> Resu
 pub fn run_z3_lia_oracle(f: &IntFormula, trace: &IntIndexedTrace, timeout_ms: u32) -> Result<Vec<bool>, String> {
     let assertions = int_formula_smt_batch(f, trace, &[])?;
     run_z3_lia_raw_assertions(&assertions, timeout_ms)
+}
+
+fn check_suite2_verdict_lengths(
+    pol_id: &str,
+    tr_name: &str,
+    label: &str,
+    ref_len: usize,
+    inc_len: usize,
+    oracle_len: usize,
+    expected: Option<&Vec<bool>>,
+) -> Result<(), String> {
+    if oracle_len != ref_len || inc_len != ref_len {
+        return Err(format!(
+            "verdict count mismatch on {pol_id} / {tr_name}: {label}={ref_len}, inc={inc_len}, oracle={oracle_len}"
+        ));
+    }
+    if let Some(exp) = expected {
+        if exp.len() != ref_len {
+            return Err(format!(
+                "expected_verdicts length mismatch on {pol_id} / {tr_name}: expected {}, got {ref_len}",
+                exp.len()
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn run_suite2_parity(manifest_path: &Path) -> Result<(usize, usize, usize), String> {
@@ -2379,61 +2055,49 @@ pub fn run_suite2_parity(manifest_path: &Path) -> Result<(usize, usize, usize), 
                     ));
                 }
                 let formula = spec.formula.to_int_formula()?;
-            let plan = compile_lia(&formula)
-                .map_err(|e| format!("compile_lia `{}`: {e:?}", pol.id))?;
-            for tr in &pol.traces {
-                let t_path = resolve_suite2_path(manifest_path, &tr.trace_file);
-                let t_raw = fs::read_to_string(&t_path)
-                    .map_err(|e| format!("read `{}`: {e}", t_path.display()))?;
-                let trace = parse_int_trace_str(&t_raw)?;
-                let oracle = run_z3_lia_oracle(&formula, &trace, 2000)?;
-                let mut mon = IncrementalZ3Monitor::new(Z3BaselineConfig::qe_lia());
-                let lia_vs = try_eval_lia_plan_trace(&plan, &trace, &[])
-                    .map_err(|e| format!("suite2 LIA `{}`: {e:?}", pol.id))?;
-                if lia_vs.is_empty() {
-                    return Err(format!("suite2 LIA `{}` / `{}` trace is empty", pol.id, tr.name));
-                }
-                let inc_vs = mon.try_eval_int_trace(&formula, &trace, &[])?;
-                if oracle.len() != lia_vs.len() || inc_vs.len() != lia_vs.len() {
-                    return Err(format!(
-                        "verdict count mismatch on {} / {}: lia={}, inc={}, oracle={}",
-                        pol.id,
-                        tr.name,
+                let plan = compile_lia(&formula)
+                    .map_err(|e| format!("compile_lia `{}`: {e:?}", pol.id))?;
+                for tr in &pol.traces {
+                    let t_path = resolve_suite2_path(manifest_path, &tr.trace_file);
+                    let t_raw = fs::read_to_string(&t_path)
+                        .map_err(|e| format!("read `{}`: {e}", t_path.display()))?;
+                    let trace = parse_int_trace_str(&t_raw)?;
+                    let oracle = run_z3_lia_oracle(&formula, &trace, 2000)?;
+                    let mut mon = IncrementalZ3Monitor::new(Z3BaselineConfig::qe_lia());
+                    let lia_vs = try_eval_lia_plan_trace(&plan, &trace, &[])
+                        .map_err(|e| format!("suite2 LIA `{}`: {e:?}", pol.id))?;
+                    if lia_vs.is_empty() {
+                        return Err(format!("suite2 LIA `{}` / `{}` trace is empty", pol.id, tr.name));
+                    }
+                    let inc_vs = mon.try_eval_int_trace(&formula, &trace, &[])?;
+                    check_suite2_verdict_lengths(
+                        &pol.id,
+                        &tr.name,
+                        "lia",
                         lia_vs.len(),
                         inc_vs.len(),
-                        oracle.len()
-                    ));
-                }
-                if let Some(exp) = &tr.expected_verdicts {
-                    if exp.len() != lia_vs.len() {
-                        return Err(format!(
-                            "expected_verdicts length mismatch on {} / {}: expected {}, got {}",
-                            pol.id,
-                            tr.name,
-                            exp.len(),
-                            lia_vs.len()
-                        ));
-                    }
-                }
-                for i in 0..lia_vs.len() {
-                    let lia_v = lia_vs[i];
-                    let inc_v = inc_vs[i].as_bool();
-                    points += 1;
-                    if inc_v != Some(lia_v) || oracle[i] != lia_v {
-                        mismatches += 1;
-                        eprintln!(
-                            "SUITE2 LIA MISMATCH {} / {} @ {i}: lia={lia_v} inc={inc_v:?} oracle={}",
-                            pol.id, tr.name, oracle[i]
-                        );
-                    }
-                    if let Some(exp) = &tr.expected_verdicts {
-                        if lia_v != exp[i] {
+                        oracle.len(),
+                        tr.expected_verdicts.as_ref(),
+                    )?;
+                    for i in 0..lia_vs.len() {
+                        let lia_v = lia_vs[i];
+                        let inc_v = inc_vs[i].as_bool();
+                        points += 1;
+                        if inc_v != Some(lia_v) || oracle[i] != lia_v {
                             mismatches += 1;
+                            eprintln!(
+                                "SUITE2 LIA MISMATCH {} / {} @ {i}: lia={lia_v} inc={inc_v:?} oracle={}",
+                                pol.id, tr.name, oracle[i]
+                            );
+                        }
+                        if let Some(exp) = &tr.expected_verdicts {
+                            if lia_v != exp[i] {
+                                mismatches += 1;
+                            }
                         }
                     }
+                    cases += 1;
                 }
-                cases += 1;
-            }
             }
             Suite2Logic::Lra => {
                 let val = IterJsonValue::parse_unique(&p_raw, "LraPolicyFile")
@@ -2486,85 +2150,63 @@ pub fn run_suite2_parity(manifest_path: &Path) -> Result<(usize, usize, usize), 
                     CoreFormulaSpec::from_iter_json(&val)
                         .map_err(|e| format!("parse LRA policy `{}`: {e}", p_path.display()))?
                 };
-            let formula = spec.to_core_formula()?;
-            let plan = compile_lra(&formula)
-                .map_err(|e| format!("compile_lra `{}`: {e:?}", pol.id))?;
-            let mode = if has_nested_or_negated_ex_r(&formula) {
-                Z3Mode::IncQe
-            } else {
-                Z3Mode::IncQf
-            };
-            let cfg = Z3BaselineConfig {
-                mode,
-                logic: if mode == Z3Mode::IncQf {
-                    Z3Logic::QfLra
+                let formula = spec.to_core_formula()?;
+                let plan = compile_lra(&formula)
+                    .map_err(|e| format!("compile_lra `{}`: {e:?}", pol.id))?;
+                let mut cfg = if has_nested_or_negated_quantifier(&formula) {
+                    Z3BaselineConfig::qe_lra()
                 } else {
-                    Z3Logic::Lra
-                },
-                rebuild_factor: 2,
-                min_rebuild_cap: 64,
-                timeout_ms: 2000,
-            };
-            for tr in &pol.traces {
-                let t_path = resolve_suite2_path(manifest_path, &tr.trace_file);
-                let t_raw = fs::read_to_string(&t_path)
-                    .map_err(|e| format!("read `{}`: {e}", t_path.display()))?;
-                let trace = parse_core_trace_str(&t_raw)?;
-                let queries = core_formula_to_smt_queries_batch(&formula, &trace, &[])?;
-                let oracle = run_z3_queries(&queries, 2000)?;
-                let mut mon = IncrementalZ3Monitor::new(cfg);
-                let core_vs = try_eval_plan_trace(&plan, &trace, &[])
-                    .map_err(|e| format!("suite2 LRA `{}`: {e:?}", pol.id))?;
-                if core_vs.is_empty() {
-                    return Err(format!("suite2 LRA `{}` / `{}` trace is empty", pol.id, tr.name));
-                }
-                let inc_vs = mon.try_eval_core_trace(&formula, &trace, &[])?;
-                if oracle.len() != core_vs.len() || inc_vs.len() != core_vs.len() {
-                    return Err(format!(
-                        "verdict count mismatch on {} / {}: core={}, inc={}, oracle={}",
-                        pol.id,
-                        tr.name,
+                    Z3BaselineConfig::qf_lra()
+                };
+                cfg.timeout_ms = 2000;
+                for tr in &pol.traces {
+                    let t_path = resolve_suite2_path(manifest_path, &tr.trace_file);
+                    let t_raw = fs::read_to_string(&t_path)
+                        .map_err(|e| format!("read `{}`: {e}", t_path.display()))?;
+                    let trace = parse_core_trace_str(&t_raw)?;
+                    let queries = core_formula_to_smt_queries_batch(&formula, &trace, &[])?;
+                    let oracle = run_z3_queries(&queries, 2000)?;
+                    let mut mon = IncrementalZ3Monitor::new(cfg);
+                    let core_vs = try_eval_plan_trace(&plan, &trace, &[])
+                        .map_err(|e| format!("suite2 LRA `{}`: {e:?}", pol.id))?;
+                    if core_vs.is_empty() {
+                        return Err(format!("suite2 LRA `{}` / `{}` trace is empty", pol.id, tr.name));
+                    }
+                    let inc_vs = mon.try_eval_core_trace(&formula, &trace, &[])?;
+                    check_suite2_verdict_lengths(
+                        &pol.id,
+                        &tr.name,
+                        "core",
                         core_vs.len(),
                         inc_vs.len(),
-                        oracle.len()
-                    ));
-                }
-                if let Some(exp) = &tr.expected_verdicts {
-                    if exp.len() != core_vs.len() {
-                        return Err(format!(
-                            "expected_verdicts length mismatch on {} / {}: expected {}, got {}",
-                            pol.id,
-                            tr.name,
-                            exp.len(),
-                            core_vs.len()
-                        ));
-                    }
-                }
-                for i in 0..core_vs.len() {
-                    let core_v = core_vs[i];
-                    let inc_v = inc_vs[i].as_bool();
-                    let oracle_v = match oracle[i] {
-                        Z3Status::Sat => Some(true),
-                        Z3Status::Unsat => Some(false),
-                        _ => None,
-                    };
-                    points += 1;
-                    if inc_v != Some(core_v) || oracle_v != Some(core_v) {
-                        mismatches += 1;
-                        eprintln!(
-                            "SUITE2 LRA MISMATCH {} / {} @ {i}: core={core_v} inc={inc_v:?} oracle={oracle_v:?}",
-                            pol.id, tr.name
-                        );
-                    }
-                    if let Some(exp) = &tr.expected_verdicts {
-                        if core_v != exp[i] {
+                        oracle.len(),
+                        tr.expected_verdicts.as_ref(),
+                    )?;
+                    for i in 0..core_vs.len() {
+                        let core_v = core_vs[i];
+                        let inc_v = inc_vs[i].as_bool();
+                        let oracle_v = match oracle[i] {
+                            Z3Status::Sat => Some(true),
+                            Z3Status::Unsat => Some(false),
+                            _ => None,
+                        };
+                        points += 1;
+                        if inc_v != Some(core_v) || oracle_v != Some(core_v) {
                             mismatches += 1;
+                            eprintln!(
+                                "SUITE2 LRA MISMATCH {} / {} @ {i}: core={core_v} inc={inc_v:?} oracle={oracle_v:?}",
+                                pol.id, tr.name
+                            );
+                        }
+                        if let Some(exp) = &tr.expected_verdicts {
+                            if core_v != exp[i] {
+                                mismatches += 1;
+                            }
                         }
                     }
+                    cases += 1;
                 }
-                cases += 1;
             }
-        }
         }
     }
 

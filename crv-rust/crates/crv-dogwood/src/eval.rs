@@ -185,15 +185,18 @@ fn drain_term_drop(t: &mut Term, stack: &mut Vec<DropNode>) {
 }
 
 #[inline]
+fn drain_pred_args(args: &mut Vec<(String, Term)>, stack: &mut Vec<DropNode>) {
+    for (_, term) in std::mem::take(args) {
+        if !term_is_leaf_drop(&term) {
+            stack.push(DropNode::Term(term));
+        }
+    }
+}
+
+#[inline]
 fn drain_formula_drop(f: &mut DogwoodFormula, stack: &mut Vec<DropNode>) {
     match f {
-        DogwoodFormula::Predicate(p) => {
-            for (_, term) in std::mem::take(&mut p.args) {
-                if !term_is_leaf_drop(&term) {
-                    stack.push(DropNode::Term(term));
-                }
-            }
-        }
+        DogwoodFormula::Predicate(p) => drain_pred_args(&mut p.args, stack),
         DogwoodFormula::And(l, r) | DogwoodFormula::Or(l, r) | DogwoodFormula::Since(_, l, r) => {
             if !formula_is_leaf_drop(r) {
                 stack.push(DropNode::Formula(std::mem::replace(
@@ -246,11 +249,7 @@ impl Drop for Predicate {
             return;
         }
         let mut stack = Vec::new();
-        for (_, t) in std::mem::take(&mut self.args) {
-            if !term_is_leaf_drop(&t) {
-                stack.push(DropNode::Term(t));
-            }
-        }
+        drain_pred_args(&mut self.args, &mut stack);
         drain_drop_stack(stack);
     }
 }
@@ -294,6 +293,18 @@ enum CloneOp<'a> {
     BuildComparison(Cmp),
 }
 
+#[inline]
+fn push_pred_terms<'a>(p: &'a Predicate, ops: &mut Vec<CloneOp<'a>>) {
+    for (_, t) in p.args.iter().rev() {
+        ops.push(CloneOp::EnterTerm(t));
+    }
+}
+
+#[inline]
+fn pred_keys(p: &Predicate) -> Vec<String> {
+    p.args.iter().map(|(k, _)| k.clone()).collect()
+}
+
 fn run_clone_ops(
     mut ops: Vec<CloneOp<'_>>,
     term_vals: &mut Vec<Term>,
@@ -329,14 +340,11 @@ fn run_clone_ops(
             },
             CloneOp::EnterFormula(f) => match f {
                 DogwoodFormula::Predicate(p) => {
-                    let keys: Vec<String> = p.args.iter().map(|(k, _)| k.clone()).collect();
                     ops.push(CloneOp::BuildPred {
                         identity: p.identity.clone(),
-                        keys,
+                        keys: pred_keys(p),
                     });
-                    for (_, t) in p.args.iter().rev() {
-                        ops.push(CloneOp::EnterTerm(t));
-                    }
+                    push_pred_terms(p, &mut ops);
                 }
                 DogwoodFormula::Tp(s) => formula_vals.push(DogwoodFormula::Tp(s.clone())),
                 DogwoodFormula::And(l, r) => {
@@ -446,18 +454,14 @@ fn run_clone_ops(
 
 impl Clone for Predicate {
     fn clone(&self) -> Self {
-        let keys: Vec<String> = self.args.iter().map(|(k, _)| k.clone()).collect();
         let mut ops = Vec::with_capacity(self.args.len());
-        for (_, t) in self.args.iter().rev() {
-            ops.push(CloneOp::EnterTerm(t));
-        }
+        push_pred_terms(self, &mut ops);
         let mut term_vals = Vec::with_capacity(self.args.len());
         let mut formula_vals = Vec::new();
         run_clone_ops(ops, &mut term_vals, &mut formula_vals);
-        let args = keys.into_iter().zip(term_vals).collect();
         Predicate {
             identity: self.identity.clone(),
-            args,
+            args: pred_keys(self).into_iter().zip(term_vals).collect(),
         }
     }
 }
@@ -495,6 +499,23 @@ enum DebugTok<'a> {
     Cmp(Cmp),
     Agg(&'a Agg),
     Win(Window),
+}
+
+#[inline]
+fn push_pred_debug<'a>(p: &'a Predicate, suffix: &'static str, stack: &mut Vec<DebugTok<'a>>) {
+    stack.push(DebugTok::Str(suffix));
+    for (idx, (k, t)) in p.args.iter().enumerate().rev() {
+        stack.push(DebugTok::Str(")"));
+        stack.push(DebugTok::Term(t));
+        stack.push(DebugTok::Str(", "));
+        stack.push(DebugTok::EscStr(k));
+        stack.push(DebugTok::Str("("));
+        if idx > 0 {
+            stack.push(DebugTok::Str(", "));
+        }
+    }
+    stack.push(DebugTok::Str(", args: ["));
+    stack.push(DebugTok::Identity(&p.identity));
 }
 
 fn fmt_debug_toks(
@@ -553,19 +574,7 @@ fn fmt_debug_toks(
             DebugTok::Formula(node) => match node {
                 DogwoodFormula::Predicate(p) => {
                     f.write_str("Predicate(Predicate { identity: ")?;
-                    stack.push(DebugTok::Str("] })"));
-                    for (idx, (k, t)) in p.args.iter().enumerate().rev() {
-                        stack.push(DebugTok::Str(")"));
-                        stack.push(DebugTok::Term(t));
-                        stack.push(DebugTok::Str(", "));
-                        stack.push(DebugTok::EscStr(k));
-                        stack.push(DebugTok::Str("("));
-                        if idx > 0 {
-                            stack.push(DebugTok::Str(", "));
-                        }
-                    }
-                    stack.push(DebugTok::Str(", args: ["));
-                    stack.push(DebugTok::Identity(&p.identity));
+                    push_pred_debug(p, "] })", &mut stack);
                 }
                 DogwoodFormula::Tp(s) => f.debug_tuple("Tp").field(s).finish()?,
                 DogwoodFormula::And(l, r) => {
@@ -635,19 +644,8 @@ fn fmt_debug_toks(
 impl core::fmt::Debug for Predicate {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("Predicate { identity: ")?;
-        let mut stack = vec![DebugTok::Str("] }")];
-        for (idx, (k, t)) in self.args.iter().enumerate().rev() {
-            stack.push(DebugTok::Str(")"));
-            stack.push(DebugTok::Term(t));
-            stack.push(DebugTok::Str(", "));
-            stack.push(DebugTok::EscStr(k));
-            stack.push(DebugTok::Str("("));
-            if idx > 0 {
-                stack.push(DebugTok::Str(", "));
-            }
-        }
-        stack.push(DebugTok::Str(", args: ["));
-        stack.push(DebugTok::Identity(&self.identity));
+        let mut stack = Vec::with_capacity(self.args.len() * 6 + 3);
+        push_pred_debug(self, "] }", &mut stack);
         fmt_debug_toks(stack, f)
     }
 }
@@ -667,6 +665,20 @@ impl core::fmt::Debug for DogwoodFormula {
 enum EqPair<'a> {
     Term(&'a Term, &'a Term),
     Formula(&'a DogwoodFormula, &'a DogwoodFormula),
+}
+
+#[inline]
+fn push_pred_eq<'a>(p1: &'a Predicate, p2: &'a Predicate, stack: &mut Vec<EqPair<'a>>) -> bool {
+    if p1.identity != p2.identity || p1.args.len() != p2.args.len() {
+        return false;
+    }
+    for ((k1, t1), (k2, t2)) in p1.args.iter().zip(p2.args.iter()).rev() {
+        if k1 != k2 {
+            return false;
+        }
+        stack.push(EqPair::Term(t1, t2));
+    }
+    true
 }
 
 fn eq_iter(mut stack: Vec<EqPair<'_>>) -> bool {
@@ -715,14 +727,9 @@ fn eq_iter(mut stack: Vec<EqPair<'_>>) -> bool {
                 _ => return false,
             },
             EqPair::Formula(a, b) => match (a, b) {
-                (DogwoodFormula::Predicate(p1), DogwoodFormula::Predicate(p2))
-                    if p1.identity == p2.identity && p1.args.len() == p2.args.len() =>
-                {
-                    for ((k1, t1), (k2, t2)) in p1.args.iter().zip(p2.args.iter()).rev() {
-                        if k1 != k2 {
-                            return false;
-                        }
-                        stack.push(EqPair::Term(t1, t2));
+                (DogwoodFormula::Predicate(p1), DogwoodFormula::Predicate(p2)) => {
+                    if !push_pred_eq(p1, p2, &mut stack) {
+                        return false;
                     }
                 }
                 (DogwoodFormula::Tp(x), DogwoodFormula::Tp(y)) if x == y => {}
@@ -773,17 +780,8 @@ fn eq_iter(mut stack: Vec<EqPair<'_>>) -> bool {
 
 impl PartialEq for Predicate {
     fn eq(&self, other: &Self) -> bool {
-        if self.identity != other.identity || self.args.len() != other.args.len() {
-            return false;
-        }
         let mut stack = Vec::with_capacity(self.args.len());
-        for ((k1, t1), (k2, t2)) in self.args.iter().zip(other.args.iter()).rev() {
-            if k1 != k2 {
-                return false;
-            }
-            stack.push(EqPair::Term(t1, t2));
-        }
-        eq_iter(stack)
+        push_pred_eq(self, other, &mut stack) && eq_iter(stack)
     }
 }
 
@@ -825,24 +823,22 @@ impl DogwoodEvent {
         }
     }
 
-    pub fn lookup_context(&self, path: &[String]) -> Option<DogwoodValue> {
+    fn lookup_path(entries: &[(Vec<String>, DogwoodValue)], path: &[String]) -> Option<DogwoodValue> {
         if path.is_empty() {
             return None;
         }
-        self.context_values
+        entries
             .iter()
             .find(|(p, _)| p == path)
             .map(|(_, v)| v.clone())
     }
 
+    pub fn lookup_context(&self, path: &[String]) -> Option<DogwoodValue> {
+        Self::lookup_path(&self.context_values, path)
+    }
+
     pub fn lookup_scope(&self, path: &[String]) -> Option<DogwoodValue> {
-        if path.is_empty() {
-            return None;
-        }
-        self.scope_values
-            .iter()
-            .find(|(p, _)| p == path)
-            .map(|(_, v)| v.clone())
+        Self::lookup_path(&self.scope_values, path)
     }
 }
 
@@ -1160,6 +1156,36 @@ enum EvalFrame<'a> {
     },
 }
 
+#[inline]
+fn push_overlay_env<'a>(envs: &mut Vec<EnvSlot<'a>>, base_id: usize, row: &Row) -> usize {
+    if row.is_empty() {
+        base_id
+    } else {
+        let next_env = overlay(envs[base_id].as_env(), row);
+        let id = envs.len();
+        envs.push(EnvSlot::Owned(next_env));
+        id
+    }
+}
+
+#[inline]
+fn push_shed_env<'a>(envs: &mut Vec<EnvSlot<'a>>, base_id: usize, vars: &[String]) -> usize {
+    if vars.is_empty() || envs[base_id].as_env().is_empty() {
+        base_id
+    } else {
+        let next_env = shed(envs[base_id].as_env(), vars);
+        let id = envs.len();
+        envs.push(EnvSlot::Owned(next_env));
+        id
+    }
+}
+
+#[inline]
+fn tp_match_value(env: &Env, x: &str, tp: usize) -> Option<DogwoodValue> {
+    let v = DogwoodValue::Int(tp as i64);
+    lookup(env, x).is_none_or(|bound| bound.dom_eq(&v)).then_some(v)
+}
+
 fn match_pred_finish<'a>(
     target: MatchPredTarget<'a>,
     binds: Option<Row>,
@@ -1176,14 +1202,7 @@ fn match_pred_finish<'a>(
             i,
         } => {
             if let Some(row) = binds {
-                let next_id = if row.is_empty() {
-                    env_id
-                } else {
-                    let next_env = overlay(envs[env_id].as_env(), &row);
-                    let id = envs.len();
-                    envs.push(EnvSlot::Owned(next_env));
-                    id
-                };
+                let next_id = push_overlay_env(envs, env_id, &row);
                 frames.push(EvalFrame::EvalBool {
                     current_req_idx,
                     i,
@@ -1200,6 +1219,7 @@ fn match_pred_finish<'a>(
 
 fn eval_machine<'a>(
     trace: &'a [DogwoodEvent],
+    tp_offset: usize,
     envs: &mut Vec<EnvSlot<'a>>,
     mut frames: Vec<EvalFrame<'a>>,
     audit: &mut NumericAudit,
@@ -1263,15 +1283,7 @@ fn eval_machine<'a>(
                             for_vars,
                             body,
                         } => {
-                            let sub_id = if for_vars.is_empty() || envs[env_id].as_env().is_empty()
-                            {
-                                env_id
-                            } else {
-                                let sub_env = shed(envs[env_id].as_env(), for_vars);
-                                let id = envs.len();
-                                envs.push(EnvSlot::Owned(sub_env));
-                                id
-                            };
+                            let sub_id = push_shed_env(envs, env_id, for_vars);
                             frames.push(EvalFrame::TermAggWaitRows { kind, for_vars });
                             frames.push(EvalFrame::EvalRows {
                                 current_req_idx,
@@ -1411,9 +1423,8 @@ fn eval_machine<'a>(
                             });
                         }
                         DogwoodFormula::Tp(x) => {
-                            let v = DogwoodValue::Int(i as i64);
-                            let ans = lookup(envs[env_id].as_env(), x)
-                                .is_none_or(|bound| bound.dom_eq(&v));
+                            let ans = tp_match_value(envs[env_id].as_env(), x, i + tp_offset)
+                                .is_some();
                             ret = Some(EvalRet::Bool(ans));
                         }
                         DogwoodFormula::And(l, r) => {
@@ -1504,14 +1515,7 @@ fn eval_machine<'a>(
                             });
                         }
                         DogwoodFormula::Exists(x, body) => {
-                            let sub_id = if envs[env_id].as_env().is_empty() {
-                                env_id
-                            } else {
-                                let sub_env = drop_var(envs[env_id].as_env(), x);
-                                let id = envs.len();
-                                envs.push(EnvSlot::Owned(sub_env));
-                                id
-                            };
+                            let sub_id = push_shed_env(envs, env_id, std::slice::from_ref(x));
                             frames.push(EvalFrame::BoolFromNonEmptyRows);
                             frames.push(EvalFrame::EvalRows {
                                 current_req_idx,
@@ -1659,14 +1663,8 @@ fn eval_machine<'a>(
                             });
                         }
                         DogwoodFormula::Tp(x) => {
-                            let v = DogwoodValue::Int(i as i64);
-                            let rows = if lookup(envs[env_id].as_env(), x)
-                                .is_none_or(|bound| bound.dom_eq(&v))
-                            {
-                                vec![vec![(x.clone(), v)]]
-                            } else {
-                                vec![]
-                            };
+                            let rows = tp_match_value(envs[env_id].as_env(), x, i + tp_offset)
+                                .map_or_else(Vec::new, |v| vec![vec![(x.clone(), v)]]);
                             ret = Some(EvalRet::Rows(rows));
                         }
                         DogwoodFormula::And(l, r) => {
@@ -1742,14 +1740,7 @@ fn eval_machine<'a>(
                             });
                         }
                         DogwoodFormula::Exists(x, body) => {
-                            let sub_id = if envs[env_id].as_env().is_empty() {
-                                env_id
-                            } else {
-                                let sub_env = drop_var(envs[env_id].as_env(), x);
-                                let id = envs.len();
-                                envs.push(EnvSlot::Owned(sub_env));
-                                id
-                            };
+                            let sub_id = push_shed_env(envs, env_id, std::slice::from_ref(x));
                             frames.push(EvalFrame::RowsExistsWait { var: x });
                             frames.push(EvalFrame::EvalRows {
                                 current_req_idx,
@@ -1812,14 +1803,7 @@ fn eval_machine<'a>(
                         acc,
                     } => {
                         if idx < left_rows.len() {
-                            let next_id = if left_rows[idx].is_empty() {
-                                env_id
-                            } else {
-                                let next_env = overlay(envs[env_id].as_env(), &left_rows[idx]);
-                                let id = envs.len();
-                                envs.push(EnvSlot::Owned(next_env));
-                                id
-                            };
+                            let next_id = push_overlay_env(envs, env_id, &left_rows[idx]);
                             frames.push(EvalFrame::RowsAndWaitRight {
                                 current_req_idx,
                                 i,
@@ -1929,15 +1913,8 @@ fn eval_machine<'a>(
                         acc,
                     } => {
                         if anchor_idx < anchors.len() {
-                            let row_env_id = if anchors[anchor_idx].is_empty() {
-                                outer_env_id
-                            } else {
-                                let next_env =
-                                    overlay(envs[outer_env_id].as_env(), &anchors[anchor_idx]);
-                                let id = envs.len();
-                                envs.push(EnvSlot::Owned(next_env));
-                                id
-                            };
+                            let row_env_id =
+                                push_overlay_env(envs, outer_env_id, &anchors[anchor_idx]);
                             frames.push(EvalFrame::RowsSinceAnchorLoop {
                                 current_req_idx,
                                 i,
@@ -2425,6 +2402,17 @@ fn eval_machine<'a>(
     }
 }
 
+fn run_eval<'a>(
+    trace: &'a [DogwoodEvent],
+    tp_offset: usize,
+    env: &'a Env,
+    frame: EvalFrame<'a>,
+    audit: &mut NumericAudit,
+) -> EvalRet {
+    let mut envs = vec![EnvSlot::Borrowed(env)];
+    eval_machine(trace, tp_offset, &mut envs, vec![frame], audit)
+}
+
 pub fn match_pred(
     trace: &[DogwoodEvent],
     current_req_idx: usize,
@@ -2433,11 +2421,11 @@ pub fn match_pred(
     pred: &Predicate,
     audit: &mut NumericAudit,
 ) -> Option<Row> {
-    let mut envs = vec![EnvSlot::Borrowed(env)];
-    match eval_machine(
+    match run_eval(
         trace,
-        &mut envs,
-        vec![EvalFrame::MatchPredLoop {
+        0,
+        env,
+        EvalFrame::MatchPredLoop {
             current_req_idx,
             i,
             env_id: 0,
@@ -2445,7 +2433,7 @@ pub fn match_pred(
             arg_idx: 0,
             binds: Vec::new(),
             target: MatchPredTarget::SingleRow,
-        }],
+        },
         audit,
     ) {
         EvalRet::Rows(mut rows) => rows.pop(),
@@ -2476,54 +2464,56 @@ pub fn eval_comparison(op: Cmp, a: Option<&DogwoodValue>, b: Option<&DogwoodValu
     }
 }
 
-fn eval_bool_impl(
+fn eval_bool_inner(
     trace: &[DogwoodEvent],
-    current_req_idx: usize,
     i: usize,
+    tp_offset: usize,
     env: &Env,
     f: &DogwoodFormula,
-    audit: &mut NumericAudit,
-) -> bool {
-    let mut envs = vec![EnvSlot::Borrowed(env)];
-    match eval_machine(
+) -> (bool, NumericAudit) {
+    let mut audit = NumericAudit::default();
+    let ans = match run_eval(
         trace,
-        &mut envs,
-        vec![EvalFrame::EvalBool {
-            current_req_idx,
+        tp_offset,
+        env,
+        EvalFrame::EvalBool {
+            current_req_idx: i,
             i,
             env_id: 0,
             f,
-        }],
-        audit,
+        },
+        &mut audit,
     ) {
         EvalRet::Bool(b) => b,
         _ => unreachable!(),
-    }
+    };
+    (ans, audit)
 }
 
-fn eval_rows_impl(
+fn eval_rows_inner(
     trace: &[DogwoodEvent],
-    current_req_idx: usize,
     i: usize,
+    tp_offset: usize,
     env: &Env,
     f: &DogwoodFormula,
-    audit: &mut NumericAudit,
-) -> Vec<Row> {
-    let mut envs = vec![EnvSlot::Borrowed(env)];
-    match eval_machine(
+) -> (Vec<Row>, NumericAudit) {
+    let mut audit = NumericAudit::default();
+    let rows = match run_eval(
         trace,
-        &mut envs,
-        vec![EvalFrame::EvalRows {
-            current_req_idx,
+        tp_offset,
+        env,
+        EvalFrame::EvalRows {
+            current_req_idx: i,
             i,
             env_id: 0,
             f,
-        }],
-        audit,
+        },
+        &mut audit,
     ) {
         EvalRet::Rows(rows) => rows,
         _ => unreachable!(),
-    }
+    };
+    (rows, audit)
 }
 
 pub fn eval_bool_with_audit(
@@ -2532,9 +2522,7 @@ pub fn eval_bool_with_audit(
     env: &Env,
     f: &DogwoodFormula,
 ) -> (bool, NumericAudit) {
-    let mut audit = NumericAudit::default();
-    let ans = eval_bool_impl(trace, i, i, env, f, &mut audit);
-    (ans, audit)
+    eval_bool_inner(trace, i, 0, env, f)
 }
 
 pub fn eval_rows_with_audit(
@@ -2543,9 +2531,7 @@ pub fn eval_rows_with_audit(
     env: &Env,
     f: &DogwoodFormula,
 ) -> (Vec<Row>, NumericAudit) {
-    let mut audit = NumericAudit::default();
-    let rows = eval_rows_impl(trace, i, i, env, f, &mut audit);
-    (rows, audit)
+    eval_rows_inner(trace, i, 0, env, f)
 }
 
 pub fn eval_bool(trace: &[DogwoodEvent], i: usize, env: &Env, f: &DogwoodFormula) -> bool {
@@ -2554,6 +2540,48 @@ pub fn eval_bool(trace: &[DogwoodEvent], i: usize, env: &Env, f: &DogwoodFormula
 
 pub fn eval_rows(trace: &[DogwoodEvent], i: usize, env: &Env, f: &DogwoodFormula) -> Vec<Row> {
     eval_rows_with_audit(trace, i, env, f).0
+}
+
+pub(crate) fn eval_bool_at_tp(
+    ev: &DogwoodEvent,
+    tp_idx: usize,
+    env: &Env,
+    f: &DogwoodFormula,
+) -> bool {
+    eval_bool_inner(std::slice::from_ref(ev), 0, tp_idx, env, f).0
+}
+
+pub(crate) fn eval_rows_at_tp(
+    ev: &DogwoodEvent,
+    tp_idx: usize,
+    env: &Env,
+    f: &DogwoodFormula,
+) -> Vec<Row> {
+    eval_rows_inner(std::slice::from_ref(ev), 0, tp_idx, env, f).0
+}
+
+pub(crate) fn eval_term_at_tp(
+    ev: &DogwoodEvent,
+    tp_idx: usize,
+    env: &Env,
+    t: &Term,
+) -> Option<DogwoodValue> {
+    let mut audit = NumericAudit::default();
+    match run_eval(
+        std::slice::from_ref(ev),
+        tp_idx,
+        env,
+        EvalFrame::EvalTerm {
+            current_req_idx: 0,
+            i: 0,
+            env_id: 0,
+            t,
+        },
+        &mut audit,
+    ) {
+        EvalRet::Term(v) => v,
+        _ => unreachable!(),
+    }
 }
 
 enum FieldPathNode<'a> {

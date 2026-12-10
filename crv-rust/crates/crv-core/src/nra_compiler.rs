@@ -35,161 +35,17 @@ fn trivial_qf_poly_leaf() -> QFPolyFormula {
     QFPolyFormula::Atom(ArithAtom::new(CmpOp::Eq, Poly::Var(0), Poly::Var(0)))
 }
 
-impl Drop for QFPolyFormula {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &QFPolyFormula) -> bool {
-            matches!(n, QFPolyFormula::Atom(_))
-        }
-        #[inline]
-        fn all_children_leaves(n: &QFPolyFormula) -> bool {
-            match n {
-                QFPolyFormula::Atom(_) => true,
-                QFPolyFormula::Neg(p) => is_leaf(p),
-                QFPolyFormula::Conj(p, q) | QFPolyFormula::Disj(p, q) => is_leaf(p) && is_leaf(q),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut QFPolyFormula, stack: &mut Vec<QFPolyFormula>) {
-            match n {
-                QFPolyFormula::Atom(_) => {}
-                QFPolyFormula::Neg(p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_qf_poly_leaf()));
-                    }
-                }
-                QFPolyFormula::Conj(p, q) | QFPolyFormula::Disj(p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), trivial_qf_poly_leaf()));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_qf_poly_leaf()));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<QFPolyFormula> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
+impl_iter_ast! {
+    ty: QFPolyFormula,
+    eq: true,
+    dummy: trivial_qf_poly_leaf(),
+    leaves_tuple: [Atom],
+    leaves_struct: [],
+    unary: [Neg],
+    unary_scalar: [],
+    binary: [Conj, Disj],
+    binary_scalar: [],
 }
-
-impl Clone for QFPolyFormula {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a QFPolyFormula),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<QFPolyFormula> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    QFPolyFormula::Atom(a) => vals.push(QFPolyFormula::Atom(a.clone())),
-                    QFPolyFormula::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    QFPolyFormula::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    QFPolyFormula::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(QFPolyFormula::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(QFPolyFormula::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(QFPolyFormula::Disj(Box::new(p), Box::new(q)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl core::fmt::Debug for QFPolyFormula {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a QFPolyFormula),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    QFPolyFormula::Atom(a) => f.debug_tuple("Atom").field(a).finish()?,
-                    QFPolyFormula::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QFPolyFormula::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QFPolyFormula::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl PartialEq for QFPolyFormula {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (QFPolyFormula::Atom(a), QFPolyFormula::Atom(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (QFPolyFormula::Neg(p1), QFPolyFormula::Neg(p2)) => stack.push((p1, p2)),
-                (QFPolyFormula::Conj(p1, q1), QFPolyFormula::Conj(p2, q2))
-                | (QFPolyFormula::Disj(p1, q1), QFPolyFormula::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for QFPolyFormula {}
 
 /// Pure existential real-arithmetic formula (`CRV.PureNRA`).
 pub enum PureNRA {
@@ -204,176 +60,17 @@ fn trivial_pure_nra_leaf() -> PureNRA {
     PureNRA::Atom(ArithAtom::new(CmpOp::Eq, Poly::Var(0), Poly::Var(0)))
 }
 
-impl Drop for PureNRA {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &PureNRA) -> bool {
-            matches!(n, PureNRA::Atom(_))
-        }
-        #[inline]
-        fn all_children_leaves(n: &PureNRA) -> bool {
-            match n {
-                PureNRA::Atom(_) => true,
-                PureNRA::Neg(p) | PureNRA::Ex(p) => is_leaf(p),
-                PureNRA::Conj(p, q) | PureNRA::Disj(p, q) => is_leaf(p) && is_leaf(q),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut PureNRA, stack: &mut Vec<PureNRA>) {
-            match n {
-                PureNRA::Atom(_) => {}
-                PureNRA::Neg(p) | PureNRA::Ex(p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_pure_nra_leaf()));
-                    }
-                }
-                PureNRA::Conj(p, q) | PureNRA::Disj(p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), trivial_pure_nra_leaf()));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_pure_nra_leaf()));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<PureNRA> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
+impl_iter_ast! {
+    ty: PureNRA,
+    eq: true,
+    dummy: trivial_pure_nra_leaf(),
+    leaves_tuple: [Atom],
+    leaves_struct: [],
+    unary: [Neg, Ex],
+    unary_scalar: [],
+    binary: [Conj, Disj],
+    binary_scalar: [],
 }
-
-impl Clone for PureNRA {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a PureNRA),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-            ExitEx,
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<PureNRA> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    PureNRA::Atom(a) => vals.push(PureNRA::Atom(a.clone())),
-                    PureNRA::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    PureNRA::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    PureNRA::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    PureNRA::Ex(p) => {
-                        ops.push(Op::ExitEx);
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(PureNRA::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(PureNRA::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(PureNRA::Disj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitEx => {
-                    let p = vals.pop().unwrap();
-                    vals.push(PureNRA::Ex(Box::new(p)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl core::fmt::Debug for PureNRA {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a PureNRA),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    PureNRA::Atom(a) => f.debug_tuple("Atom").field(a).finish()?,
-                    PureNRA::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    PureNRA::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    PureNRA::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    PureNRA::Ex(p) => {
-                        f.write_str("Ex(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl PartialEq for PureNRA {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (PureNRA::Atom(a), PureNRA::Atom(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (PureNRA::Neg(p1), PureNRA::Neg(p2))
-                | (PureNRA::Ex(p1), PureNRA::Ex(p2)) => stack.push((p1, p2)),
-                (PureNRA::Conj(p1, q1), PureNRA::Conj(p2, q2))
-                | (PureNRA::Disj(p1, q1), PureNRA::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for PureNRA {}
 
 /// Parametric univariate polynomial in `Var(0)` with outer `Poly` coefficients (`CRV.ParamPoly`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,96 +85,17 @@ pub enum ObservationTemplate {
     Bind(Box<ObservationTemplate>),
 }
 
-impl Drop for ObservationTemplate {
-    fn drop(&mut self) {
-        #[inline]
-        fn all_children_leaves(n: &ObservationTemplate) -> bool {
-            match n {
-                ObservationTemplate::Atom(_) => true,
-                ObservationTemplate::Bind(inner) => {
-                    matches!(inner.as_ref(), ObservationTemplate::Atom(_))
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<ObservationTemplate> = Vec::new();
-        if let ObservationTemplate::Bind(inner) = self {
-            stack.push(std::mem::replace(
-                inner.as_mut(),
-                ObservationTemplate::Atom(Poly::Var(0)),
-            ));
-        }
-        while let Some(mut node) = stack.pop() {
-            if let ObservationTemplate::Bind(inner) = &mut node {
-                if !matches!(inner.as_ref(), ObservationTemplate::Atom(_)) {
-                    stack.push(std::mem::replace(
-                        inner.as_mut(),
-                        ObservationTemplate::Atom(Poly::Var(0)),
-                    ));
-                }
-            }
-        }
-    }
+impl_iter_ast! {
+    ty: ObservationTemplate,
+    eq: true,
+    dummy: ObservationTemplate::Atom(Poly::Var(0)),
+    leaves_tuple: [Atom],
+    leaves_struct: [],
+    unary: [Bind],
+    unary_scalar: [],
+    binary: [],
+    binary_scalar: [],
 }
-
-impl Clone for ObservationTemplate {
-    fn clone(&self) -> Self {
-        let mut depth = 0usize;
-        let mut cur = self;
-        while let ObservationTemplate::Bind(inner) = cur {
-            depth += 1;
-            cur = inner;
-        }
-        let mut out = match cur {
-            ObservationTemplate::Atom(p) => ObservationTemplate::Atom(p.clone()),
-            ObservationTemplate::Bind(_) => unreachable!(),
-        };
-        for _ in 0..depth {
-            out = ObservationTemplate::Bind(Box::new(out));
-        }
-        out
-    }
-}
-
-impl core::fmt::Debug for ObservationTemplate {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let mut depth = 0usize;
-        let mut cur = self;
-        while let ObservationTemplate::Bind(inner) = cur {
-            f.write_str("Bind(")?;
-            depth += 1;
-            cur = inner;
-        }
-        if let ObservationTemplate::Atom(p) = cur {
-            f.debug_tuple("Atom").field(p).finish()?;
-        }
-        for _ in 0..depth {
-            f.write_str(")")?;
-        }
-        Ok(())
-    }
-}
-
-impl PartialEq for ObservationTemplate {
-    fn eq(&self, other: &Self) -> bool {
-        let mut l = self;
-        let mut r = other;
-        loop {
-            match (l, r) {
-                (ObservationTemplate::Atom(a), ObservationTemplate::Atom(b)) => return a == b,
-                (ObservationTemplate::Bind(a), ObservationTemplate::Bind(b)) => {
-                    l = a;
-                    r = b;
-                }
-                _ => return false,
-            }
-        }
-    }
-}
-
-impl Eq for ObservationTemplate {}
 
 /// Compiled bounded-horizon two-sided temporal NRA query AST (`CRV.NraProgram`).
 pub enum NraExecutableQuery {
@@ -497,356 +115,17 @@ pub enum NraExecutableQuery {
     Until(Interval, Box<NraExecutableQuery>, Box<NraExecutableQuery>),
 }
 
-impl Drop for NraExecutableQuery {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &NraExecutableQuery) -> bool {
-            matches!(
-                n,
-                NraExecutableQuery::PureQF(_)
-                    | NraExecutableQuery::Rel { .. }
-                    | NraExecutableQuery::Tp(_)
-            )
-        }
-        #[inline]
-        fn all_children_leaves(n: &NraExecutableQuery) -> bool {
-            match n {
-                NraExecutableQuery::PureQF(_)
-                | NraExecutableQuery::Rel { .. }
-                | NraExecutableQuery::Tp(_) => true,
-                NraExecutableQuery::Neg(p)
-                | NraExecutableQuery::ExAdom(p)
-                | NraExecutableQuery::ExR(p)
-                | NraExecutableQuery::Prev(_, p)
-                | NraExecutableQuery::Once(_, p)
-                | NraExecutableQuery::Next(_, p)
-                | NraExecutableQuery::Eventually(_, p) => is_leaf(p),
-                NraExecutableQuery::Conj(p, q)
-                | NraExecutableQuery::Disj(p, q)
-                | NraExecutableQuery::Since(_, p, q)
-                | NraExecutableQuery::Until(_, p, q) => is_leaf(p) && is_leaf(q),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut NraExecutableQuery, stack: &mut Vec<NraExecutableQuery>) {
-            match n {
-                NraExecutableQuery::PureQF(_)
-                | NraExecutableQuery::Rel { .. }
-                | NraExecutableQuery::Tp(_) => {}
-                NraExecutableQuery::Neg(p)
-                | NraExecutableQuery::ExAdom(p)
-                | NraExecutableQuery::ExR(p)
-                | NraExecutableQuery::Prev(_, p)
-                | NraExecutableQuery::Once(_, p)
-                | NraExecutableQuery::Next(_, p)
-                | NraExecutableQuery::Eventually(_, p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), NraExecutableQuery::Tp(0)));
-                    }
-                }
-                NraExecutableQuery::Conj(p, q)
-                | NraExecutableQuery::Disj(p, q)
-                | NraExecutableQuery::Since(_, p, q)
-                | NraExecutableQuery::Until(_, p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), NraExecutableQuery::Tp(0)));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), NraExecutableQuery::Tp(0)));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<NraExecutableQuery> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
+impl_iter_ast! {
+    ty: NraExecutableQuery,
+    eq: true,
+    dummy: NraExecutableQuery::Tp(0),
+    leaves_tuple: [PureQF, Tp],
+    leaves_struct: [Rel { rel, args }],
+    unary: [Neg, ExAdom, ExR],
+    unary_scalar: [Prev, Once, Next, Eventually],
+    binary: [Conj, Disj],
+    binary_scalar: [Since, Until],
 }
-
-impl Clone for NraExecutableQuery {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a NraExecutableQuery),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-            ExitExAdom,
-            ExitExR,
-            ExitPrev(Interval),
-            ExitOnce(Interval),
-            ExitSince(Interval),
-            ExitNext(Interval),
-            ExitEventually(Interval),
-            ExitUntil(Interval),
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<NraExecutableQuery> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    NraExecutableQuery::PureQF(qf) => {
-                        vals.push(NraExecutableQuery::PureQF(qf.clone()));
-                    }
-                    NraExecutableQuery::Rel { rel, args } => vals.push(NraExecutableQuery::Rel {
-                        rel: rel.clone(),
-                        args: args.clone(),
-                    }),
-                    NraExecutableQuery::Tp(v) => vals.push(NraExecutableQuery::Tp(*v)),
-                    NraExecutableQuery::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    NraExecutableQuery::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    NraExecutableQuery::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    NraExecutableQuery::ExAdom(p) => {
-                        ops.push(Op::ExitExAdom);
-                        ops.push(Op::Enter(p));
-                    }
-                    NraExecutableQuery::ExR(p) => {
-                        ops.push(Op::ExitExR);
-                        ops.push(Op::Enter(p));
-                    }
-                    NraExecutableQuery::Prev(iv, p) => {
-                        ops.push(Op::ExitPrev(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    NraExecutableQuery::Once(iv, p) => {
-                        ops.push(Op::ExitOnce(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    NraExecutableQuery::Since(iv, p, q) => {
-                        ops.push(Op::ExitSince(iv.clone()));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    NraExecutableQuery::Next(iv, p) => {
-                        ops.push(Op::ExitNext(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    NraExecutableQuery::Eventually(iv, p) => {
-                        ops.push(Op::ExitEventually(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    NraExecutableQuery::Until(iv, p, q) => {
-                        ops.push(Op::ExitUntil(iv.clone()));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(NraExecutableQuery::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(NraExecutableQuery::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(NraExecutableQuery::Disj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitExAdom => {
-                    let p = vals.pop().unwrap();
-                    vals.push(NraExecutableQuery::ExAdom(Box::new(p)));
-                }
-                Op::ExitExR => {
-                    let p = vals.pop().unwrap();
-                    vals.push(NraExecutableQuery::ExR(Box::new(p)));
-                }
-                Op::ExitPrev(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(NraExecutableQuery::Prev(iv, Box::new(p)));
-                }
-                Op::ExitOnce(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(NraExecutableQuery::Once(iv, Box::new(p)));
-                }
-                Op::ExitSince(iv) => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(NraExecutableQuery::Since(iv, Box::new(p), Box::new(q)));
-                }
-                Op::ExitNext(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(NraExecutableQuery::Next(iv, Box::new(p)));
-                }
-                Op::ExitEventually(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(NraExecutableQuery::Eventually(iv, Box::new(p)));
-                }
-                Op::ExitUntil(iv) => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(NraExecutableQuery::Until(iv, Box::new(p), Box::new(q)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl core::fmt::Debug for NraExecutableQuery {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a NraExecutableQuery),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    NraExecutableQuery::PureQF(p) => f.debug_tuple("PureQF").field(p).finish()?,
-                    NraExecutableQuery::Rel { rel, args } => f
-                        .debug_struct("Rel")
-                        .field("rel", rel)
-                        .field("args", args)
-                        .finish()?,
-                    NraExecutableQuery::Tp(v) => f.debug_tuple("Tp").field(v).finish()?,
-                    NraExecutableQuery::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    NraExecutableQuery::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    NraExecutableQuery::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    NraExecutableQuery::ExAdom(p) => {
-                        f.write_str("ExAdom(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    NraExecutableQuery::ExR(p) => {
-                        f.write_str("ExR(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    NraExecutableQuery::Prev(iv, p) => {
-                        write!(f, "Prev({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    NraExecutableQuery::Once(iv, p) => {
-                        write!(f, "Once({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    NraExecutableQuery::Since(iv, p, q) => {
-                        write!(f, "Since({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    NraExecutableQuery::Next(iv, p) => {
-                        write!(f, "Next({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    NraExecutableQuery::Eventually(iv, p) => {
-                        write!(f, "Eventually({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    NraExecutableQuery::Until(iv, p, q) => {
-                        write!(f, "Until({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl PartialEq for NraExecutableQuery {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (NraExecutableQuery::PureQF(a), NraExecutableQuery::PureQF(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (
-                    NraExecutableQuery::Rel { rel: r1, args: a1 },
-                    NraExecutableQuery::Rel { rel: r2, args: a2 },
-                ) => {
-                    if r1 != r2 || a1 != a2 {
-                        return false;
-                    }
-                }
-                (NraExecutableQuery::Tp(a), NraExecutableQuery::Tp(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (NraExecutableQuery::Neg(p1), NraExecutableQuery::Neg(p2))
-                | (NraExecutableQuery::ExAdom(p1), NraExecutableQuery::ExAdom(p2))
-                | (NraExecutableQuery::ExR(p1), NraExecutableQuery::ExR(p2)) => {
-                    stack.push((p1, p2));
-                }
-                (NraExecutableQuery::Conj(p1, q1), NraExecutableQuery::Conj(p2, q2))
-                | (NraExecutableQuery::Disj(p1, q1), NraExecutableQuery::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                (NraExecutableQuery::Prev(i1, p1), NraExecutableQuery::Prev(i2, p2))
-                | (NraExecutableQuery::Once(i1, p1), NraExecutableQuery::Once(i2, p2))
-                | (NraExecutableQuery::Next(i1, p1), NraExecutableQuery::Next(i2, p2))
-                | (NraExecutableQuery::Eventually(i1, p1), NraExecutableQuery::Eventually(i2, p2)) =>
-                {
-                    if i1 != i2 {
-                        return false;
-                    }
-                    stack.push((p1, p2));
-                }
-                (NraExecutableQuery::Since(i1, p1, q1), NraExecutableQuery::Since(i2, p2, q2))
-                | (NraExecutableQuery::Until(i1, p1, q1), NraExecutableQuery::Until(i2, p2, q2)) => {
-                    if i1 != i2 {
-                        return false;
-                    }
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for NraExecutableQuery {}
 
 verus! {
 
@@ -1572,24 +851,46 @@ fn qf_poly_neg(mut p: QFPolyFormula) -> QFPolyFormula {
     }
 }
 
-fn qf_poly_conj(p: QFPolyFormula, q: QFPolyFormula) -> QFPolyFormula {
-    if !p.all_rats_wf() || !q.all_rats_wf() {
-        return QFPolyFormula::Conj(Box::new(p), Box::new(q));
-    }
-    match p.try_eval_const() {
+fn qf_poly_conj_wf(p: QFPolyFormula, q: QFPolyFormula) -> QFPolyFormula {
+    match p.try_eval_const_wf() {
         Some(false) => return QFPolyFormula::falsum(),
         Some(true) => {
-            return match q.try_eval_const() {
+            return match q.try_eval_const_wf() {
                 Some(b) => QFPolyFormula::from_bool(b),
                 None => q,
             };
         }
         None => {}
     }
-    match q.try_eval_const() {
+    match q.try_eval_const_wf() {
         Some(false) => QFPolyFormula::falsum(),
         Some(true) => p,
         None => QFPolyFormula::Conj(Box::new(p), Box::new(q)),
+    }
+}
+
+fn qf_poly_conj(p: QFPolyFormula, q: QFPolyFormula) -> QFPolyFormula {
+    if !p.all_rats_wf() || !q.all_rats_wf() {
+        return QFPolyFormula::Conj(Box::new(p), Box::new(q));
+    }
+    qf_poly_conj_wf(p, q)
+}
+
+fn qf_poly_disj_wf(p: QFPolyFormula, q: QFPolyFormula) -> QFPolyFormula {
+    match p.try_eval_const_wf() {
+        Some(true) => return QFPolyFormula::verum(),
+        Some(false) => {
+            return match q.try_eval_const_wf() {
+                Some(b) => QFPolyFormula::from_bool(b),
+                None => q,
+            };
+        }
+        None => {}
+    }
+    match q.try_eval_const_wf() {
+        Some(true) => QFPolyFormula::verum(),
+        Some(false) => p,
+        None => QFPolyFormula::Disj(Box::new(p), Box::new(q)),
     }
 }
 
@@ -1597,21 +898,7 @@ fn qf_poly_disj(p: QFPolyFormula, q: QFPolyFormula) -> QFPolyFormula {
     if !p.all_rats_wf() || !q.all_rats_wf() {
         return QFPolyFormula::Disj(Box::new(p), Box::new(q));
     }
-    match p.try_eval_const() {
-        Some(true) => return QFPolyFormula::verum(),
-        Some(false) => {
-            return match q.try_eval_const() {
-                Some(b) => QFPolyFormula::from_bool(b),
-                None => q,
-            };
-        }
-        None => {}
-    }
-    match q.try_eval_const() {
-        Some(true) => QFPolyFormula::verum(),
-        Some(false) => p,
-        None => QFPolyFormula::Disj(Box::new(p), Box::new(q)),
-    }
+    qf_poly_disj_wf(p, q)
 }
 
 pub fn poly_or_all<I: IntoIterator<Item = QFPolyFormula>>(it: I) -> QFPolyFormula {
@@ -1624,7 +911,7 @@ pub fn poly_or_all<I: IntoIterator<Item = QFPolyFormula>>(it: I) -> QFPolyFormul
     }
     let mut items = Vec::new();
     for f in raw_items {
-        match f.try_eval_const() {
+        match f.try_eval_const_wf() {
             Some(true) => return QFPolyFormula::verum(),
             Some(false) => {}
             None => items.push(f),
@@ -1633,7 +920,7 @@ pub fn poly_or_all<I: IntoIterator<Item = QFPolyFormula>>(it: I) -> QFPolyFormul
     if items.is_empty() {
         QFPolyFormula::falsum()
     } else {
-        reduce_balanced(items, qf_poly_disj)
+        reduce_balanced(items, qf_poly_disj_wf)
     }
 }
 
@@ -1647,7 +934,7 @@ pub fn poly_and_all<I: IntoIterator<Item = QFPolyFormula>>(it: I) -> QFPolyFormu
     }
     let mut items = Vec::new();
     for f in raw_items {
-        match f.try_eval_const() {
+        match f.try_eval_const_wf() {
             Some(false) => return QFPolyFormula::falsum(),
             Some(true) => {}
             None => items.push(f),
@@ -1656,7 +943,7 @@ pub fn poly_and_all<I: IntoIterator<Item = QFPolyFormula>>(it: I) -> QFPolyFormu
     if items.is_empty() {
         QFPolyFormula::verum()
     } else {
-        reduce_balanced(items, qf_poly_conj)
+        reduce_balanced(items, qf_poly_conj_wf)
     }
 }
 
@@ -2119,24 +1406,19 @@ impl QFPolyFormula {
         self.substitute_opt(&|v| Some(sigma(v))).unwrap()
     }
 
-    /// Checked single-variable substitution returning `None` if `self`, `repl`, or the result
+    /// Checked single-variable substitution returning `None` if `self` or `repl`
     /// contains any non-well-formed rational constant (`den <= 0`).
     pub fn try_substitute(&self, var: VarId, repl: &Poly) -> Option<Self> {
         if !self.all_rats_wf() || !poly_all_consts_wf(repl) {
             return None;
         }
-        let res = self.substitute(&|v| {
+        Some(self.substitute(&|v| {
             if v == var {
                 repl.clone()
             } else {
                 Poly::Var(v)
             }
-        });
-        if res.all_rats_wf() {
-            Some(res)
-        } else {
-            None
-        }
+        }))
     }
 
     pub fn subst_zero(&self, z_poly: &Poly) -> Self {
@@ -2149,18 +1431,13 @@ impl QFPolyFormula {
         })
     }
 
-    /// Checked `Var(0)` substitution returning `None` if `self`, `z_poly`, or the result
+    /// Checked `Var(0)` substitution returning `None` if `self` or `z_poly`
     /// contains any non-well-formed rational constant (`den <= 0`).
     pub fn try_subst_zero(&self, z_poly: &Poly) -> Option<Self> {
         if !self.all_rats_wf() || !poly_all_consts_wf(z_poly) {
             return None;
         }
-        let res = self.subst_zero(z_poly);
-        if res.all_rats_wf() {
-            Some(res)
-        } else {
-            None
-        }
+        Some(self.subst_zero(z_poly))
     }
 
     pub fn lower_at(&self, bound_idx: VarId) -> Option<Self> {
@@ -4108,253 +3385,18 @@ enum ElimMetaKind {
     Other(QFPolyFormula),
 }
 
-impl Drop for ElimMetaNode {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &ElimMetaNode) -> bool {
-            matches!(n.kind, ElimMetaKind::Other(_))
-        }
-        #[inline]
-        fn all_children_leaves(n: &ElimMetaNode) -> bool {
-            match &n.kind {
-                ElimMetaKind::Other(_) => true,
-                ElimMetaKind::Conj(a, b) | ElimMetaKind::Disj(a, b) => is_leaf(a) && is_leaf(b),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut ElimMetaNode, stack: &mut Vec<ElimMetaNode>) {
-            match &mut n.kind {
-                ElimMetaKind::Other(_) => {}
-                ElimMetaKind::Conj(a, b) | ElimMetaKind::Disj(a, b) => {
-                    if !is_leaf(b) {
-                        stack.push(std::mem::replace(
-                            b.as_mut(),
-                            ElimMetaNode {
-                                is_wf: true,
-                                is_lin: true,
-                                const_val: None,
-                                is_1d: true,
-                                kind: ElimMetaKind::Other(trivial_qf_poly_leaf()),
-                            },
-                        ));
-                    }
-                    if !is_leaf(a) {
-                        stack.push(std::mem::replace(
-                            a.as_mut(),
-                            ElimMetaNode {
-                                is_wf: true,
-                                is_lin: true,
-                                const_val: None,
-                                is_1d: true,
-                                kind: ElimMetaKind::Other(trivial_qf_poly_leaf()),
-                            },
-                        ));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
-}
-
-impl Drop for ElimMetaKind {
-    fn drop(&mut self) {
-        #[inline]
-        fn dummy_node() -> ElimMetaNode {
-            ElimMetaNode {
-                is_wf: true,
-                is_lin: true,
-                const_val: None,
-                is_1d: true,
-                kind: ElimMetaKind::Other(trivial_qf_poly_leaf()),
-            }
-        }
-        let mut stack: Vec<ElimMetaNode> = Vec::new();
-        match self {
-            ElimMetaKind::Other(_) => return,
-            ElimMetaKind::Conj(a, b) | ElimMetaKind::Disj(a, b) => {
-                stack.push(std::mem::replace(b.as_mut(), dummy_node()));
-                stack.push(std::mem::replace(a.as_mut(), dummy_node()));
-            }
-        }
-        while let Some(mut node) = stack.pop() {
-            match &mut node.kind {
-                ElimMetaKind::Other(_) => {}
-                ElimMetaKind::Conj(a, b) | ElimMetaKind::Disj(a, b) => {
-                    stack.push(std::mem::replace(b.as_mut(), dummy_node()));
-                    stack.push(std::mem::replace(a.as_mut(), dummy_node()));
-                }
-            }
-        }
-    }
-}
-
-impl Clone for ElimMetaNode {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a ElimMetaNode),
-            ExitConj {
-                is_wf: bool,
-                is_lin: bool,
-                const_val: Option<bool>,
-                is_1d: bool,
-            },
-            ExitDisj {
-                is_wf: bool,
-                is_lin: bool,
-                const_val: Option<bool>,
-                is_1d: bool,
-            },
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<ElimMetaNode> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match &node.kind {
-                    ElimMetaKind::Other(qf) => vals.push(ElimMetaNode {
-                        is_wf: node.is_wf,
-                        is_lin: node.is_lin,
-                        const_val: node.const_val,
-                        is_1d: node.is_1d,
-                        kind: ElimMetaKind::Other(qf.clone()),
-                    }),
-                    ElimMetaKind::Conj(a, b) => {
-                        ops.push(Op::ExitConj {
-                            is_wf: node.is_wf,
-                            is_lin: node.is_lin,
-                            const_val: node.const_val,
-                            is_1d: node.is_1d,
-                        });
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                    ElimMetaKind::Disj(a, b) => {
-                        ops.push(Op::ExitDisj {
-                            is_wf: node.is_wf,
-                            is_lin: node.is_lin,
-                            const_val: node.const_val,
-                            is_1d: node.is_1d,
-                        });
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                },
-                Op::ExitConj {
-                    is_wf,
-                    is_lin,
-                    const_val,
-                    is_1d,
-                } => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(ElimMetaNode {
-                        is_wf,
-                        is_lin,
-                        const_val,
-                        is_1d,
-                        kind: ElimMetaKind::Conj(Box::new(a), Box::new(b)),
-                    });
-                }
-                Op::ExitDisj {
-                    is_wf,
-                    is_lin,
-                    const_val,
-                    is_1d,
-                } => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(ElimMetaNode {
-                        is_wf,
-                        is_lin,
-                        const_val,
-                        is_1d,
-                        kind: ElimMetaKind::Disj(Box::new(a), Box::new(b)),
-                    });
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl Clone for ElimMetaKind {
-    fn clone(&self) -> Self {
-        match self {
-            ElimMetaKind::Other(qf) => ElimMetaKind::Other(qf.clone()),
-            ElimMetaKind::Conj(a, b) => {
-                ElimMetaKind::Conj(Box::new((**a).clone()), Box::new((**b).clone()))
-            }
-            ElimMetaKind::Disj(a, b) => {
-                ElimMetaKind::Disj(Box::new((**a).clone()), Box::new((**b).clone()))
-            }
-        }
-    }
-}
-
-enum ElimMetaDbgTok<'a> {
-    EnterNode(&'a ElimMetaNode),
-    EnterKind(&'a ElimMetaKind),
-    Str(&'static str),
-    WriteLeaf(&'a QFPolyFormula),
-}
-
-fn fmt_elim_meta_loop(
-    f: &mut fmt::Formatter<'_>,
-    init: ElimMetaDbgTok<'_>,
-) -> fmt::Result {
-    let mut stack = vec![init];
-    while let Some(tok) = stack.pop() {
-        match tok {
-            ElimMetaDbgTok::Str(s) => f.write_str(s)?,
-            ElimMetaDbgTok::WriteLeaf(qf) => write!(f, "Other({qf:?})")?,
-            ElimMetaDbgTok::EnterNode(node) => {
-                write!(
-                    f,
-                    "ElimMetaNode {{ is_wf: {:?}, is_lin: {:?}, const_val: {:?}, is_1d: {:?}, kind: ",
-                    node.is_wf, node.is_lin, node.const_val, node.is_1d
-                )?;
-                stack.push(ElimMetaDbgTok::Str(" }"));
-                stack.push(ElimMetaDbgTok::EnterKind(&node.kind));
-            }
-            ElimMetaDbgTok::EnterKind(kind) => match kind {
-                ElimMetaKind::Other(qf) => stack.push(ElimMetaDbgTok::WriteLeaf(qf)),
-                ElimMetaKind::Conj(a, b) => {
-                    f.write_str("Conj(")?;
-                    stack.push(ElimMetaDbgTok::Str(")"));
-                    stack.push(ElimMetaDbgTok::EnterNode(b));
-                    stack.push(ElimMetaDbgTok::Str(", "));
-                    stack.push(ElimMetaDbgTok::EnterNode(a));
-                }
-                ElimMetaKind::Disj(a, b) => {
-                    f.write_str("Disj(")?;
-                    stack.push(ElimMetaDbgTok::Str(")"));
-                    stack.push(ElimMetaDbgTok::EnterNode(b));
-                    stack.push(ElimMetaDbgTok::Str(", "));
-                    stack.push(ElimMetaDbgTok::EnterNode(a));
-                }
-            },
-        }
-    }
-    Ok(())
-}
-
-impl fmt::Debug for ElimMetaNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt_elim_meta_loop(f, ElimMetaDbgTok::EnterNode(self))
-    }
-}
-
-impl fmt::Debug for ElimMetaKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt_elim_meta_loop(f, ElimMetaDbgTok::EnterKind(self))
-    }
+impl_iter_elim_node! {
+    node: ElimMetaNode,
+    kind: ElimMetaKind,
+    leaf_ty: QFPolyFormula,
+    dummy: ElimMetaNode {
+        is_wf: true,
+        is_lin: true,
+        const_val: None,
+        is_1d: true,
+        kind: ElimMetaKind::Other(trivial_qf_poly_leaf()),
+    },
+    fields: [is_wf, is_lin, const_val, is_1d],
 }
 
 impl ElimMetaNode {
@@ -6456,24 +5498,37 @@ fn core_lower_zero(f: &CoreFormula) -> Option<CoreFormula> {
     vals.pop()
 }
 
+fn take_core_box(b: &mut Box<CoreFormula>) -> CoreFormula {
+    std::mem::replace(b.as_mut(), CoreFormula::Tp(0))
+}
+
 fn elim_one_exr(sep_tp: bool, psi: &CoreFormula) -> Result<CoreFormula, RqcCollapseError> {
+    use std::borrow::Cow;
     enum Op<'a> {
-        Enter(&'a CoreFormula),
-        EnterOwned(CoreFormula),
+        Enter(Cow<'a, CoreFormula>),
         ExitDisj,
         ExitExAdom,
         ExitConjLeftLowered(CoreFormula),
         ExitConjRightLowered(CoreFormula),
     }
-    let mut ops = vec![Op::Enter(psi)];
+    let mut ops = vec![Op::Enter(Cow::Borrowed(psi))];
     let mut vals: Vec<CoreFormula> = Vec::new();
     while let Some(op) = ops.pop() {
         match op {
-            Op::Enter(node) => match node {
-                CoreFormula::Disj(p, q) => {
+            Op::Enter(mut node) => match node.as_ref() {
+                CoreFormula::Disj(_, _) => {
                     ops.push(Op::ExitDisj);
-                    ops.push(Op::Enter(q));
-                    ops.push(Op::Enter(p));
+                    match node {
+                        Cow::Borrowed(CoreFormula::Disj(p, q)) => {
+                            ops.push(Op::Enter(Cow::Borrowed(q)));
+                            ops.push(Op::Enter(Cow::Borrowed(p)));
+                        }
+                        Cow::Owned(CoreFormula::Disj(ref mut p, ref mut q)) => {
+                            ops.push(Op::Enter(Cow::Owned(take_core_box(q))));
+                            ops.push(Op::Enter(Cow::Owned(take_core_box(p))));
+                        }
+                        _ => unreachable!(),
+                    }
                 }
                 CoreFormula::ExAdom(p) => {
                     let swapped = p
@@ -6488,58 +5543,41 @@ fn elim_one_exr(sep_tp: bool, psi: &CoreFormula) -> Result<CoreFormula, RqcColla
                         })
                         .map_err(|_| RqcCollapseError::BinderIndexOverflow)?;
                     ops.push(Op::ExitExAdom);
-                    ops.push(Op::EnterOwned(swapped));
+                    ops.push(Op::Enter(Cow::Owned(swapped)));
                 }
                 CoreFormula::Conj(p, q) => {
-                    if let Some(p_low) = core_lower_zero(p) {
-                        ops.push(Op::ExitConjLeftLowered(p_low));
-                        ops.push(Op::Enter(q));
-                    } else if let Some(q_low) = core_lower_zero(q) {
-                        ops.push(Op::ExitConjRightLowered(q_low));
-                        ops.push(Op::Enter(p));
+                    let lowered = if let Some(p_low) = core_lower_zero(p) {
+                        Some((true, p_low))
                     } else {
-                        vals.push(elim_one_exr_kernel(sep_tp, node)?);
+                        core_lower_zero(q).map(|q_low| (false, q_low))
+                    };
+                    match lowered {
+                        Some((true, p_low)) => {
+                            ops.push(Op::ExitConjLeftLowered(p_low));
+                            let next = match node {
+                                Cow::Borrowed(CoreFormula::Conj(_, q)) => Cow::Borrowed(q.as_ref()),
+                                Cow::Owned(CoreFormula::Conj(_, ref mut q)) => {
+                                    Cow::Owned(take_core_box(q))
+                                }
+                                _ => unreachable!(),
+                            };
+                            ops.push(Op::Enter(next));
+                        }
+                        Some((false, q_low)) => {
+                            ops.push(Op::ExitConjRightLowered(q_low));
+                            let next = match node {
+                                Cow::Borrowed(CoreFormula::Conj(p, _)) => Cow::Borrowed(p.as_ref()),
+                                Cow::Owned(CoreFormula::Conj(ref mut p, _)) => {
+                                    Cow::Owned(take_core_box(p))
+                                }
+                                _ => unreachable!(),
+                            };
+                            ops.push(Op::Enter(next));
+                        }
+                        None => vals.push(elim_one_exr_kernel(sep_tp, node.as_ref())?),
                     }
                 }
-                _ => vals.push(elim_one_exr_kernel(sep_tp, node)?),
-            },
-            Op::EnterOwned(mut owned) => match &mut owned {
-                CoreFormula::Disj(p, q) => {
-                    let p_own = std::mem::replace(p.as_mut(), CoreFormula::Tp(0));
-                    let q_own = std::mem::replace(q.as_mut(), CoreFormula::Tp(0));
-                    ops.push(Op::ExitDisj);
-                    ops.push(Op::EnterOwned(q_own));
-                    ops.push(Op::EnterOwned(p_own));
-                }
-                CoreFormula::ExAdom(p) => {
-                    let swapped = p
-                        .try_rename(&|v| {
-                            if v == 0 {
-                                1
-                            } else if v == 1 {
-                                0
-                            } else {
-                                v
-                            }
-                        })
-                        .map_err(|_| RqcCollapseError::BinderIndexOverflow)?;
-                    ops.push(Op::ExitExAdom);
-                    ops.push(Op::EnterOwned(swapped));
-                }
-                CoreFormula::Conj(p, q) => {
-                    if let Some(p_low) = core_lower_zero(p) {
-                        let q_own = std::mem::replace(q.as_mut(), CoreFormula::Tp(0));
-                        ops.push(Op::ExitConjLeftLowered(p_low));
-                        ops.push(Op::EnterOwned(q_own));
-                    } else if let Some(q_low) = core_lower_zero(q) {
-                        let p_own = std::mem::replace(p.as_mut(), CoreFormula::Tp(0));
-                        ops.push(Op::ExitConjRightLowered(q_low));
-                        ops.push(Op::EnterOwned(p_own));
-                    } else {
-                        vals.push(elim_one_exr_kernel(sep_tp, &owned)?);
-                    }
-                }
-                _ => vals.push(elim_one_exr_kernel(sep_tp, &owned)?),
+                _ => vals.push(elim_one_exr_kernel(sep_tp, node.as_ref())?),
             },
             Op::ExitDisj => {
                 let q = vals.pop().unwrap();
@@ -6578,14 +5616,10 @@ fn elim_one_exr_kernel(sep_tp: bool, psi: &CoreFormula) -> Result<CoreFormula, R
 
     let mut candidates = Vec::new();
     candidates.push(zero_candidate_core(&sep)?);
-    for &(t, j) in &schemas {
-        candidates.push(one_candidate_core(OneRootMode::Root, &sep, t, j)?);
-    }
-    for &(t, j) in &schemas {
-        candidates.push(one_candidate_core(OneRootMode::Below, &sep, t, j)?);
-    }
-    for &(t, j) in &schemas {
-        candidates.push(one_candidate_core(OneRootMode::Above, &sep, t, j)?);
+    for mode in [OneRootMode::Root, OneRootMode::Below, OneRootMode::Above] {
+        for &(t, j) in &schemas {
+            candidates.push(one_candidate_core(mode, &sep, t, j)?);
+        }
     }
     for (idx1, &(t1, j1)) in schemas.iter().enumerate() {
         for &(t2, j2) in &schemas[idx1..] {
@@ -6738,28 +5772,12 @@ pub fn rqc_collapse_core_with(
     }
     let req_env = f.min_env_len();
     let no_bound_real_tp = has_no_bound_real_tp(f);
-    if !sep_tp {
+    let requires_times = if !sep_tp {
         if !no_bound_real_tp {
             return Err(RqcCollapseError::BoundRealTpRequiresTimesInDomain);
         }
-        let mut formula = collapse_core_inner(false, f)?;
-        if formula.min_env_len() < req_env && req_env > 0 {
-            let guard = CoreFormula::Atom(ArithAtom::new(
-                CmpOp::Eq,
-                Poly::Var(req_env - 1),
-                Poly::Var(req_env - 1),
-            ));
-            formula = CoreFormula::Conj(Box::new(guard), Box::new(formula));
-        }
-        let min_env_len = req_env.max(formula.min_env_len());
-        return Ok(CollapsedCoreFormula {
-            formula,
-            requires_times_in_data_domain: false,
-            min_env_len,
-        });
-    }
-
-    let requires_times = if no_bound_real_tp {
+        false
+    } else if no_bound_real_tp {
         false
     } else {
         let Some(tr) = trace else {
@@ -6771,7 +5789,7 @@ pub fn rqc_collapse_core_with(
         true
     };
 
-    let mut formula = collapse_core_inner(true, f)?;
+    let mut formula = collapse_core_inner(sep_tp, f)?;
     if formula.min_env_len() < req_env && req_env > 0 {
         let guard = CoreFormula::Atom(ArithAtom::new(
             CmpOp::Eq,
@@ -7235,14 +6253,10 @@ fn compile_nra_impl(f: &CoreFormula) -> Result<NraCTRAPlan, CompileError> {
     if !f.event_guarded_adom() {
         return Err(CompileError::UnguardedAdom);
     }
-    let h = f.horizon();
+    let h = f.horizon_wf();
     let (Some(dm), Some(dp)) = (h.past, h.future) else {
         return Err(CompileError::UnboundedHorizon);
     };
-    let zero = ExactRat::zero();
-    if dm.lt_rat(&zero) || dp.lt_rat(&zero) {
-        return Err(CompileError::MalformedInterval);
-    }
     let req_env = f.min_env_len();
     let tightened = f.tighten_real_scopes();
     let mut body = compile_nra_program(&tightened)?;
@@ -7313,14 +6327,10 @@ pub fn eval_core_no_ex_r_window_local(
     if env.len() < f.min_env_len() {
         return Err(NraEvalError::MalformedEnv);
     }
-    let h = f.horizon();
+    let h = f.horizon_wf();
     let (Some(dm), Some(dp)) = (h.past, h.future) else {
         return Err(NraEvalError::Compile(CompileError::UnboundedHorizon));
     };
-    let zero = ExactRat::zero();
-    if dm.lt_rat(&zero) || dp.lt_rat(&zero) {
-        return Err(NraEvalError::Compile(CompileError::MalformedInterval));
-    }
     let tightened = f.tighten_real_scopes();
     let query = compile_nra_program(&tightened).map_err(NraEvalError::Compile)?;
     let (window, local_idx) = trace.slice_trace(anchor, &dm, &dp);
@@ -7434,10 +6444,14 @@ fn eval_bool_nra_query(
         },
     }
     let find_once = |iv: &Interval, anchor_i: usize, start_j: usize| -> Option<usize> {
-        (start_j..=anchor_i).find(|&j| iv.contains(&trace.ts[anchor_i].sub(&trace.ts[j])))
+        let range = crate::ast_macros::past_window_range(&trace.ts, iv, anchor_i);
+        let s = start_j.max(range.start);
+        (s < range.end).then_some(s)
     };
     let find_eventually = |iv: &Interval, anchor_i: usize, start_j: usize| -> Option<usize> {
-        (start_j..trace.ts.len()).find(|&j| iv.contains(&trace.ts[j].sub(&trace.ts[anchor_i])))
+        let range = crate::ast_macros::future_window_range(&trace.ts, iv, anchor_i);
+        let s = start_j.max(range.start);
+        (s < range.end).then_some(s)
     };
     let mut ops = vec![Op::Enter(q, i)];
     let mut vals: Vec<bool> = Vec::new();
@@ -7445,17 +6459,14 @@ fn eval_bool_nra_query(
         match op {
             Op::Enter(node, cur_i) => match node {
                 NraExecutableQuery::PureQF(qf) => {
-                    if !qf.all_rats_wf() {
-                        return Err(NraEvalError::InvalidPlan);
-                    }
-                    vals.push(qf.try_eval_rat(env).ok_or(NraEvalError::MalformedEnv)?);
+                    vals.push(qf.eval_rat_wf(env).ok_or(NraEvalError::MalformedEnv)?);
                 }
                 NraExecutableQuery::Rel { rel, args } => {
                     let mut tuple = Vec::with_capacity(args.len());
                     for &v in args {
                         tuple.push(env.get(v).ok_or(NraEvalError::MalformedEnv)?.clone());
                     }
-                    vals.push(trace.snapshots[cur_i].holds(rel, &tuple));
+                    vals.push(trace.snapshots[cur_i].holds_wf(rel, &tuple));
                 }
                 NraExecutableQuery::Tp(v) => {
                     let val = env.get(*v).ok_or(NraEvalError::MalformedEnv)?;
@@ -7980,52 +6991,46 @@ fn instantiate_nra_query(
                     }
                 }
                 NraExecutableQuery::Once(iv, p) => {
-                    let js: Vec<usize> = (0..=cur_i)
-                        .filter(|&j| iv.contains(&trace.ts[cur_i].sub(&trace.ts[j])))
-                        .collect();
-                    if js.is_empty() {
+                    let range = crate::ast_macros::past_window_range(&trace.ts, iv, cur_i);
+                    if range.is_empty() {
                         vals.push(QfPolyNodeVal {
                             node: QFPolyFormula::falsum(),
                             is_wf: true,
                             const_val: Some(false),
                         });
                     } else {
-                        ops.push(Op::ExitOrAll(js.len()));
-                        for j in js.into_iter().rev() {
+                        ops.push(Op::ExitOrAll(range.len()));
+                        for j in range.rev() {
                             ops.push(Op::Enter(p, j));
                         }
                     }
                 }
                 NraExecutableQuery::Eventually(iv, p) => {
-                    let js: Vec<usize> = (cur_i..trace.ts.len())
-                        .filter(|&j| iv.contains(&trace.ts[j].sub(&trace.ts[cur_i])))
-                        .collect();
-                    if js.is_empty() {
+                    let range = crate::ast_macros::future_window_range(&trace.ts, iv, cur_i);
+                    if range.is_empty() {
                         vals.push(QfPolyNodeVal {
                             node: QFPolyFormula::falsum(),
                             is_wf: true,
                             const_val: Some(false),
                         });
                     } else {
-                        ops.push(Op::ExitOrAll(js.len()));
-                        for j in js.into_iter().rev() {
+                        ops.push(Op::ExitOrAll(range.len()));
+                        for j in range.rev() {
                             ops.push(Op::Enter(p, j));
                         }
                     }
                 }
                 NraExecutableQuery::Since(iv, p, r) => {
-                    let js: Vec<usize> = (0..=cur_i)
-                        .filter(|&j| iv.contains(&trace.ts[cur_i].sub(&trace.ts[j])))
-                        .collect();
-                    if js.is_empty() {
+                    let range = crate::ast_macros::past_window_range(&trace.ts, iv, cur_i);
+                    if range.is_empty() {
                         vals.push(QfPolyNodeVal {
                             node: QFPolyFormula::falsum(),
                             is_wf: true,
                             const_val: Some(false),
                         });
                     } else {
-                        ops.push(Op::ExitOrAll(js.len()));
-                        for j in js.into_iter().rev() {
+                        ops.push(Op::ExitOrAll(range.len()));
+                        for j in range.rev() {
                             ops.push(Op::ExitSinceBranch);
                             ops.push(Op::ExitAndAll(cur_i - j));
                             for k in ((j + 1)..=cur_i).rev() {
@@ -8036,18 +7041,16 @@ fn instantiate_nra_query(
                     }
                 }
                 NraExecutableQuery::Until(iv, p, r) => {
-                    let js: Vec<usize> = (cur_i..trace.ts.len())
-                        .filter(|&j| iv.contains(&trace.ts[j].sub(&trace.ts[cur_i])))
-                        .collect();
-                    if js.is_empty() {
+                    let range = crate::ast_macros::future_window_range(&trace.ts, iv, cur_i);
+                    if range.is_empty() {
                         vals.push(QfPolyNodeVal {
                             node: QFPolyFormula::falsum(),
                             is_wf: true,
                             const_val: Some(false),
                         });
                     } else {
-                        ops.push(Op::ExitOrAll(js.len()));
-                        for j in js.into_iter().rev() {
+                        ops.push(Op::ExitOrAll(range.len()));
+                        for j in range.rev() {
                             ops.push(Op::ExitSinceBranch);
                             ops.push(Op::ExitAndAll(j - cur_i));
                             for k in (cur_i..j).rev() {

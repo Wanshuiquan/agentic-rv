@@ -3507,6 +3507,88 @@ impl TwoSidedSharedSince {
         self.j_cut = 0;
     }
 
+    fn clear_state(&mut self) {
+        self.slots.clear();
+        self.pending.clear();
+        self.alpha_l_deque.clear();
+        self.alpha_u_deque.clear();
+        self.heap_by_u.clear();
+        self.heap_by_l.clear();
+        self.mature_alive_count = 0;
+        self.retired_heap_nodes = 0;
+        self.reset_zero_ids();
+    }
+
+    fn prune_alpha_deques_to_cut(&mut self) {
+        while self
+            .alpha_l_deque
+            .front()
+            .is_some_and(|(k, _)| *k <= self.j_cut)
+        {
+            self.alpha_l_deque.pop_front();
+        }
+        while self
+            .alpha_u_deque
+            .front()
+            .is_some_and(|(k, _)| *k <= self.j_cut)
+        {
+            self.alpha_u_deque.pop_front();
+        }
+    }
+
+    fn coalesce_alpha_deque<T>(
+        slots: &VecDeque<AnchorSlot>,
+        dq: &mut VecDeque<(usize, T)>,
+    ) -> usize {
+        let old_len = dq.len();
+        if old_len > 1 {
+            let mut coalesced = VecDeque::with_capacity(old_len.min(slots.len()));
+            let mut si = 0usize;
+            let mut last_bucket: Option<usize> = None;
+            for (k, val) in dq.drain(..) {
+                while si < slots.len() && slots[si].step_idx < k {
+                    si += 1;
+                }
+                if Some(si) != last_bucket {
+                    last_bucket = Some(si);
+                    coalesced.push_back((k, val));
+                }
+            }
+            *dq = coalesced;
+        }
+        old_len
+    }
+
+    fn pop_front_slot(&mut self) -> Result<(), TwoSidedStepError> {
+        let popped = self.slots.pop_front().unwrap();
+        self.base_id = self
+            .base_id
+            .checked_add(1)
+            .ok_or(TwoSidedStepError::StepIdOverflow)?;
+        if popped.alive {
+            self.retired_heap_nodes += 2;
+            if popped.is_mature {
+                self.mature_alive_count -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_heap_anchor(&mut self, id: usize) {
+        if id >= self.base_id {
+            let off = id - self.base_id;
+            if off < self.slots.len() && self.slots[off].alive {
+                self.slots[off].alive = false;
+                if self.slots[off].is_mature {
+                    self.mature_alive_count -= 1;
+                }
+                self.retired_heap_nodes += 1;
+                return;
+            }
+        }
+        self.retired_heap_nodes = self.retired_heap_nodes.saturating_sub(1);
+    }
+
     fn shrink_buffers(&mut self) {
         shrink_vecdeque_hysteresis(&mut self.slots);
         shrink_vecdeque_hysteresis(&mut self.pending);
@@ -3538,14 +3620,7 @@ impl TwoSidedSharedSince {
     /// amortized cost across steps depends on `id_high_water` staying comfortably above `|W|`.
     fn rebase_ids(&mut self) {
         if self.slots.is_empty() {
-            self.alpha_l_deque.clear();
-            self.alpha_u_deque.clear();
-            self.pending.clear();
-            self.heap_by_u.clear();
-            self.heap_by_l.clear();
-            self.mature_alive_count = 0;
-            self.retired_heap_nodes = 0;
-            self.reset_zero_ids();
+            self.clear_state();
             return;
         }
 
@@ -3564,14 +3639,7 @@ impl TwoSidedSharedSince {
                 }
             }
             if new_slots.is_empty() {
-                self.alpha_l_deque.clear();
-                self.alpha_u_deque.clear();
-                self.pending.clear();
-                self.heap_by_u.clear();
-                self.heap_by_l.clear();
-                self.mature_alive_count = 0;
-                self.retired_heap_nodes = 0;
-                self.reset_zero_ids();
+                self.clear_state();
                 self.rebase_count = self.rebase_count.saturating_add(1);
                 return;
             }
@@ -3594,56 +3662,13 @@ impl TwoSidedSharedSince {
 
         if let Some(oldest) = self.slots.front() {
             self.j_cut = self.j_cut.max(oldest.step_idx);
-            while self
-                .alpha_l_deque
-                .front()
-                .is_some_and(|(k, _)| *k <= self.j_cut)
-            {
-                self.alpha_l_deque.pop_front();
-            }
-            while self
-                .alpha_u_deque
-                .front()
-                .is_some_and(|(k, _)| *k <= self.j_cut)
-            {
-                self.alpha_u_deque.pop_front();
-            }
+            self.prune_alpha_deques_to_cut();
         }
 
         // Coalesce consecutive `alpha_*_deque` entries covering identical live-slot prefixes:
         // earlier entries carry strictly tighter bounds on the exact same surviving slot set.
-        let old_al_len = self.alpha_l_deque.len();
-        if old_al_len > 1 {
-            let mut coalesced_l = VecDeque::with_capacity(old_al_len.min(self.slots.len()));
-            let mut si = 0usize;
-            let mut last_bucket: Option<usize> = None;
-            for (k, lo) in self.alpha_l_deque.drain(..) {
-                while si < self.slots.len() && self.slots[si].step_idx < k {
-                    si += 1;
-                }
-                if Some(si) != last_bucket {
-                    last_bucket = Some(si);
-                    coalesced_l.push_back((k, lo));
-                }
-            }
-            self.alpha_l_deque = coalesced_l;
-        }
-        let old_au_len = self.alpha_u_deque.len();
-        if old_au_len > 1 {
-            let mut coalesced_u = VecDeque::with_capacity(old_au_len.min(self.slots.len()));
-            let mut si = 0usize;
-            let mut last_bucket: Option<usize> = None;
-            for (k, hi) in self.alpha_u_deque.drain(..) {
-                while si < self.slots.len() && self.slots[si].step_idx < k {
-                    si += 1;
-                }
-                if Some(si) != last_bucket {
-                    last_bucket = Some(si);
-                    coalesced_u.push_back((k, hi));
-                }
-            }
-            self.alpha_u_deque = coalesced_u;
-        }
+        let old_al_len = Self::coalesce_alpha_deque(&self.slots, &mut self.alpha_l_deque);
+        let old_au_len = Self::coalesce_alpha_deque(&self.slots, &mut self.alpha_u_deque);
 
         // Dense order-preserving compression of all active logical step indices into `0..k`,
         // preventing live slots at step 0 from pinning step-ID reclamation (`Finding #7`).
@@ -3711,15 +3736,7 @@ impl TwoSidedSharedSince {
 
         // Step 1: Persistence `alpha_i` conflict cutoff & boundary elimination (STRICTLY before Step 2).
         if !alpha_ok {
-            self.slots.clear();
-            self.pending.clear();
-            self.alpha_l_deque.clear();
-            self.alpha_u_deque.clear();
-            self.heap_by_u.clear();
-            self.heap_by_l.clear();
-            self.mature_alive_count = 0;
-            self.retired_heap_nodes = 0;
-            self.reset_zero_ids();
+            self.clear_state();
         } else {
             // 1a. Advance `j_cut` using `alpha_l_deque` and `alpha_u_deque`.
             let mut new_j_cut = self.j_cut;
@@ -3737,19 +3754,8 @@ impl TwoSidedSharedSince {
                 new_j_cut = new_j_cut.max(*idx);
                 self.alpha_u_deque.pop_front();
             }
-            while let Some((idx, _)) = self.alpha_l_deque.front() {
-                if *idx > new_j_cut {
-                    break;
-                }
-                self.alpha_l_deque.pop_front();
-            }
-            while let Some((idx, _)) = self.alpha_u_deque.front() {
-                if *idx > new_j_cut {
-                    break;
-                }
-                self.alpha_u_deque.pop_front();
-            }
             self.j_cut = new_j_cut;
+            self.prune_alpha_deques_to_cut();
 
             // Maintain monotone suffix `alpha` envelopes across retained unexpired events
             // (`j >= j_cut` within the upper-bound horizon), bounded in size by `|W|`.
@@ -3774,21 +3780,8 @@ impl TwoSidedSharedSince {
             }
 
             // Retire strictly `slot.step_idx < self.j_cut` (NEVER `<=`).
-            while let Some(front) = self.slots.front() {
-                if front.step_idx >= self.j_cut {
-                    break;
-                }
-                let popped = self.slots.pop_front().unwrap();
-                self.base_id = self
-                    .base_id
-                    .checked_add(1)
-                    .ok_or(TwoSidedStepError::StepIdOverflow)?;
-                if popped.alive {
-                    self.retired_heap_nodes += 2;
-                    if popped.is_mature {
-                        self.mature_alive_count -= 1;
-                    }
-                }
+            while self.slots.front().is_some_and(|s| s.step_idx < self.j_cut) {
+                self.pop_front_slot()?;
             }
 
             // 1b. Eliminate anchors whose upper bound is breached by `ell`.
@@ -3797,20 +3790,7 @@ impl TwoSidedSharedSince {
                     break;
                 }
                 let Reverse((_, id)) = self.heap_by_u.pop().unwrap();
-                if id >= self.base_id {
-                    let off = id - self.base_id;
-                    if off < self.slots.len() && self.slots[off].alive {
-                        self.slots[off].alive = false;
-                        if self.slots[off].is_mature {
-                            self.mature_alive_count -= 1;
-                        }
-                        self.retired_heap_nodes += 1;
-                    } else {
-                        self.retired_heap_nodes = self.retired_heap_nodes.saturating_sub(1);
-                    }
-                } else {
-                    self.retired_heap_nodes = self.retired_heap_nodes.saturating_sub(1);
-                }
+                self.retire_heap_anchor(id);
             }
 
             // 1c. Eliminate anchors whose lower bound is breached by `u`.
@@ -3819,20 +3799,7 @@ impl TwoSidedSharedSince {
                     break;
                 }
                 let (_, id) = self.heap_by_l.pop().unwrap();
-                if id >= self.base_id {
-                    let off = id - self.base_id;
-                    if off < self.slots.len() && self.slots[off].alive {
-                        self.slots[off].alive = false;
-                        if self.slots[off].is_mature {
-                            self.mature_alive_count -= 1;
-                        }
-                        self.retired_heap_nodes += 1;
-                    } else {
-                        self.retired_heap_nodes = self.retired_heap_nodes.saturating_sub(1);
-                    }
-                } else {
-                    self.retired_heap_nodes = self.retired_heap_nodes.saturating_sub(1);
-                }
+                self.retire_heap_anchor(id);
             }
         }
 
@@ -3877,47 +3844,20 @@ impl TwoSidedSharedSince {
         }
 
         // Step 4: Upper-bound expiry, dead-prefix ring reclamation, and alpha deque pruning.
-        while let Some(front) = self.slots.front() {
-            let delta = input.ts.sub(&front.ts);
-            if self.interval.upper_ok(&delta) {
-                break;
-            }
-            let popped = self.slots.pop_front().unwrap();
-            self.base_id = self
-                .base_id
-                .checked_add(1)
-                .ok_or(TwoSidedStepError::StepIdOverflow)?;
-            if popped.alive {
-                self.retired_heap_nodes += 2;
-                if popped.is_mature {
-                    self.mature_alive_count -= 1;
-                }
-            }
+        while self
+            .slots
+            .front()
+            .is_some_and(|front| !self.interval.upper_ok(&input.ts.sub(&front.ts)))
+        {
+            self.pop_front_slot()?;
         }
         while self.slots.front().is_some_and(|s| !s.alive) {
-            let _ = self.slots.pop_front();
-            self.base_id = self
-                .base_id
-                .checked_add(1)
-                .ok_or(TwoSidedStepError::StepIdOverflow)?;
+            self.pop_front_slot()?;
         }
         if let Some(oldest) = self.slots.front() {
             let min_step = oldest.step_idx;
             self.j_cut = self.j_cut.max(min_step);
-            while self
-                .alpha_l_deque
-                .front()
-                .is_some_and(|(k, _)| *k <= self.j_cut)
-            {
-                self.alpha_l_deque.pop_front();
-            }
-            while self
-                .alpha_u_deque
-                .front()
-                .is_some_and(|(k, _)| *k <= self.j_cut)
-            {
-                self.alpha_u_deque.pop_front();
-            }
+            self.prune_alpha_deques_to_cut();
             if self.pending.len() >= 2 * self.slots.len().max(64) {
                 let base_id = self.base_id;
                 let slots = &self.slots;
@@ -3936,13 +3876,7 @@ impl TwoSidedSharedSince {
                 .checked_add(1)
                 .ok_or(TwoSidedStepError::StepIdOverflow)?;
         } else {
-            self.alpha_l_deque.clear();
-            self.alpha_u_deque.clear();
-            self.pending.clear();
-            self.heap_by_u.clear();
-            self.heap_by_l.clear();
-            self.retired_heap_nodes = 0;
-            self.reset_zero_ids();
+            self.clear_state();
         }
 
         self.shrink_buffers();

@@ -53,7 +53,7 @@ impl SafeFragment {
     }
 }
 
-fn free_vars_collect<'a>(
+pub(crate) fn free_vars_collect<'a>(
     init_term: Option<&'a Term>,
     init_formula: Option<&'a DogwoodFormula>,
     out: &mut Vec<String>,
@@ -150,9 +150,11 @@ fn exports_in(mode: Mode, vars: Vec<String>) -> Vec<String> {
 }
 
 pub fn row_flow(mode: Mode, bound: &[String], f: &DogwoodFormula) -> Option<Vec<String>> {
-    if validate_formula_field_paths(f).is_err() {
-        return None;
-    }
+    validate_formula_field_paths(f).ok()?;
+    row_flow_unchecked(mode, bound, f)
+}
+
+fn row_flow_unchecked(mode: Mode, bound: &[String], f: &DogwoodFormula) -> Option<Vec<String>> {
     enum BoundSlot<'a> {
         Borrowed(&'a [String]),
         Owned(Vec<String>),
@@ -257,11 +259,8 @@ pub fn row_flow(mode: Mode, bound: &[String], f: &DogwoodFormula) -> Option<Vec<
                         Term::Var(x) => {
                             ret = Some(RfRet::Scoped(bounds[bound_id].as_slice().contains(x)));
                         }
-                        Term::Lit(_) => {
+                        Term::Lit(_) | Term::ContextField(_) | Term::ScopeField(_) => {
                             ret = Some(RfRet::Scoped(true));
-                        }
-                        Term::ContextField(path) | Term::ScopeField(path) => {
-                            ret = Some(RfRet::Scoped(!path.is_empty()));
                         }
                         Term::Wildcard => ret = Some(RfRet::Scoped(false)),
                         Term::Array(items) => {
@@ -324,12 +323,15 @@ pub fn row_flow(mode: Mode, bound: &[String], f: &DogwoodFormula) -> Option<Vec<
                     }
                     RfFrame::RowFlow { mode, bound_id, f } => match f {
                         DogwoodFormula::Predicate(p) => {
-                            let valid_args = p.args.iter().all(|(_, term)| match term {
-                                Term::Var(_) | Term::Lit(_) | Term::Wildcard => true,
-                                Term::ContextField(path) | Term::ScopeField(path) => {
-                                    !path.is_empty()
-                                }
-                                _ => false,
+                            let valid_args = p.args.iter().all(|(_, term)| {
+                                matches!(
+                                    term,
+                                    Term::Var(_)
+                                        | Term::Lit(_)
+                                        | Term::Wildcard
+                                        | Term::ContextField(_)
+                                        | Term::ScopeField(_)
+                                )
                             });
                             ret = Some(RfRet::Cols(if valid_args {
                                 Some(exports_in(mode, pred_bound_vars(p)))
@@ -594,8 +596,8 @@ pub fn row_flow(mode: Mode, bound: &[String], f: &DogwoodFormula) -> Option<Vec<
 pub fn certify_safe_fragment(f: &DogwoodFormula) -> Option<SafeFragment> {
     if validate_formula_field_paths(f).is_ok()
         && is_closed(f)
-        && row_flow(Mode::Bool, &[], f).is_some()
-        && row_flow(Mode::Rows, &[], f).is_some()
+        && row_flow_unchecked(Mode::Bool, &[], f).is_some()
+        && row_flow_unchecked(Mode::Rows, &[], f).is_some()
     {
         Some(SafeFragment { formula: f.clone() })
     } else {

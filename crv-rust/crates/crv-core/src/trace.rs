@@ -74,10 +74,8 @@ impl Snapshot {
 
     /// Check relation membership, returning `false` if `self` or `tuple` contains any
     /// non-well-formed rational (`den <= 0`).
-    pub fn holds(&self, rel: &str, tuple: &[ExactRat]) -> bool {
-        if !self.is_wf() || !tuple.iter().all(exact_rat_is_wf) {
-            return false;
-        }
+    /// Relation membership assuming `self` and `tuple` are already well-formed.
+    pub(crate) fn holds_wf(&self, rel: &str, tuple: &[ExactRat]) -> bool {
         self.tuples_for(rel).iter().any(|candidate| {
             candidate.len() == tuple.len()
                 && candidate
@@ -85,6 +83,10 @@ impl Snapshot {
                     .zip(tuple.iter())
                     .all(|(a, b)| a.eq_rat(b))
         })
+    }
+
+    pub fn holds(&self, rel: &str, tuple: &[ExactRat]) -> bool {
+        self.is_wf() && tuple.iter().all(exact_rat_is_wf) && self.holds_wf(rel, tuple)
     }
 
     /// Checked relation membership rejecting malformed snapshots or tuples (`den <= 0`).
@@ -95,17 +97,15 @@ impl Snapshot {
         if !tuple.iter().all(exact_rat_is_wf) {
             return Err("query tuple contains non-well-formed rational");
         }
-        Ok(self.holds(rel, tuple))
+        Ok(self.holds_wf(rel, tuple))
     }
 
-    /// Collect deduplicated well-formed active-domain values across `self` (filtering out
-    /// any `!exact_rat_is_wf` entry).
-    pub fn active_domain_values(&self) -> Vec<ExactRat> {
+    fn collect_active_domain_values(&self, filter_wf: bool) -> Vec<ExactRat> {
         let mut out = Vec::new();
         for (_, tuples) in &self.relations {
             for t in tuples {
                 for v in t {
-                    if !exact_rat_is_wf(v) {
+                    if filter_wf && !exact_rat_is_wf(v) {
                         continue;
                     }
                     if !out.iter().any(|existing: &ExactRat| existing.eq_rat(v)) {
@@ -117,13 +117,19 @@ impl Snapshot {
         out
     }
 
+    /// Collect deduplicated well-formed active-domain values across `self` (filtering out
+    /// any `!exact_rat_is_wf` entry).
+    pub fn active_domain_values(&self) -> Vec<ExactRat> {
+        self.collect_active_domain_values(true)
+    }
+
     /// Checked active-domain extraction returning `Err` if `self` contains any
     /// non-well-formed rational (`den <= 0`).
     pub fn try_active_domain_values(&self) -> Result<Vec<ExactRat>, &'static str> {
         if !self.is_wf() {
             return Err("snapshot contains non-well-formed rational");
         }
-        Ok(self.active_domain_values())
+        Ok(self.collect_active_domain_values(false))
     }
 }
 
@@ -909,7 +915,13 @@ impl IndexedTrace {
         if !snapshots.iter().all(Snapshot::is_wf) {
             return Err("snapshot values must be well-formed rationals");
         }
-        Self::try_new(ts, snapshots, base_idx)
-            .ok_or("timestamps must be monotone non-decreasing")
+        if !ts.windows(2).all(|w| w[0].le_rat(&w[1])) {
+            return Err("timestamps must be monotone non-decreasing");
+        }
+        Ok(Self {
+            ts,
+            snapshots,
+            base_idx,
+        })
     }
 }

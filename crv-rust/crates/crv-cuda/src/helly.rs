@@ -2,7 +2,7 @@
 //! and segmented range-reduction + sorted-exclusion probe (`[M-8]`).
 
 use crv_core::num::ExactRat;
-use crv_core::rqc::{LowerBound, UpperBound, helly_decide};
+use crv_core::rqc::{LowerBound, UpperBound, helly_decide_bounds};
 use crv_core::trace::exact_rat_is_wf;
 
 use crate::marshal::{MarshalError, compute_common_den, scale_exact_rat_to_i128};
@@ -236,6 +236,45 @@ pub fn validate_helly_inputs(
     Ok(())
 }
 
+pub(crate) fn eval_helly_queries_exact_unchecked(
+    events: &[HellyEventInput],
+    queries: &[HellyWindowQuery],
+) -> Vec<(bool, bool)> {
+    let mut out = Vec::with_capacity(queries.len());
+    for q in queries {
+        let mut guards = q.query_guard_ok;
+        let mut lo = LowerBound::NegInf;
+        let mut hi = UpperBound::PosInf;
+        for ev in &events[q.lo_idx..q.stop_idx] {
+            guards &= ev.guard_ok;
+            if !guards {
+                break;
+            }
+            for lb in &ev.lowers {
+                lo = lo.max_bound(lb);
+            }
+            for ub in &ev.uppers {
+                hi = hi.min_bound(ub);
+            }
+        }
+        if !guards {
+            out.push((false, false));
+            continue;
+        }
+        let (sat_no_excl, is_singleton) = helly_decide_bounds(&lo, &hi, &[]);
+        if !is_singleton {
+            out.push((sat_no_excl, false));
+        } else {
+            let excluded: Vec<ExactRat> = events[q.lo_idx..q.stop_idx]
+                .iter()
+                .flat_map(|ev| ev.excluded.iter().cloned())
+                .collect();
+            out.push(helly_decide_bounds(&lo, &hi, &excluded));
+        }
+    }
+    out
+}
+
 /// Exact `crv-core` Tier-2 Helly evaluation over window slices `[lo_idx, stop_idx)` (`CRV.hellyDecideQ`).
 /// Returns `(sat, scanned_excluded)` per query.
 pub fn eval_helly_queries_exact(
@@ -244,37 +283,7 @@ pub fn eval_helly_queries_exact(
     queries: &[HellyWindowQuery],
 ) -> Result<Vec<(bool, bool)>, CudaInputError> {
     validate_helly_inputs(seg_offsets, events, queries)?;
-    let mut out = Vec::with_capacity(queries.len());
-    for q in queries {
-        let mut guards = q.query_guard_ok;
-        let mut lowers = Vec::new();
-        let mut uppers = Vec::new();
-        let mut excluded = Vec::new();
-        for ev in &events[q.lo_idx..q.stop_idx] {
-            guards &= ev.guard_ok;
-            lowers.extend(ev.lowers.iter().cloned());
-            uppers.extend(ev.uppers.iter().cloned());
-            excluded.extend(ev.excluded.iter().cloned());
-        }
-        let (sat, scanned_ghost) = helly_decide(guards, &lowers, &uppers, &excluded);
-        let _ = scanned_ghost;
-        let scanned_singleton = match (
-            lowers
-                .iter()
-                .fold(LowerBound::NegInf, |acc, x| acc.max_bound(x)),
-            uppers
-                .iter()
-                .fold(UpperBound::PosInf, |acc, x| acc.min_bound(x)),
-        ) {
-            (
-                LowerBound::Finite { val: l, strict: false },
-                UpperBound::Finite { val: u, strict: false },
-            ) => guards && l.eq_rat(&u),
-            _ => false,
-        };
-        out.push((sat, scanned_singleton));
-    }
-    Ok(out)
+    Ok(eval_helly_queries_exact_unchecked(events, queries))
 }
 
 /// Marshal per-event Helly constraints and queries into canonical scaled `I128Gpu` arrays
@@ -315,48 +324,41 @@ pub fn marshal_helly_batch(
 
     let mut event_monoids = Vec::with_capacity(n);
     let mut excluded_sorted = Vec::new();
-    let num_segs = seg_offsets.len() - 1;
 
-    // Precompute segment assignment per event.
-    let mut seg_of_event = vec![0u32; n];
-    for s in 0..num_segs {
-        for idx in seg_offsets[s]..seg_offsets[s + 1] {
-            seg_of_event[idx] = s as u32;
-        }
-    }
-
-    for (idx, ev) in events.iter().enumerate() {
-        let mut m = HellyMonoidGpu::new(ev.guard_ok, HellyBoundGpu::NONE, HellyBoundGpu::NONE);
-        for lb in &ev.lowers {
-            let b = match lb {
-                LowerBound::NegInf => HellyBoundGpu::NONE,
-                LowerBound::Finite { val, strict } => {
+    for (seg_idx, w) in seg_offsets.windows(2).enumerate() {
+        let seg_id = seg_idx as u32;
+        for idx in w[0]..w[1] {
+            let ev = &events[idx];
+            let mut lo = HellyBoundGpu::NONE;
+            for lb in &ev.lowers {
+                if let LowerBound::Finite { val, strict } = lb {
                     let s = scale_exact_rat_to_i128(val, common_den_z)?;
-                    HellyBoundGpu::finite(I128Gpu::from_i128(s), *strict)
+                    lo = HellyBoundGpu::max_lower(
+                        lo,
+                        HellyBoundGpu::finite(I128Gpu::from_i128(s), *strict),
+                    );
                 }
-            };
-            m = m.combine(HellyMonoidGpu::new(true, b, HellyBoundGpu::NONE));
-        }
-        for ub in &ev.uppers {
-            let b = match ub {
-                UpperBound::PosInf => HellyBoundGpu::NONE,
-                UpperBound::Finite { val, strict } => {
+            }
+            let mut hi = HellyBoundGpu::NONE;
+            for ub in &ev.uppers {
+                if let UpperBound::Finite { val, strict } = ub {
                     let s = scale_exact_rat_to_i128(val, common_den_z)?;
-                    HellyBoundGpu::finite(I128Gpu::from_i128(s), *strict)
+                    hi = HellyBoundGpu::min_upper(
+                        hi,
+                        HellyBoundGpu::finite(I128Gpu::from_i128(s), *strict),
+                    );
                 }
-            };
-            m = m.combine(HellyMonoidGpu::new(true, HellyBoundGpu::NONE, b));
-        }
-        event_monoids.push(m);
+            }
+            event_monoids.push(HellyMonoidGpu::new(ev.guard_ok, lo, hi));
 
-        let seg_id = seg_of_event[idx];
-        for ex in &ev.excluded {
-            let s = scale_exact_rat_to_i128(ex, common_den_z)?;
-            excluded_sorted.push(ExcludedEntryGpu::new(
-                I128Gpu::from_i128(s),
-                seg_id,
-                idx as u32,
-            ));
+            for ex in &ev.excluded {
+                let s = scale_exact_rat_to_i128(ex, common_den_z)?;
+                excluded_sorted.push(ExcludedEntryGpu::new(
+                    I128Gpu::from_i128(s),
+                    seg_id,
+                    idx as u32,
+                ));
+            }
         }
     }
     excluded_sorted.sort();

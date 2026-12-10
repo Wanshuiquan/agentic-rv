@@ -14,7 +14,9 @@ use crate::formula::{
     var_req_at_depth,
 };
 use crate::int_num::{ExactInt, lcm_checked_usize};
-use crate::interval::{Interval, RightBound};
+use crate::interval::Interval;
+#[cfg(test)]
+use crate::interval::RightBound;
 use crate::lia_rqc::{
     BoolLIA, CongrIntAtom1D, LiaRqcTierUsed, LinearIntAtom1D, MAX_LIA_ENUM_PERIOD, cmp_eval_int,
     tiered_lia_decide_1,
@@ -38,168 +40,17 @@ pub enum IntPoly {
     Mul(Box<IntPoly>, Box<IntPoly>),
 }
 
-impl Drop for IntPoly {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &IntPoly) -> bool {
-            matches!(n, IntPoly::Const(_) | IntPoly::Var(_))
-        }
-        #[inline]
-        fn all_children_leaves(n: &IntPoly) -> bool {
-            match n {
-                IntPoly::Const(_) | IntPoly::Var(_) => true,
-                IntPoly::Add(a, b) | IntPoly::Sub(a, b) | IntPoly::Mul(a, b) => {
-                    is_leaf(a) && is_leaf(b)
-                }
-            }
-        }
-        #[inline]
-        fn drain(n: &mut IntPoly, stack: &mut Vec<IntPoly>) {
-            match n {
-                IntPoly::Const(_) | IntPoly::Var(_) => {}
-                IntPoly::Add(a, b) | IntPoly::Sub(a, b) | IntPoly::Mul(a, b) => {
-                    if !is_leaf(b) {
-                        stack.push(std::mem::replace(b.as_mut(), IntPoly::Var(0)));
-                    }
-                    if !is_leaf(a) {
-                        stack.push(std::mem::replace(a.as_mut(), IntPoly::Var(0)));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<IntPoly> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
+impl_iter_ast! {
+    ty: IntPoly,
+    eq: true,
+    dummy: IntPoly::Var(0),
+    leaves_tuple: [Const, Var],
+    leaves_struct: [],
+    unary: [],
+    unary_scalar: [],
+    binary: [Add, Sub, Mul],
+    binary_scalar: [],
 }
-
-impl core::fmt::Debug for IntPoly {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a IntPoly),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    IntPoly::Const(c) => f.debug_tuple("Const").field(c).finish()?,
-                    IntPoly::Var(v) => f.debug_tuple("Var").field(v).finish()?,
-                    IntPoly::Add(a, b) => {
-                        f.write_str("Add(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(b));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(a));
-                    }
-                    IntPoly::Sub(a, b) => {
-                        f.write_str("Sub(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(b));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(a));
-                    }
-                    IntPoly::Mul(a, b) => {
-                        f.write_str("Mul(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(b));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(a));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Clone for IntPoly {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a IntPoly),
-            ExitAdd,
-            ExitSub,
-            ExitMul,
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<IntPoly> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    IntPoly::Const(c) => vals.push(IntPoly::Const(c.clone())),
-                    IntPoly::Var(v) => vals.push(IntPoly::Var(*v)),
-                    IntPoly::Add(a, b) => {
-                        ops.push(Op::ExitAdd);
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                    IntPoly::Sub(a, b) => {
-                        ops.push(Op::ExitSub);
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                    IntPoly::Mul(a, b) => {
-                        ops.push(Op::ExitMul);
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                },
-                Op::ExitAdd => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(IntPoly::Add(Box::new(a), Box::new(b)));
-                }
-                Op::ExitSub => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(IntPoly::Sub(Box::new(a), Box::new(b)));
-                }
-                Op::ExitMul => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(IntPoly::Mul(Box::new(a), Box::new(b)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl PartialEq for IntPoly {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (IntPoly::Const(a), IntPoly::Const(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (IntPoly::Var(a), IntPoly::Var(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (IntPoly::Add(a1, b1), IntPoly::Add(a2, b2))
-                | (IntPoly::Sub(a1, b1), IntPoly::Sub(a2, b2))
-                | (IntPoly::Mul(a1, b1), IntPoly::Mul(a2, b2)) => {
-                    stack.push((b1, b2));
-                    stack.push((a1, a2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for IntPoly {}
 
 impl IntPoly {
     pub fn constant(v: ExactInt) -> Self {
@@ -655,215 +506,17 @@ pub enum IntFormula {
     ExZ(Box<IntFormula>),
 }
 
-impl Drop for IntFormula {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &IntFormula) -> bool {
-            matches!(
-                n,
-                IntFormula::Atom(_) | IntFormula::Rel { .. } | IntFormula::Tp(_)
-            )
-        }
-        #[inline]
-        fn all_children_leaves(n: &IntFormula) -> bool {
-            match n {
-                IntFormula::Atom(_) | IntFormula::Rel { .. } | IntFormula::Tp(_) => true,
-                IntFormula::Neg(p)
-                | IntFormula::Prev(_, p)
-                | IntFormula::Once(_, p)
-                | IntFormula::Next(_, p)
-                | IntFormula::Eventually(_, p)
-                | IntFormula::ExAdom(p)
-                | IntFormula::ExZ(p) => is_leaf(p),
-                IntFormula::Conj(p, q)
-                | IntFormula::Disj(p, q)
-                | IntFormula::Since(_, p, q)
-                | IntFormula::Until(_, p, q) => is_leaf(p) && is_leaf(q),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut IntFormula, stack: &mut Vec<IntFormula>) {
-            match n {
-                IntFormula::Atom(_) | IntFormula::Rel { .. } | IntFormula::Tp(_) => {}
-                IntFormula::Neg(p)
-                | IntFormula::Prev(_, p)
-                | IntFormula::Once(_, p)
-                | IntFormula::Next(_, p)
-                | IntFormula::Eventually(_, p)
-                | IntFormula::ExAdom(p)
-                | IntFormula::ExZ(p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), IntFormula::Tp(0)));
-                    }
-                }
-                IntFormula::Conj(p, q)
-                | IntFormula::Disj(p, q)
-                | IntFormula::Since(_, p, q)
-                | IntFormula::Until(_, p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), IntFormula::Tp(0)));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), IntFormula::Tp(0)));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<IntFormula> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
+impl_iter_ast! {
+    ty: IntFormula,
+    eq: true,
+    dummy: IntFormula::Tp(0),
+    leaves_tuple: [Atom, Tp],
+    leaves_struct: [Rel { rel, args }],
+    unary: [Neg, ExAdom, ExZ],
+    unary_scalar: [Prev, Once, Next, Eventually],
+    binary: [Conj, Disj],
+    binary_scalar: [Since, Until],
 }
-
-impl core::fmt::Debug for IntFormula {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a IntFormula),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    IntFormula::Atom(a) => f.debug_tuple("Atom").field(a).finish()?,
-                    IntFormula::Rel { rel, args } => f
-                        .debug_struct("Rel")
-                        .field("rel", rel)
-                        .field("args", args)
-                        .finish()?,
-                    IntFormula::Tp(v) => f.debug_tuple("Tp").field(v).finish()?,
-                    IntFormula::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    IntFormula::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    IntFormula::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    IntFormula::Prev(iv, p) => {
-                        write!(f, "Prev({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    IntFormula::Once(iv, p) => {
-                        write!(f, "Once({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    IntFormula::Since(iv, p, q) => {
-                        write!(f, "Since({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    IntFormula::Next(iv, p) => {
-                        write!(f, "Next({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    IntFormula::Eventually(iv, p) => {
-                        write!(f, "Eventually({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    IntFormula::Until(iv, p, q) => {
-                        write!(f, "Until({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    IntFormula::ExAdom(p) => {
-                        f.write_str("ExAdom(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    IntFormula::ExZ(p) => {
-                        f.write_str("ExZ(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl PartialEq for IntFormula {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (IntFormula::Atom(a), IntFormula::Atom(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (
-                    IntFormula::Rel { rel: r1, args: a1 },
-                    IntFormula::Rel { rel: r2, args: a2 },
-                ) => {
-                    if r1 != r2 || a1 != a2 {
-                        return false;
-                    }
-                }
-                (IntFormula::Tp(a), IntFormula::Tp(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (IntFormula::Neg(p1), IntFormula::Neg(p2))
-                | (IntFormula::ExAdom(p1), IntFormula::ExAdom(p2))
-                | (IntFormula::ExZ(p1), IntFormula::ExZ(p2)) => stack.push((p1, p2)),
-                (IntFormula::Conj(p1, q1), IntFormula::Conj(p2, q2))
-                | (IntFormula::Disj(p1, q1), IntFormula::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                (IntFormula::Prev(i1, p1), IntFormula::Prev(i2, p2))
-                | (IntFormula::Once(i1, p1), IntFormula::Once(i2, p2))
-                | (IntFormula::Next(i1, p1), IntFormula::Next(i2, p2))
-                | (IntFormula::Eventually(i1, p1), IntFormula::Eventually(i2, p2)) => {
-                    if i1 != i2 {
-                        return false;
-                    }
-                    stack.push((p1, p2));
-                }
-                (IntFormula::Since(i1, p1, q1), IntFormula::Since(i2, p2, q2))
-                | (IntFormula::Until(i1, p1, q1), IntFormula::Until(i2, p2, q2)) => {
-                    if i1 != i2 {
-                        return false;
-                    }
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for IntFormula {}
 
 impl IntFormula {
     pub fn min_env_len_at(&self, base_depth: usize) -> usize {
@@ -1091,6 +744,10 @@ impl IntFormula {
                 future: None,
             };
         }
+        self.horizon_wf()
+    }
+
+    pub(crate) fn horizon_wf(&self) -> HorizonPair {
         enum Op<'a> {
             Enter(&'a IntFormula),
             ExitMax,
@@ -1694,136 +1351,6 @@ impl IntFormula {
     }
 }
 
-impl Clone for IntFormula {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a IntFormula),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-            ExitPrev(Interval),
-            ExitOnce(Interval),
-            ExitSince(Interval),
-            ExitNext(Interval),
-            ExitEventually(Interval),
-            ExitUntil(Interval),
-            ExitExAdom,
-            ExitExZ,
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<IntFormula> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    IntFormula::Atom(a) => vals.push(IntFormula::Atom(a.clone())),
-                    IntFormula::Rel { rel, args } => vals.push(IntFormula::Rel {
-                        rel: rel.clone(),
-                        args: args.clone(),
-                    }),
-                    IntFormula::Tp(v) => vals.push(IntFormula::Tp(*v)),
-                    IntFormula::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    IntFormula::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    IntFormula::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    IntFormula::Prev(i, p) => {
-                        ops.push(Op::ExitPrev(i.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    IntFormula::Once(i, p) => {
-                        ops.push(Op::ExitOnce(i.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    IntFormula::Since(i, p, q) => {
-                        ops.push(Op::ExitSince(i.clone()));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    IntFormula::Next(i, p) => {
-                        ops.push(Op::ExitNext(i.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    IntFormula::Eventually(i, p) => {
-                        ops.push(Op::ExitEventually(i.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    IntFormula::Until(i, p, q) => {
-                        ops.push(Op::ExitUntil(i.clone()));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    IntFormula::ExAdom(p) => {
-                        ops.push(Op::ExitExAdom);
-                        ops.push(Op::Enter(p));
-                    }
-                    IntFormula::ExZ(p) => {
-                        ops.push(Op::ExitExZ);
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(IntFormula::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(IntFormula::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(IntFormula::Disj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitPrev(i) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(IntFormula::Prev(i, Box::new(p)));
-                }
-                Op::ExitOnce(i) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(IntFormula::Once(i, Box::new(p)));
-                }
-                Op::ExitSince(i) => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(IntFormula::Since(i, Box::new(p), Box::new(q)));
-                }
-                Op::ExitNext(i) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(IntFormula::Next(i, Box::new(p)));
-                }
-                Op::ExitEventually(i) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(IntFormula::Eventually(i, Box::new(p)));
-                }
-                Op::ExitUntil(i) => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(IntFormula::Until(i, Box::new(p), Box::new(q)));
-                }
-                Op::ExitExAdom => {
-                    let p = vals.pop().unwrap();
-                    vals.push(IntFormula::ExAdom(Box::new(p)));
-                }
-                Op::ExitExZ => {
-                    let p = vals.pop().unwrap();
-                    vals.push(IntFormula::ExZ(Box::new(p)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
 pub enum ConstIntAffineExpr {
     Const(ExactInt),
     Var(VarId),
@@ -1832,179 +1359,16 @@ pub enum ConstIntAffineExpr {
     Smul(ExactInt, Box<ConstIntAffineExpr>),
 }
 
-impl Drop for ConstIntAffineExpr {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &ConstIntAffineExpr) -> bool {
-            matches!(
-                n,
-                ConstIntAffineExpr::Const(_) | ConstIntAffineExpr::Var(_)
-            )
-        }
-        #[inline]
-        fn all_children_leaves(n: &ConstIntAffineExpr) -> bool {
-            match n {
-                ConstIntAffineExpr::Const(_) | ConstIntAffineExpr::Var(_) => true,
-                ConstIntAffineExpr::Add(a, b) | ConstIntAffineExpr::Sub(a, b) => {
-                    is_leaf(a) && is_leaf(b)
-                }
-                ConstIntAffineExpr::Smul(_, a) => is_leaf(a),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut ConstIntAffineExpr, stack: &mut Vec<ConstIntAffineExpr>) {
-            match n {
-                ConstIntAffineExpr::Const(_) | ConstIntAffineExpr::Var(_) => {}
-                ConstIntAffineExpr::Add(a, b) | ConstIntAffineExpr::Sub(a, b) => {
-                    if !is_leaf(b) {
-                        stack.push(std::mem::replace(b.as_mut(), ConstIntAffineExpr::Var(0)));
-                    }
-                    if !is_leaf(a) {
-                        stack.push(std::mem::replace(a.as_mut(), ConstIntAffineExpr::Var(0)));
-                    }
-                }
-                ConstIntAffineExpr::Smul(_, a) => {
-                    if !is_leaf(a) {
-                        stack.push(std::mem::replace(a.as_mut(), ConstIntAffineExpr::Var(0)));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<ConstIntAffineExpr> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
-}
-
-impl core::fmt::Debug for ConstIntAffineExpr {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a ConstIntAffineExpr),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    ConstIntAffineExpr::Const(c) => f.debug_tuple("Const").field(c).finish()?,
-                    ConstIntAffineExpr::Var(v) => f.debug_tuple("Var").field(v).finish()?,
-                    ConstIntAffineExpr::Add(a, b) => {
-                        f.write_str("Add(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(b));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(a));
-                    }
-                    ConstIntAffineExpr::Sub(a, b) => {
-                        f.write_str("Sub(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(b));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(a));
-                    }
-                    ConstIntAffineExpr::Smul(c, a) => {
-                        write!(f, "Smul({c:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(a));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl PartialEq for ConstIntAffineExpr {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (ConstIntAffineExpr::Const(a), ConstIntAffineExpr::Const(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (ConstIntAffineExpr::Var(a), ConstIntAffineExpr::Var(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (ConstIntAffineExpr::Add(a1, b1), ConstIntAffineExpr::Add(a2, b2))
-                | (ConstIntAffineExpr::Sub(a1, b1), ConstIntAffineExpr::Sub(a2, b2)) => {
-                    stack.push((b1, b2));
-                    stack.push((a1, a2));
-                }
-                (ConstIntAffineExpr::Smul(c1, a1), ConstIntAffineExpr::Smul(c2, a2)) => {
-                    if c1 != c2 {
-                        return false;
-                    }
-                    stack.push((a1, a2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for ConstIntAffineExpr {}
-
-impl Clone for ConstIntAffineExpr {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a ConstIntAffineExpr),
-            ExitAdd,
-            ExitSub,
-            ExitSmul(ExactInt),
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<ConstIntAffineExpr> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    ConstIntAffineExpr::Const(c) => {
-                        vals.push(ConstIntAffineExpr::Const(c.clone()));
-                    }
-                    ConstIntAffineExpr::Var(v) => vals.push(ConstIntAffineExpr::Var(*v)),
-                    ConstIntAffineExpr::Add(a, b) => {
-                        ops.push(Op::ExitAdd);
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                    ConstIntAffineExpr::Sub(a, b) => {
-                        ops.push(Op::ExitSub);
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                    ConstIntAffineExpr::Smul(c, a) => {
-                        ops.push(Op::ExitSmul(c.clone()));
-                        ops.push(Op::Enter(a));
-                    }
-                },
-                Op::ExitAdd => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(ConstIntAffineExpr::Add(Box::new(a), Box::new(b)));
-                }
-                Op::ExitSub => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(ConstIntAffineExpr::Sub(Box::new(a), Box::new(b)));
-                }
-                Op::ExitSmul(c) => {
-                    let a = vals.pop().unwrap();
-                    vals.push(ConstIntAffineExpr::Smul(c, Box::new(a)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
+impl_iter_ast! {
+    ty: ConstIntAffineExpr,
+    eq: true,
+    dummy: ConstIntAffineExpr::Var(0),
+    leaves_tuple: [Const, Var],
+    leaves_struct: [],
+    unary: [],
+    unary_scalar: [Smul],
+    binary: [Add, Sub],
+    binary_scalar: [],
 }
 
 impl ConstIntAffineExpr {
@@ -2595,160 +1959,16 @@ fn trivial_qf_int_leaf() -> QFIntFormula {
     })
 }
 
-impl Drop for QFIntFormula {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &QFIntFormula) -> bool {
-            matches!(n, QFIntFormula::Atom(_))
-        }
-        #[inline]
-        fn all_children_leaves(n: &QFIntFormula) -> bool {
-            match n {
-                QFIntFormula::Atom(_) => true,
-                QFIntFormula::Neg(p) => is_leaf(p),
-                QFIntFormula::Conj(p, q) | QFIntFormula::Disj(p, q) => is_leaf(p) && is_leaf(q),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut QFIntFormula, stack: &mut Vec<QFIntFormula>) {
-            match n {
-                QFIntFormula::Atom(_) => {}
-                QFIntFormula::Neg(p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_qf_int_leaf()));
-                    }
-                }
-                QFIntFormula::Conj(p, q) | QFIntFormula::Disj(p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), trivial_qf_int_leaf()));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_qf_int_leaf()));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<QFIntFormula> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
-}
-
-impl core::fmt::Debug for QFIntFormula {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a QFIntFormula),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    QFIntFormula::Atom(a) => f.debug_tuple("Atom").field(a).finish()?,
-                    QFIntFormula::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QFIntFormula::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    QFIntFormula::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl PartialEq for QFIntFormula {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (QFIntFormula::Atom(a), QFIntFormula::Atom(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (QFIntFormula::Neg(p1), QFIntFormula::Neg(p2)) => stack.push((p1, p2)),
-                (QFIntFormula::Conj(p1, q1), QFIntFormula::Conj(p2, q2))
-                | (QFIntFormula::Disj(p1, q1), QFIntFormula::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for QFIntFormula {}
-
-impl Clone for QFIntFormula {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a QFIntFormula),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<QFIntFormula> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    QFIntFormula::Atom(a) => vals.push(QFIntFormula::Atom(a.clone())),
-                    QFIntFormula::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    QFIntFormula::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    QFIntFormula::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(QFIntFormula::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(QFIntFormula::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(QFIntFormula::Disj(Box::new(p), Box::new(q)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
+impl_iter_ast! {
+    ty: QFIntFormula,
+    eq: true,
+    dummy: trivial_qf_int_leaf(),
+    leaves_tuple: [Atom],
+    leaves_struct: [],
+    unary: [Neg],
+    unary_scalar: [],
+    binary: [Conj, Disj],
+    binary_scalar: [],
 }
 
 #[derive(Debug, Clone)]
@@ -2787,137 +2007,16 @@ fn trivial_unit_int_leaf() -> UnitIntFormula {
     })
 }
 
-impl Drop for UnitIntFormula {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &UnitIntFormula) -> bool {
-            matches!(n, UnitIntFormula::Atom(_))
-        }
-        #[inline]
-        fn all_children_leaves(n: &UnitIntFormula) -> bool {
-            match n {
-                UnitIntFormula::Atom(_) => true,
-                UnitIntFormula::Neg(p) => is_leaf(p),
-                UnitIntFormula::Conj(p, q) | UnitIntFormula::Disj(p, q) => {
-                    is_leaf(p) && is_leaf(q)
-                }
-            }
-        }
-        #[inline]
-        fn drain(n: &mut UnitIntFormula, stack: &mut Vec<UnitIntFormula>) {
-            match n {
-                UnitIntFormula::Atom(_) => {}
-                UnitIntFormula::Neg(p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_unit_int_leaf()));
-                    }
-                }
-                UnitIntFormula::Conj(p, q) | UnitIntFormula::Disj(p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), trivial_unit_int_leaf()));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_unit_int_leaf()));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<UnitIntFormula> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
-}
-
-impl core::fmt::Debug for UnitIntFormula {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a UnitIntFormula),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    UnitIntFormula::Atom(a) => f.debug_tuple("Atom").field(a).finish()?,
-                    UnitIntFormula::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    UnitIntFormula::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    UnitIntFormula::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Clone for UnitIntFormula {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a UnitIntFormula),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<UnitIntFormula> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    UnitIntFormula::Atom(a) => vals.push(UnitIntFormula::Atom(a.clone())),
-                    UnitIntFormula::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    UnitIntFormula::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    UnitIntFormula::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(UnitIntFormula::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(UnitIntFormula::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(UnitIntFormula::Disj(Box::new(p), Box::new(q)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
+impl_iter_ast! {
+    ty: UnitIntFormula,
+    eq: false,
+    dummy: trivial_unit_int_leaf(),
+    leaves_tuple: [Atom],
+    leaves_struct: [],
+    unary: [Neg],
+    unary_scalar: [],
+    binary: [Conj, Disj],
+    binary_scalar: [],
 }
 
 fn rev_cmp_op(op: CmpOp) -> CmpOp {
@@ -4057,9 +3156,6 @@ impl QFIntFormula {
         if period > MAX_LIA_ENUM_PERIOD {
             return Err(LiaCompileError::ModulusPeriodOverflow);
         }
-        let period_p1 = period
-            .checked_add(1)
-            .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
         let mut raw_cuts = Vec::new();
         psi.collect_cuts(&mut raw_cuts);
         let mut keyed_cuts = Vec::with_capacity(raw_cuts.len());
@@ -4071,13 +3167,6 @@ impl QFIntFormula {
         keyed_cuts.sort_by(|a, b| a.0.cmp(&b.0));
         keyed_cuts.dedup_by(|a, b| a.0 == b.0);
         let cuts: Vec<ConstIntAffineExpr> = keyed_cuts.into_iter().map(|(_, c)| c).collect();
-        let cuts_p1 = cuts
-            .len()
-            .checked_add(1)
-            .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
-        let _ = cuts_p1
-            .checked_mul(period_p1)
-            .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
 
         let twice_period = period
             .checked_mul(2)
@@ -4349,204 +3438,12 @@ enum ElimIntKind {
     Other(QFIntFormula),
 }
 
-impl Drop for ElimIntNode {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &ElimIntNode) -> bool {
-            matches!(n.kind, ElimIntKind::Other(_))
-        }
-        #[inline]
-        fn all_children_leaves(n: &ElimIntNode) -> bool {
-            match &n.kind {
-                ElimIntKind::Other(_) => true,
-                ElimIntKind::Conj(a, b) | ElimIntKind::Disj(a, b) => is_leaf(a) && is_leaf(b),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut ElimIntNode, stack: &mut Vec<ElimIntNode>) {
-            match &mut n.kind {
-                ElimIntKind::Other(_) => {}
-                ElimIntKind::Conj(a, b) | ElimIntKind::Disj(a, b) => {
-                    if !is_leaf(b) {
-                        stack.push(std::mem::replace(b.as_mut(), ElimIntNode::dummy()));
-                    }
-                    if !is_leaf(a) {
-                        stack.push(std::mem::replace(a.as_mut(), ElimIntNode::dummy()));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
-}
-
-impl Drop for ElimIntKind {
-    fn drop(&mut self) {
-        let mut stack: Vec<ElimIntNode> = Vec::new();
-        match self {
-            ElimIntKind::Other(_) => return,
-            ElimIntKind::Conj(a, b) | ElimIntKind::Disj(a, b) => {
-                stack.push(std::mem::replace(b.as_mut(), ElimIntNode::dummy()));
-                stack.push(std::mem::replace(a.as_mut(), ElimIntNode::dummy()));
-            }
-        }
-        while let Some(mut node) = stack.pop() {
-            match &mut node.kind {
-                ElimIntKind::Other(_) => {}
-                ElimIntKind::Conj(a, b) | ElimIntKind::Disj(a, b) => {
-                    stack.push(std::mem::replace(b.as_mut(), ElimIntNode::dummy()));
-                    stack.push(std::mem::replace(a.as_mut(), ElimIntNode::dummy()));
-                }
-            }
-        }
-    }
-}
-
-impl Clone for ElimIntNode {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a ElimIntNode),
-            ExitConj {
-                has_var0: bool,
-                const_val: Option<bool>,
-            },
-            ExitDisj {
-                has_var0: bool,
-                const_val: Option<bool>,
-            },
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<ElimIntNode> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match &node.kind {
-                    ElimIntKind::Other(qf) => vals.push(ElimIntNode {
-                        has_var0: node.has_var0,
-                        const_val: node.const_val,
-                        kind: ElimIntKind::Other(qf.clone()),
-                    }),
-                    ElimIntKind::Conj(a, b) => {
-                        ops.push(Op::ExitConj {
-                            has_var0: node.has_var0,
-                            const_val: node.const_val,
-                        });
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                    ElimIntKind::Disj(a, b) => {
-                        ops.push(Op::ExitDisj {
-                            has_var0: node.has_var0,
-                            const_val: node.const_val,
-                        });
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                },
-                Op::ExitConj {
-                    has_var0,
-                    const_val,
-                } => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(ElimIntNode {
-                        has_var0,
-                        const_val,
-                        kind: ElimIntKind::Conj(Box::new(a), Box::new(b)),
-                    });
-                }
-                Op::ExitDisj {
-                    has_var0,
-                    const_val,
-                } => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(ElimIntNode {
-                        has_var0,
-                        const_val,
-                        kind: ElimIntKind::Disj(Box::new(a), Box::new(b)),
-                    });
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl Clone for ElimIntKind {
-    fn clone(&self) -> Self {
-        match self {
-            ElimIntKind::Other(qf) => ElimIntKind::Other(qf.clone()),
-            ElimIntKind::Conj(a, b) => {
-                ElimIntKind::Conj(Box::new((**a).clone()), Box::new((**b).clone()))
-            }
-            ElimIntKind::Disj(a, b) => {
-                ElimIntKind::Disj(Box::new((**a).clone()), Box::new((**b).clone()))
-            }
-        }
-    }
-}
-
-enum ElimIntDbgTok<'a> {
-    EnterNode(&'a ElimIntNode),
-    EnterKind(&'a ElimIntKind),
-    Str(&'static str),
-    WriteLeaf(&'a QFIntFormula),
-}
-
-fn fmt_elim_int_loop(f: &mut fmt::Formatter<'_>, init: ElimIntDbgTok<'_>) -> fmt::Result {
-    let mut stack = vec![init];
-    while let Some(tok) = stack.pop() {
-        match tok {
-            ElimIntDbgTok::Str(s) => f.write_str(s)?,
-            ElimIntDbgTok::WriteLeaf(qf) => write!(f, "Other({qf:?})")?,
-            ElimIntDbgTok::EnterNode(node) => {
-                write!(
-                    f,
-                    "ElimIntNode {{ has_var0: {:?}, const_val: {:?}, kind: ",
-                    node.has_var0, node.const_val
-                )?;
-                stack.push(ElimIntDbgTok::Str(" }"));
-                stack.push(ElimIntDbgTok::EnterKind(&node.kind));
-            }
-            ElimIntDbgTok::EnterKind(kind) => match kind {
-                ElimIntKind::Other(qf) => stack.push(ElimIntDbgTok::WriteLeaf(qf)),
-                ElimIntKind::Conj(a, b) => {
-                    f.write_str("Conj(")?;
-                    stack.push(ElimIntDbgTok::Str(")"));
-                    stack.push(ElimIntDbgTok::EnterNode(b));
-                    stack.push(ElimIntDbgTok::Str(", "));
-                    stack.push(ElimIntDbgTok::EnterNode(a));
-                }
-                ElimIntKind::Disj(a, b) => {
-                    f.write_str("Disj(")?;
-                    stack.push(ElimIntDbgTok::Str(")"));
-                    stack.push(ElimIntDbgTok::EnterNode(b));
-                    stack.push(ElimIntDbgTok::Str(", "));
-                    stack.push(ElimIntDbgTok::EnterNode(a));
-                }
-            },
-        }
-    }
-    Ok(())
-}
-
-impl fmt::Debug for ElimIntNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt_elim_int_loop(f, ElimIntDbgTok::EnterNode(self))
-    }
-}
-
-impl fmt::Debug for ElimIntKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt_elim_int_loop(f, ElimIntDbgTok::EnterKind(self))
-    }
+impl_iter_elim_node! {
+    node: ElimIntNode,
+    kind: ElimIntKind,
+    leaf_ty: QFIntFormula,
+    dummy: ElimIntNode::dummy(),
+    fields: [has_var0, const_val],
 }
 
 impl ElimIntNode {
@@ -4904,163 +3801,17 @@ fn trivial_parametric_lia_leaf() -> ParametricLiaMatrix {
     })
 }
 
-impl Drop for ParametricLiaMatrix {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &ParametricLiaMatrix) -> bool {
-            matches!(n, ParametricLiaMatrix::Atom(_))
-        }
-        #[inline]
-        fn all_children_leaves(n: &ParametricLiaMatrix) -> bool {
-            match n {
-                ParametricLiaMatrix::Atom(_) => true,
-                ParametricLiaMatrix::Neg(p) => is_leaf(p),
-                ParametricLiaMatrix::Conj(p, q) | ParametricLiaMatrix::Disj(p, q) => {
-                    is_leaf(p) && is_leaf(q)
-                }
-            }
-        }
-        #[inline]
-        fn drain(n: &mut ParametricLiaMatrix, stack: &mut Vec<ParametricLiaMatrix>) {
-            match n {
-                ParametricLiaMatrix::Atom(_) => {}
-                ParametricLiaMatrix::Neg(p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_parametric_lia_leaf()));
-                    }
-                }
-                ParametricLiaMatrix::Conj(p, q) | ParametricLiaMatrix::Disj(p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), trivial_parametric_lia_leaf()));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), trivial_parametric_lia_leaf()));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<ParametricLiaMatrix> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
+impl_iter_ast! {
+    ty: ParametricLiaMatrix,
+    eq: true,
+    dummy: trivial_parametric_lia_leaf(),
+    leaves_tuple: [Atom],
+    leaves_struct: [],
+    unary: [Neg],
+    unary_scalar: [],
+    binary: [Conj, Disj],
+    binary_scalar: [],
 }
-
-impl core::fmt::Debug for ParametricLiaMatrix {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a ParametricLiaMatrix),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    ParametricLiaMatrix::Atom(a) => f.debug_tuple("Atom").field(a).finish()?,
-                    ParametricLiaMatrix::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    ParametricLiaMatrix::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    ParametricLiaMatrix::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Clone for ParametricLiaMatrix {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a ParametricLiaMatrix),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<ParametricLiaMatrix> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    ParametricLiaMatrix::Atom(a) => vals.push(ParametricLiaMatrix::Atom(a.clone())),
-                    ParametricLiaMatrix::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    ParametricLiaMatrix::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    ParametricLiaMatrix::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(ParametricLiaMatrix::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(ParametricLiaMatrix::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(ParametricLiaMatrix::Disj(Box::new(p), Box::new(q)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl PartialEq for ParametricLiaMatrix {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (ParametricLiaMatrix::Atom(a), ParametricLiaMatrix::Atom(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (ParametricLiaMatrix::Neg(p1), ParametricLiaMatrix::Neg(p2)) => stack.push((p1, p2)),
-                (ParametricLiaMatrix::Conj(p1, q1), ParametricLiaMatrix::Conj(p2, q2))
-                | (ParametricLiaMatrix::Disj(p1, q1), ParametricLiaMatrix::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for ParametricLiaMatrix {}
 
 impl ParametricLiaMatrix {
     pub fn is_pure_conj(&self) -> bool {
@@ -5288,341 +4039,16 @@ pub enum LiaQueryPlan {
     Until(Interval, Box<LiaQueryPlan>, Box<LiaQueryPlan>),
 }
 
-impl Drop for LiaQueryPlan {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &LiaQueryPlan) -> bool {
-            matches!(
-                n,
-                LiaQueryPlan::Atom(_) | LiaQueryPlan::Rel { .. } | LiaQueryPlan::Tp(_)
-            )
-        }
-        #[inline]
-        fn all_children_leaves(n: &LiaQueryPlan) -> bool {
-            match n {
-                LiaQueryPlan::Atom(_) | LiaQueryPlan::Rel { .. } | LiaQueryPlan::Tp(_) => true,
-                LiaQueryPlan::Neg(p)
-                | LiaQueryPlan::Adom(p)
-                | LiaQueryPlan::Project(p)
-                | LiaQueryPlan::Prev(_, p)
-                | LiaQueryPlan::Once(_, p)
-                | LiaQueryPlan::Next(_, p)
-                | LiaQueryPlan::Eventually(_, p) => is_leaf(p),
-                LiaQueryPlan::Conj(p, q)
-                | LiaQueryPlan::Disj(p, q)
-                | LiaQueryPlan::Since(_, p, q)
-                | LiaQueryPlan::Until(_, p, q) => is_leaf(p) && is_leaf(q),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut LiaQueryPlan, stack: &mut Vec<LiaQueryPlan>) {
-            match n {
-                LiaQueryPlan::Atom(_) | LiaQueryPlan::Rel { .. } | LiaQueryPlan::Tp(_) => {}
-                LiaQueryPlan::Neg(p)
-                | LiaQueryPlan::Adom(p)
-                | LiaQueryPlan::Project(p)
-                | LiaQueryPlan::Prev(_, p)
-                | LiaQueryPlan::Once(_, p)
-                | LiaQueryPlan::Next(_, p)
-                | LiaQueryPlan::Eventually(_, p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), LiaQueryPlan::Tp(0)));
-                    }
-                }
-                LiaQueryPlan::Conj(p, q)
-                | LiaQueryPlan::Disj(p, q)
-                | LiaQueryPlan::Since(_, p, q)
-                | LiaQueryPlan::Until(_, p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), LiaQueryPlan::Tp(0)));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), LiaQueryPlan::Tp(0)));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<LiaQueryPlan> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
-}
-
-impl core::fmt::Debug for LiaQueryPlan {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a LiaQueryPlan),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    LiaQueryPlan::Atom(a) => f.debug_tuple("Atom").field(a).finish()?,
-                    LiaQueryPlan::Rel { rel, args } => f
-                        .debug_struct("Rel")
-                        .field("rel", rel)
-                        .field("args", args)
-                        .finish()?,
-                    LiaQueryPlan::Tp(v) => f.debug_tuple("Tp").field(v).finish()?,
-                    LiaQueryPlan::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaQueryPlan::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaQueryPlan::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaQueryPlan::Adom(p) => {
-                        f.write_str("Adom(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaQueryPlan::Project(p) => {
-                        f.write_str("Project(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaQueryPlan::Prev(iv, p) => {
-                        write!(f, "Prev({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaQueryPlan::Once(iv, p) => {
-                        write!(f, "Once({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaQueryPlan::Since(iv, p, q) => {
-                        write!(f, "Since({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaQueryPlan::Next(iv, p) => {
-                        write!(f, "Next({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaQueryPlan::Eventually(iv, p) => {
-                        write!(f, "Eventually({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaQueryPlan::Until(iv, p, q) => {
-                        write!(f, "Until({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl PartialEq for LiaQueryPlan {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (LiaQueryPlan::Atom(a), LiaQueryPlan::Atom(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (LiaQueryPlan::Rel { rel: r1, args: a1 }, LiaQueryPlan::Rel { rel: r2, args: a2 }) => {
-                    if r1 != r2 || a1 != a2 {
-                        return false;
-                    }
-                }
-                (LiaQueryPlan::Tp(a), LiaQueryPlan::Tp(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (LiaQueryPlan::Neg(p1), LiaQueryPlan::Neg(p2))
-                | (LiaQueryPlan::Adom(p1), LiaQueryPlan::Adom(p2))
-                | (LiaQueryPlan::Project(p1), LiaQueryPlan::Project(p2)) => stack.push((p1, p2)),
-                (LiaQueryPlan::Conj(p1, q1), LiaQueryPlan::Conj(p2, q2))
-                | (LiaQueryPlan::Disj(p1, q1), LiaQueryPlan::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                (LiaQueryPlan::Prev(i1, p1), LiaQueryPlan::Prev(i2, p2))
-                | (LiaQueryPlan::Once(i1, p1), LiaQueryPlan::Once(i2, p2))
-                | (LiaQueryPlan::Next(i1, p1), LiaQueryPlan::Next(i2, p2))
-                | (LiaQueryPlan::Eventually(i1, p1), LiaQueryPlan::Eventually(i2, p2)) => {
-                    if i1 != i2 {
-                        return false;
-                    }
-                    stack.push((p1, p2));
-                }
-                (LiaQueryPlan::Since(i1, p1, q1), LiaQueryPlan::Since(i2, p2, q2))
-                | (LiaQueryPlan::Until(i1, p1, q1), LiaQueryPlan::Until(i2, p2, q2)) => {
-                    if i1 != i2 {
-                        return false;
-                    }
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for LiaQueryPlan {}
-
-impl Clone for LiaQueryPlan {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a LiaQueryPlan),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-            ExitAdom,
-            ExitProject,
-            ExitPrev(Interval),
-            ExitOnce(Interval),
-            ExitSince(Interval),
-            ExitNext(Interval),
-            ExitEventually(Interval),
-            ExitUntil(Interval),
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<LiaQueryPlan> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    LiaQueryPlan::Atom(a) => vals.push(LiaQueryPlan::Atom(a.clone())),
-                    LiaQueryPlan::Rel { rel, args } => vals.push(LiaQueryPlan::Rel {
-                        rel: rel.clone(),
-                        args: args.clone(),
-                    }),
-                    LiaQueryPlan::Tp(v) => vals.push(LiaQueryPlan::Tp(*v)),
-                    LiaQueryPlan::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaQueryPlan::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaQueryPlan::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaQueryPlan::Adom(p) => {
-                        ops.push(Op::ExitAdom);
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaQueryPlan::Project(p) => {
-                        ops.push(Op::ExitProject);
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaQueryPlan::Prev(i, p) => {
-                        ops.push(Op::ExitPrev(i.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaQueryPlan::Once(i, p) => {
-                        ops.push(Op::ExitOnce(i.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaQueryPlan::Since(i, p, q) => {
-                        ops.push(Op::ExitSince(i.clone()));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaQueryPlan::Next(i, p) => {
-                        ops.push(Op::ExitNext(i.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaQueryPlan::Eventually(i, p) => {
-                        ops.push(Op::ExitEventually(i.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaQueryPlan::Until(i, p, q) => {
-                        ops.push(Op::ExitUntil(i.clone()));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaQueryPlan::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaQueryPlan::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaQueryPlan::Disj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitAdom => {
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaQueryPlan::Adom(Box::new(p)));
-                }
-                Op::ExitProject => {
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaQueryPlan::Project(Box::new(p)));
-                }
-                Op::ExitPrev(i) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaQueryPlan::Prev(i, Box::new(p)));
-                }
-                Op::ExitOnce(i) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaQueryPlan::Once(i, Box::new(p)));
-                }
-                Op::ExitSince(i) => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaQueryPlan::Since(i, Box::new(p), Box::new(q)));
-                }
-                Op::ExitNext(i) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaQueryPlan::Next(i, Box::new(p)));
-                }
-                Op::ExitEventually(i) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaQueryPlan::Eventually(i, Box::new(p)));
-                }
-                Op::ExitUntil(i) => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaQueryPlan::Until(i, Box::new(p), Box::new(q)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
+impl_iter_ast! {
+    ty: LiaQueryPlan,
+    eq: true,
+    dummy: LiaQueryPlan::Tp(0),
+    leaves_tuple: [Atom, Tp],
+    leaves_struct: [Rel { rel, args }],
+    unary: [Neg, Adom, Project],
+    unary_scalar: [Prev, Once, Next, Eventually],
+    binary: [Conj, Disj],
+    binary_scalar: [Since, Until],
 }
 
 pub fn instantiate_int_rel(
@@ -6201,6 +4627,25 @@ fn abstract_elim_project(
         }
     }
 
+    let init_pass_through = || -> Result<AbstractPlanSummary, LiaCompileError> {
+        let mut out = AbstractPlanSummary::empty();
+        for &(v, scale) in &free_cmps {
+            homog_insert_cmp_scaled(&mut out.cmp_scales, homog_shift_down(v), scale)?;
+        }
+        for (m, v) in &free_congrs {
+            homog_insert_congr(&mut out.congrs, m.clone(), homog_shift_down(v))?;
+        }
+        for v in &sp.must_eqs {
+            if !v.contains_key(&0) {
+                let shifted = homog_shift_down(v);
+                if !shifted.is_empty() {
+                    out.must_eqs.insert(shifted);
+                }
+            }
+        }
+        Ok(out)
+    };
+
     // Case 1: At least one unconditional `MustEq` touching `Var(0)` exists on the top-level Conj spine.
     // Order-independent across `free_guard`/`dep_elim` reordering: any `(v, scale_v)` whose unscaled
     // factor could have `1 <= |v_0| / scale_v <= m_best` can become the runtime pivot, while all
@@ -6230,21 +4675,7 @@ fn abstract_elim_project(
             }
         }
 
-        let mut out = AbstractPlanSummary::empty();
-        for &(v, scale) in &free_cmps {
-            homog_insert_cmp_scaled(&mut out.cmp_scales, homog_shift_down(v), scale)?;
-        }
-        for (m, v) in &free_congrs {
-            homog_insert_congr(&mut out.congrs, m.clone(), homog_shift_down(v))?;
-        }
-        for v in &sp.must_eqs {
-            if !v.contains_key(&0) {
-                let shifted = homog_shift_down(v);
-                if !shifted.is_empty() {
-                    out.must_eqs.insert(shifted);
-                }
-            }
-        }
+        let mut out = init_pass_through()?;
 
         for &(cand, scale_e) in &candidates {
             let e0 = &cand[&0];
@@ -6342,22 +4773,8 @@ fn abstract_elim_project(
         g_of_cmp.push(g_v);
     }
 
-    let mut out = AbstractPlanSummary::empty();
     // (i) Var(0)-free factors pass through shifted (preserving prior scale and independent MustEqs).
-    for &(v, scale) in &free_cmps {
-        homog_insert_cmp_scaled(&mut out.cmp_scales, homog_shift_down(v), scale)?;
-    }
-    for (m, v) in &free_congrs {
-        homog_insert_congr(&mut out.congrs, m.clone(), homog_shift_down(v))?;
-    }
-    for v in &sp.must_eqs {
-        if !v.contains_key(&0) {
-            let shifted = homog_shift_down(v);
-            if !shifted.is_empty() {
-                out.must_eqs.insert(shifted);
-            }
-        }
-    }
+    let mut out = init_pass_through()?;
     // (ii) -infinity constant-sample branch (`t = r`).
     for g_v in &g_of_cmp {
         homog_insert_cmp_scaled(&mut out.cmp_scales, g_v.clone(), &lcm_coeff)?;
@@ -6659,22 +5076,26 @@ impl LiaQueryPlan {
             ExitProject,
             TemporalOrStep {
                 p: &'a LiaQueryPlan,
-                indices: Vec<usize>,
-                idx: usize,
+                j_cur: usize,
+                j_end: usize,
                 acc: Vec<QFIntFormula>,
             },
             SinceUntilAfterRight {
                 p: &'a LiaQueryPlan,
                 q: &'a LiaQueryPlan,
-                pairs: Vec<(usize, usize, usize)>,
-                idx: usize,
+                is_since: bool,
+                anchor_i: usize,
+                j_cur: usize,
+                j_end: usize,
                 acc: Vec<QFIntFormula>,
             },
             SinceUntilAfterMid {
                 p: &'a LiaQueryPlan,
                 q: &'a LiaQueryPlan,
-                pairs: Vec<(usize, usize, usize)>,
-                idx: usize,
+                is_since: bool,
+                anchor_i: usize,
+                j_cur: usize,
+                j_end: usize,
                 acc: Vec<QFIntFormula>,
                 right: QFIntFormula,
                 k_cur: usize,
@@ -6797,89 +5218,69 @@ impl LiaQueryPlan {
                             ops.push(Op::Enter(p, cur_i));
                         }
                         LiaQueryPlan::Once(interval, p) => {
-                            let mut indices = Vec::new();
-                            for j in 0..=cur_i {
-                                let delta = trace.ts[cur_i].sub(&trace.ts[j]);
-                                if interval.contains(&delta) {
-                                    indices.push(j);
-                                }
-                            }
-                            if indices.is_empty() {
+                            let range =
+                                crate::ast_macros::past_window_range(&trace.ts, interval, cur_i);
+                            if range.is_empty() {
                                 vals.push(QFIntFormula::falsum());
                             } else {
-                                let j0 = indices[0];
                                 ops.push(Op::TemporalOrStep {
                                     p,
-                                    indices,
-                                    idx: 0,
+                                    j_cur: range.start,
+                                    j_end: range.end,
                                     acc: Vec::new(),
                                 });
-                                ops.push(Op::Enter(p, j0));
+                                ops.push(Op::Enter(p, range.start));
                             }
                         }
                         LiaQueryPlan::Eventually(interval, p) => {
-                            let mut indices = Vec::new();
-                            for j in cur_i..trace.ts.len() {
-                                let delta = trace.ts[j].sub(&trace.ts[cur_i]);
-                                if interval.contains(&delta) {
-                                    indices.push(j);
-                                }
-                            }
-                            if indices.is_empty() {
+                            let range =
+                                crate::ast_macros::future_window_range(&trace.ts, interval, cur_i);
+                            if range.is_empty() {
                                 vals.push(QFIntFormula::falsum());
                             } else {
-                                let j0 = indices[0];
                                 ops.push(Op::TemporalOrStep {
                                     p,
-                                    indices,
-                                    idx: 0,
+                                    j_cur: range.start,
+                                    j_end: range.end,
                                     acc: Vec::new(),
                                 });
-                                ops.push(Op::Enter(p, j0));
+                                ops.push(Op::Enter(p, range.start));
                             }
                         }
                         LiaQueryPlan::Since(interval, p, q) => {
-                            let mut pairs = Vec::new();
-                            for j in 0..=cur_i {
-                                let delta = trace.ts[cur_i].sub(&trace.ts[j]);
-                                if interval.contains(&delta) {
-                                    pairs.push((j, j + 1, cur_i + 1));
-                                }
-                            }
-                            if pairs.is_empty() {
+                            let range =
+                                crate::ast_macros::past_window_range(&trace.ts, interval, cur_i);
+                            if range.is_empty() {
                                 vals.push(QFIntFormula::falsum());
                             } else {
-                                let j0 = pairs[0].0;
                                 ops.push(Op::SinceUntilAfterRight {
                                     p,
                                     q,
-                                    pairs,
-                                    idx: 0,
+                                    is_since: true,
+                                    anchor_i: cur_i,
+                                    j_cur: range.start,
+                                    j_end: range.end,
                                     acc: Vec::new(),
                                 });
-                                ops.push(Op::Enter(q, j0));
+                                ops.push(Op::Enter(q, range.start));
                             }
                         }
                         LiaQueryPlan::Until(interval, p, q) => {
-                            let mut pairs = Vec::new();
-                            for j in cur_i..trace.ts.len() {
-                                let delta = trace.ts[j].sub(&trace.ts[cur_i]);
-                                if interval.contains(&delta) {
-                                    pairs.push((j, cur_i, j));
-                                }
-                            }
-                            if pairs.is_empty() {
+                            let range =
+                                crate::ast_macros::future_window_range(&trace.ts, interval, cur_i);
+                            if range.is_empty() {
                                 vals.push(QFIntFormula::falsum());
                             } else {
-                                let j0 = pairs[0].0;
                                 ops.push(Op::SinceUntilAfterRight {
                                     p,
                                     q,
-                                    pairs,
-                                    idx: 0,
+                                    is_since: false,
+                                    anchor_i: cur_i,
+                                    j_cur: range.start,
+                                    j_end: range.end,
                                     acc: Vec::new(),
                                 });
-                                ops.push(Op::Enter(q, j0));
+                                ops.push(Op::Enter(q, range.start));
                             }
                         }
                     },
@@ -6950,8 +5351,8 @@ impl LiaQueryPlan {
                     }
                     Op::TemporalOrStep {
                         p,
-                        indices,
-                        mut idx,
+                        mut j_cur,
+                        j_end,
                         mut acc,
                     } => {
                         let sub = vals.pop().unwrap();
@@ -6963,16 +5364,15 @@ impl LiaQueryPlan {
                             Some(false) => {}
                             None => acc.push(sub),
                         }
-                        idx += 1;
-                        if idx < indices.len() {
-                            let j = indices[idx];
+                        j_cur += 1;
+                        if j_cur < j_end {
                             ops.push(Op::TemporalOrStep {
                                 p,
-                                indices,
-                                idx,
+                                j_cur,
+                                j_end,
                                 acc,
                             });
-                            ops.push(Op::Enter(p, j));
+                            ops.push(Op::Enter(p, j_cur));
                         } else {
                             vals.push(or_all_int(acc.into_iter()));
                         }
@@ -6980,19 +5380,27 @@ impl LiaQueryPlan {
                     Op::SinceUntilAfterRight {
                         p,
                         q,
-                        pairs,
-                        mut idx,
+                        is_since,
+                        anchor_i,
+                        mut j_cur,
+                        j_end,
                         mut acc,
                     } => {
                         let right = vals.pop().unwrap();
                         if right.as_const_bool_shallow() != Some(false) {
-                            let (_, k_start, k_end) = pairs[idx];
+                            let (k_start, k_end) = if is_since {
+                                (j_cur + 1, anchor_i + 1)
+                            } else {
+                                (anchor_i, j_cur)
+                            };
                             if k_start < k_end {
                                 ops.push(Op::SinceUntilAfterMid {
                                     p,
                                     q,
-                                    pairs,
-                                    idx,
+                                    is_since,
+                                    anchor_i,
+                                    j_cur,
+                                    j_end,
                                     acc,
                                     right,
                                     k_cur: k_start,
@@ -7012,17 +5420,18 @@ impl LiaQueryPlan {
                                 None => acc.push(branch),
                             }
                         }
-                        idx += 1;
-                        if idx < pairs.len() {
-                            let next_j = pairs[idx].0;
+                        j_cur += 1;
+                        if j_cur < j_end {
                             ops.push(Op::SinceUntilAfterRight {
                                 p,
                                 q,
-                                pairs,
-                                idx,
+                                is_since,
+                                anchor_i,
+                                j_cur,
+                                j_end,
                                 acc,
                             });
-                            ops.push(Op::Enter(q, next_j));
+                            ops.push(Op::Enter(q, j_cur));
                         } else {
                             vals.push(or_all_int(acc.into_iter()));
                         }
@@ -7030,8 +5439,10 @@ impl LiaQueryPlan {
                     Op::SinceUntilAfterMid {
                         p,
                         q,
-                        pairs,
-                        mut idx,
+                        is_since,
+                        anchor_i,
+                        mut j_cur,
+                        j_end,
                         mut acc,
                         right,
                         mut k_cur,
@@ -7053,8 +5464,10 @@ impl LiaQueryPlan {
                                 ops.push(Op::SinceUntilAfterMid {
                                     p,
                                     q,
-                                    pairs,
-                                    idx,
+                                    is_since,
+                                    anchor_i,
+                                    j_cur,
+                                    j_end,
                                     acc,
                                     right,
                                     k_cur,
@@ -7075,17 +5488,18 @@ impl LiaQueryPlan {
                                 None => acc.push(branch),
                             }
                         }
-                        idx += 1;
-                        if idx < pairs.len() {
-                            let next_j = pairs[idx].0;
+                        j_cur += 1;
+                        if j_cur < j_end {
                             ops.push(Op::SinceUntilAfterRight {
                                 p,
                                 q,
-                                pairs,
-                                idx,
+                                is_since,
+                                anchor_i,
+                                j_cur,
+                                j_end,
                                 acc,
                             });
-                            ops.push(Op::Enter(q, next_j));
+                            ops.push(Op::Enter(q, j_cur));
                         } else {
                             vals.push(or_all_int(acc.into_iter()));
                         }
@@ -7177,20 +5591,24 @@ impl LiaQueryPlan {
             },
             TemporalOrStep {
                 p: &'a LiaQueryPlan,
-                indices: Vec<usize>,
-                idx: usize,
+                j_cur: usize,
+                j_end: usize,
             },
             SinceUntilAfterRight {
                 p: &'a LiaQueryPlan,
                 q: &'a LiaQueryPlan,
-                pairs: Vec<(usize, usize, usize)>,
-                idx: usize,
+                is_since: bool,
+                anchor_i: usize,
+                j_cur: usize,
+                j_end: usize,
             },
             SinceUntilAfterMid {
                 p: &'a LiaQueryPlan,
                 q: &'a LiaQueryPlan,
-                pairs: Vec<(usize, usize, usize)>,
-                idx: usize,
+                is_since: bool,
+                anchor_i: usize,
+                j_cur: usize,
+                j_end: usize,
                 k_cur: usize,
                 k_end: usize,
             },
@@ -7296,85 +5714,65 @@ impl LiaQueryPlan {
                             }
                         }
                         LiaQueryPlan::Once(interval, p) => {
-                            let mut indices = Vec::new();
-                            for j in 0..=cur_i {
-                                let delta = trace.ts[cur_i].sub(&trace.ts[j]);
-                                if interval.contains(&delta) {
-                                    indices.push(j);
-                                }
-                            }
-                            if indices.is_empty() {
+                            let range =
+                                crate::ast_macros::past_window_range(&trace.ts, interval, cur_i);
+                            if range.is_empty() {
                                 vals.push((false, default_tier));
                             } else {
-                                let j0 = indices[0];
                                 ops.push(Op::TemporalOrStep {
                                     p,
-                                    indices,
-                                    idx: 0,
+                                    j_cur: range.start,
+                                    j_end: range.end,
                                 });
-                                ops.push(Op::Enter(p, j0));
+                                ops.push(Op::Enter(p, range.start));
                             }
                         }
                         LiaQueryPlan::Eventually(interval, p) => {
-                            let mut indices = Vec::new();
-                            for j in cur_i..trace.ts.len() {
-                                let delta = trace.ts[j].sub(&trace.ts[cur_i]);
-                                if interval.contains(&delta) {
-                                    indices.push(j);
-                                }
-                            }
-                            if indices.is_empty() {
+                            let range =
+                                crate::ast_macros::future_window_range(&trace.ts, interval, cur_i);
+                            if range.is_empty() {
                                 vals.push((false, default_tier));
                             } else {
-                                let j0 = indices[0];
                                 ops.push(Op::TemporalOrStep {
                                     p,
-                                    indices,
-                                    idx: 0,
+                                    j_cur: range.start,
+                                    j_end: range.end,
                                 });
-                                ops.push(Op::Enter(p, j0));
+                                ops.push(Op::Enter(p, range.start));
                             }
                         }
                         LiaQueryPlan::Since(interval, p, q) => {
-                            let mut pairs = Vec::new();
-                            for j in 0..=cur_i {
-                                let delta = trace.ts[cur_i].sub(&trace.ts[j]);
-                                if interval.contains(&delta) {
-                                    pairs.push((j, j + 1, cur_i + 1));
-                                }
-                            }
-                            if pairs.is_empty() {
+                            let range =
+                                crate::ast_macros::past_window_range(&trace.ts, interval, cur_i);
+                            if range.is_empty() {
                                 vals.push((false, default_tier));
                             } else {
-                                let j0 = pairs[0].0;
                                 ops.push(Op::SinceUntilAfterRight {
                                     p,
                                     q,
-                                    pairs,
-                                    idx: 0,
+                                    is_since: true,
+                                    anchor_i: cur_i,
+                                    j_cur: range.start,
+                                    j_end: range.end,
                                 });
-                                ops.push(Op::Enter(q, j0));
+                                ops.push(Op::Enter(q, range.start));
                             }
                         }
                         LiaQueryPlan::Until(interval, p, q) => {
-                            let mut pairs = Vec::new();
-                            for j in cur_i..trace.ts.len() {
-                                let delta = trace.ts[j].sub(&trace.ts[cur_i]);
-                                if interval.contains(&delta) {
-                                    pairs.push((j, cur_i, j));
-                                }
-                            }
-                            if pairs.is_empty() {
+                            let range =
+                                crate::ast_macros::future_window_range(&trace.ts, interval, cur_i);
+                            if range.is_empty() {
                                 vals.push((false, default_tier));
                             } else {
-                                let j0 = pairs[0].0;
                                 ops.push(Op::SinceUntilAfterRight {
                                     p,
                                     q,
-                                    pairs,
-                                    idx: 0,
+                                    is_since: false,
+                                    anchor_i: cur_i,
+                                    j_cur: range.start,
+                                    j_end: range.end,
                                 });
-                                ops.push(Op::Enter(q, j0));
+                                ops.push(Op::Enter(q, range.start));
                             }
                         }
                     }
@@ -7425,19 +5823,18 @@ impl LiaQueryPlan {
                 }
                 Op::TemporalOrStep {
                     p,
-                    indices,
-                    mut idx,
+                    mut j_cur,
+                    j_end,
                 } => {
                     let (b, _) = vals.pop().unwrap();
                     if b {
                         vals.push((true, default_tier));
                         continue;
                     }
-                    idx += 1;
-                    if idx < indices.len() {
-                        let j = indices[idx];
-                        ops.push(Op::TemporalOrStep { p, indices, idx });
-                        ops.push(Op::Enter(p, j));
+                    j_cur += 1;
+                    if j_cur < j_end {
+                        ops.push(Op::TemporalOrStep { p, j_cur, j_end });
+                        ops.push(Op::Enter(p, j_cur));
                     } else {
                         vals.push((false, default_tier));
                     }
@@ -7445,18 +5842,26 @@ impl LiaQueryPlan {
                 Op::SinceUntilAfterRight {
                     p,
                     q,
-                    pairs,
-                    mut idx,
+                    is_since,
+                    anchor_i,
+                    mut j_cur,
+                    j_end,
                 } => {
                     let (b_right, _) = vals.pop().unwrap();
                     if b_right {
-                        let (_, k_start, k_end) = pairs[idx];
+                        let (k_start, k_end) = if is_since {
+                            (j_cur + 1, anchor_i + 1)
+                        } else {
+                            (anchor_i, j_cur)
+                        };
                         if k_start < k_end {
                             ops.push(Op::SinceUntilAfterMid {
                                 p,
                                 q,
-                                pairs,
-                                idx,
+                                is_since,
+                                anchor_i,
+                                j_cur,
+                                j_end,
                                 k_cur: k_start,
                                 k_end,
                             });
@@ -7466,11 +5871,17 @@ impl LiaQueryPlan {
                         vals.push((true, default_tier));
                         continue;
                     }
-                    idx += 1;
-                    if idx < pairs.len() {
-                        let next_j = pairs[idx].0;
-                        ops.push(Op::SinceUntilAfterRight { p, q, pairs, idx });
-                        ops.push(Op::Enter(q, next_j));
+                    j_cur += 1;
+                    if j_cur < j_end {
+                        ops.push(Op::SinceUntilAfterRight {
+                            p,
+                            q,
+                            is_since,
+                            anchor_i,
+                            j_cur,
+                            j_end,
+                        });
+                        ops.push(Op::Enter(q, j_cur));
                     } else {
                         vals.push((false, default_tier));
                     }
@@ -7478,8 +5889,10 @@ impl LiaQueryPlan {
                 Op::SinceUntilAfterMid {
                     p,
                     q,
-                    pairs,
-                    mut idx,
+                    is_since,
+                    anchor_i,
+                    mut j_cur,
+                    j_end,
                     mut k_cur,
                     k_end,
                 } => {
@@ -7490,8 +5903,10 @@ impl LiaQueryPlan {
                             ops.push(Op::SinceUntilAfterMid {
                                 p,
                                 q,
-                                pairs,
-                                idx,
+                                is_since,
+                                anchor_i,
+                                j_cur,
+                                j_end,
                                 k_cur,
                                 k_end,
                             });
@@ -7501,11 +5916,17 @@ impl LiaQueryPlan {
                         vals.push((true, default_tier));
                         continue;
                     }
-                    idx += 1;
-                    if idx < pairs.len() {
-                        let next_j = pairs[idx].0;
-                        ops.push(Op::SinceUntilAfterRight { p, q, pairs, idx });
-                        ops.push(Op::Enter(q, next_j));
+                    j_cur += 1;
+                    if j_cur < j_end {
+                        ops.push(Op::SinceUntilAfterRight {
+                            p,
+                            q,
+                            is_since,
+                            anchor_i,
+                            j_cur,
+                            j_end,
+                        });
+                        ops.push(Op::Enter(q, j_cur));
                     } else {
                         vals.push((false, default_tier));
                     }
@@ -7537,156 +5958,16 @@ pub enum LiaExecutableQuery {
     Until(Interval, Box<LiaExecutableQuery>, Box<LiaExecutableQuery>),
 }
 
-impl Drop for LiaExecutableQuery {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &LiaExecutableQuery) -> bool {
-            matches!(
-                n,
-                LiaExecutableQuery::Affine(_) | LiaExecutableQuery::Parametric(_)
-            )
-        }
-        #[inline]
-        fn all_children_leaves(n: &LiaExecutableQuery) -> bool {
-            match n {
-                LiaExecutableQuery::Affine(_) | LiaExecutableQuery::Parametric(_) => true,
-                LiaExecutableQuery::Neg(p)
-                | LiaExecutableQuery::Adom(p)
-                | LiaExecutableQuery::Prev(_, p)
-                | LiaExecutableQuery::Next(_, p)
-                | LiaExecutableQuery::Once(_, p)
-                | LiaExecutableQuery::Eventually(_, p) => is_leaf(p),
-                LiaExecutableQuery::Conj(p, q)
-                | LiaExecutableQuery::Disj(p, q)
-                | LiaExecutableQuery::Since(_, p, q)
-                | LiaExecutableQuery::Until(_, p, q) => is_leaf(p) && is_leaf(q),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut LiaExecutableQuery, stack: &mut Vec<LiaExecutableQuery>) {
-            match n {
-                LiaExecutableQuery::Affine(_) | LiaExecutableQuery::Parametric(_) => {}
-                LiaExecutableQuery::Neg(p)
-                | LiaExecutableQuery::Adom(p)
-                | LiaExecutableQuery::Prev(_, p)
-                | LiaExecutableQuery::Next(_, p)
-                | LiaExecutableQuery::Once(_, p)
-                | LiaExecutableQuery::Eventually(_, p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(
-                            p.as_mut(),
-                            LiaExecutableQuery::Affine(LiaQueryPlan::Tp(0)),
-                        ));
-                    }
-                }
-                LiaExecutableQuery::Conj(p, q)
-                | LiaExecutableQuery::Disj(p, q)
-                | LiaExecutableQuery::Since(_, p, q)
-                | LiaExecutableQuery::Until(_, p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(
-                            q.as_mut(),
-                            LiaExecutableQuery::Affine(LiaQueryPlan::Tp(0)),
-                        ));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(
-                            p.as_mut(),
-                            LiaExecutableQuery::Affine(LiaQueryPlan::Tp(0)),
-                        ));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
-}
-
-impl core::fmt::Debug for LiaExecutableQuery {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a LiaExecutableQuery),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    LiaExecutableQuery::Affine(p) => f.debug_tuple("Affine").field(p).finish()?,
-                    LiaExecutableQuery::Parametric(m) => {
-                        f.debug_tuple("Parametric").field(m).finish()?
-                    }
-                    LiaExecutableQuery::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaExecutableQuery::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaExecutableQuery::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaExecutableQuery::Adom(p) => {
-                        f.write_str("Adom(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaExecutableQuery::Prev(iv, p) => {
-                        write!(f, "Prev({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaExecutableQuery::Next(iv, p) => {
-                        write!(f, "Next({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaExecutableQuery::Once(iv, p) => {
-                        write!(f, "Once({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaExecutableQuery::Eventually(iv, p) => {
-                        write!(f, "Eventually({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaExecutableQuery::Since(iv, p, q) => {
-                        write!(f, "Since({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    LiaExecutableQuery::Until(iv, p, q) => {
-                        write!(f, "Until({iv:?}, ")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
+impl_iter_ast! {
+    ty: LiaExecutableQuery,
+    eq: true,
+    dummy: LiaExecutableQuery::Affine(LiaQueryPlan::Tp(0)),
+    leaves_tuple: [Affine, Parametric],
+    leaves_struct: [],
+    unary: [Neg, Adom],
+    unary_scalar: [Prev, Next, Once, Eventually],
+    binary: [Conj, Disj],
+    binary_scalar: [Since, Until],
 }
 
 impl LiaExecutableQuery {
@@ -7720,176 +6001,7 @@ impl LiaExecutableQuery {
     }
 }
 
-impl Clone for LiaExecutableQuery {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a LiaExecutableQuery),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-            ExitAdom,
-            ExitPrev(Interval),
-            ExitNext(Interval),
-            ExitOnce(Interval),
-            ExitEventually(Interval),
-            ExitSince(Interval),
-            ExitUntil(Interval),
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<LiaExecutableQuery> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    LiaExecutableQuery::Affine(p) => {
-                        vals.push(LiaExecutableQuery::Affine(p.clone()));
-                    }
-                    LiaExecutableQuery::Parametric(m) => {
-                        vals.push(LiaExecutableQuery::Parametric(m.clone()));
-                    }
-                    LiaExecutableQuery::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaExecutableQuery::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaExecutableQuery::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaExecutableQuery::Adom(p) => {
-                        ops.push(Op::ExitAdom);
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaExecutableQuery::Prev(iv, p) => {
-                        ops.push(Op::ExitPrev(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaExecutableQuery::Next(iv, p) => {
-                        ops.push(Op::ExitNext(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaExecutableQuery::Once(iv, p) => {
-                        ops.push(Op::ExitOnce(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaExecutableQuery::Eventually(iv, p) => {
-                        ops.push(Op::ExitEventually(iv.clone()));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaExecutableQuery::Since(iv, p, q) => {
-                        ops.push(Op::ExitSince(iv.clone()));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    LiaExecutableQuery::Until(iv, p, q) => {
-                        ops.push(Op::ExitUntil(iv.clone()));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaExecutableQuery::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaExecutableQuery::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaExecutableQuery::Disj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitAdom => {
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaExecutableQuery::Adom(Box::new(p)));
-                }
-                Op::ExitPrev(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaExecutableQuery::Prev(iv, Box::new(p)));
-                }
-                Op::ExitNext(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaExecutableQuery::Next(iv, Box::new(p)));
-                }
-                Op::ExitOnce(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaExecutableQuery::Once(iv, Box::new(p)));
-                }
-                Op::ExitEventually(iv) => {
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaExecutableQuery::Eventually(iv, Box::new(p)));
-                }
-                Op::ExitSince(iv) => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaExecutableQuery::Since(iv, Box::new(p), Box::new(q)));
-                }
-                Op::ExitUntil(iv) => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(LiaExecutableQuery::Until(iv, Box::new(p), Box::new(q)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
 
-impl PartialEq for LiaExecutableQuery {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (LiaExecutableQuery::Affine(a), LiaExecutableQuery::Affine(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (LiaExecutableQuery::Parametric(a), LiaExecutableQuery::Parametric(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (LiaExecutableQuery::Neg(p1), LiaExecutableQuery::Neg(p2))
-                | (LiaExecutableQuery::Adom(p1), LiaExecutableQuery::Adom(p2)) => {
-                    stack.push((p1, p2));
-                }
-                (LiaExecutableQuery::Conj(p1, q1), LiaExecutableQuery::Conj(p2, q2))
-                | (LiaExecutableQuery::Disj(p1, q1), LiaExecutableQuery::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                (LiaExecutableQuery::Prev(i1, p1), LiaExecutableQuery::Prev(i2, p2))
-                | (LiaExecutableQuery::Next(i1, p1), LiaExecutableQuery::Next(i2, p2))
-                | (LiaExecutableQuery::Once(i1, p1), LiaExecutableQuery::Once(i2, p2))
-                | (LiaExecutableQuery::Eventually(i1, p1), LiaExecutableQuery::Eventually(i2, p2)) => {
-                    if i1 != i2 {
-                        return false;
-                    }
-                    stack.push((p1, p2));
-                }
-                (LiaExecutableQuery::Since(i1, p1, q1), LiaExecutableQuery::Since(i2, p2, q2))
-                | (LiaExecutableQuery::Until(i1, p1, q1), LiaExecutableQuery::Until(i2, p2, q2)) => {
-                    if i1 != i2 {
-                        return false;
-                    }
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for LiaExecutableQuery {}
 
 verus! {
 
@@ -8544,8 +6656,14 @@ impl IntIndexedTrace {
         if !ts.iter().all(crate::trace::exact_rat_is_wf) {
             return Err("timestamps must be well-formed rationals");
         }
-        Self::try_new(ts, snapshots, base_idx)
-            .ok_or("timestamps must be monotone non-decreasing")
+        if !ts.windows(2).all(|w| w[0].le_rat(&w[1])) {
+            return Err("timestamps must be monotone non-decreasing");
+        }
+        Ok(Self {
+            ts,
+            snapshots,
+            base_idx,
+        })
     }
 
     pub fn active_domain_values(&self) -> Vec<ExactInt> {
@@ -9249,14 +7367,10 @@ fn compile_lia_impl(f: &IntFormula) -> Result<LiaCTRAPlan, LiaCompileError> {
     if !f.event_guarded_adom() {
         return Err(LiaCompileError::UnguardedAdom);
     }
-    let h = f.horizon();
+    let h = f.horizon_wf();
     let (Some(dm), Some(dp)) = (h.past, h.future) else {
         return Err(LiaCompileError::UnboundedHorizon);
     };
-    let zero = ExactRat::zero();
-    if dm.lt_rat(&zero) || dp.lt_rat(&zero) {
-        return Err(LiaCompileError::MalformedInterval);
-    }
     let compiled = compile_lia_program(f)?.ok_or(LiaCompileError::NonAffineProduct)?;
     let mut body = compile_time_elim_pure_query(compiled)?;
     let req_env = f.min_env_len();
@@ -9296,20 +7410,24 @@ fn eval_lia_program(
         },
         TemporalOrStep {
             p: &'a LiaExecutableQuery,
-            indices: Vec<usize>,
-            idx: usize,
+            j_cur: usize,
+            j_end: usize,
         },
         SinceUntilAfterRight {
             p: &'a LiaExecutableQuery,
             q: &'a LiaExecutableQuery,
-            pairs: Vec<(usize, usize, usize)>,
-            idx: usize,
+            is_since: bool,
+            anchor_i: usize,
+            j_cur: usize,
+            j_end: usize,
         },
         SinceUntilAfterMid {
             p: &'a LiaExecutableQuery,
             q: &'a LiaExecutableQuery,
-            pairs: Vec<(usize, usize, usize)>,
-            idx: usize,
+            is_since: bool,
+            anchor_i: usize,
+            j_cur: usize,
+            j_end: usize,
             k_cur: usize,
             k_end: usize,
         },
@@ -9387,153 +7505,65 @@ fn eval_lia_program(
                         }
                     }
                     LiaExecutableQuery::Once(interval, p) => {
-                        let t_i = &trace.ts[cur_i];
-                        let lo = match &interval.right {
-                            RightBound::Infinite => 0,
-                            RightBound::Finite(u) => {
-                                let min_t = t_i.sub(u);
-                                trace.ts[..=cur_i].partition_point(|t| {
-                                    if interval.right_open {
-                                        t.le_rat(&min_t)
-                                    } else {
-                                        t.lt_rat(&min_t)
-                                    }
-                                })
-                            }
-                        };
-                        let max_t = t_i.sub(&interval.left);
-                        let hi_rel = trace.ts[lo..=cur_i].partition_point(|t| {
-                            if interval.left_open {
-                                t.lt_rat(&max_t)
-                            } else {
-                                t.le_rat(&max_t)
-                            }
-                        });
-                        let indices: Vec<usize> = (lo..lo + hi_rel).collect();
-                        if indices.is_empty() {
+                        let range =
+                            crate::ast_macros::past_window_range(&trace.ts, interval, cur_i);
+                        if range.is_empty() {
                             vals.push(false);
                         } else {
-                            let j0 = indices[0];
                             ops.push(Op::TemporalOrStep {
                                 p,
-                                indices,
-                                idx: 0,
+                                j_cur: range.start,
+                                j_end: range.end,
                             });
-                            ops.push(Op::Enter(p, j0));
+                            ops.push(Op::Enter(p, range.start));
                         }
                     }
                     LiaExecutableQuery::Eventually(interval, p) => {
-                        let t_i = &trace.ts[cur_i];
-                        let min_t = t_i.add(&interval.left);
-                        let lo = cur_i
-                            + trace.ts[cur_i..].partition_point(|t| {
-                                if interval.left_open {
-                                    t.le_rat(&min_t)
-                                } else {
-                                    t.lt_rat(&min_t)
-                                }
-                            });
-                        let hi = match &interval.right {
-                            RightBound::Infinite => trace.ts.len(),
-                            RightBound::Finite(u) => {
-                                let max_t = t_i.add(u);
-                                lo + trace.ts[lo..].partition_point(|t| {
-                                    if interval.right_open {
-                                        t.lt_rat(&max_t)
-                                    } else {
-                                        t.le_rat(&max_t)
-                                    }
-                                })
-                            }
-                        };
-                        let indices: Vec<usize> = (lo..hi).collect();
-                        if indices.is_empty() {
+                        let range =
+                            crate::ast_macros::future_window_range(&trace.ts, interval, cur_i);
+                        if range.is_empty() {
                             vals.push(false);
                         } else {
-                            let j0 = indices[0];
                             ops.push(Op::TemporalOrStep {
                                 p,
-                                indices,
-                                idx: 0,
+                                j_cur: range.start,
+                                j_end: range.end,
                             });
-                            ops.push(Op::Enter(p, j0));
+                            ops.push(Op::Enter(p, range.start));
                         }
                     }
                     LiaExecutableQuery::Since(interval, p, q) => {
-                        let t_i = &trace.ts[cur_i];
-                        let lo = match &interval.right {
-                            RightBound::Infinite => 0,
-                            RightBound::Finite(u) => {
-                                let min_t = t_i.sub(u);
-                                trace.ts[..=cur_i].partition_point(|t| {
-                                    if interval.right_open {
-                                        t.le_rat(&min_t)
-                                    } else {
-                                        t.lt_rat(&min_t)
-                                    }
-                                })
-                            }
-                        };
-                        let max_t = t_i.sub(&interval.left);
-                        let hi_rel = trace.ts[lo..=cur_i].partition_point(|t| {
-                            if interval.left_open {
-                                t.lt_rat(&max_t)
-                            } else {
-                                t.le_rat(&max_t)
-                            }
-                        });
-                        let pairs: Vec<(usize, usize, usize)> =
-                            (lo..lo + hi_rel).map(|j| (j, j + 1, cur_i + 1)).collect();
-                        if pairs.is_empty() {
+                        let range =
+                            crate::ast_macros::past_window_range(&trace.ts, interval, cur_i);
+                        if range.is_empty() {
                             vals.push(false);
                         } else {
-                            let j0 = pairs[0].0;
                             ops.push(Op::SinceUntilAfterRight {
                                 p,
                                 q,
-                                pairs,
-                                idx: 0,
+                                is_since: true,
+                                anchor_i: cur_i,
+                                j_cur: range.start,
+                                j_end: range.end,
                             });
-                            ops.push(Op::Enter(q, j0));
+                            ops.push(Op::Enter(q, range.start));
                         }
                     }
                     LiaExecutableQuery::Until(interval, p, q) => {
-                        let t_i = &trace.ts[cur_i];
-                        let min_t = t_i.add(&interval.left);
-                        let lo = cur_i
-                            + trace.ts[cur_i..].partition_point(|t| {
-                                if interval.left_open {
-                                    t.le_rat(&min_t)
-                                } else {
-                                    t.lt_rat(&min_t)
-                                }
-                            });
-                        let hi = match &interval.right {
-                            RightBound::Infinite => trace.ts.len(),
-                            RightBound::Finite(u) => {
-                                let max_t = t_i.add(u);
-                                lo + trace.ts[lo..].partition_point(|t| {
-                                    if interval.right_open {
-                                        t.lt_rat(&max_t)
-                                    } else {
-                                        t.le_rat(&max_t)
-                                    }
-                                })
-                            }
-                        };
-                        let pairs: Vec<(usize, usize, usize)> =
-                            (lo..hi).map(|j| (j, cur_i, j)).collect();
-                        if pairs.is_empty() {
+                        let range =
+                            crate::ast_macros::future_window_range(&trace.ts, interval, cur_i);
+                        if range.is_empty() {
                             vals.push(false);
                         } else {
-                            let j0 = pairs[0].0;
                             ops.push(Op::SinceUntilAfterRight {
                                 p,
                                 q,
-                                pairs,
-                                idx: 0,
+                                is_since: false,
+                                anchor_i: cur_i,
+                                j_cur: range.start,
+                                j_end: range.end,
                             });
-                            ops.push(Op::Enter(q, j0));
+                            ops.push(Op::Enter(q, range.start));
                         }
                     }
                 }
@@ -9583,18 +7613,17 @@ fn eval_lia_program(
             }
             Op::TemporalOrStep {
                 p,
-                indices,
-                mut idx,
+                mut j_cur,
+                j_end,
             } => {
                 if vals.pop().unwrap() {
                     vals.push(true);
                     continue;
                 }
-                idx += 1;
-                if idx < indices.len() {
-                    let j = indices[idx];
-                    ops.push(Op::TemporalOrStep { p, indices, idx });
-                    ops.push(Op::Enter(p, j));
+                j_cur += 1;
+                if j_cur < j_end {
+                    ops.push(Op::TemporalOrStep { p, j_cur, j_end });
+                    ops.push(Op::Enter(p, j_cur));
                 } else {
                     vals.push(false);
                 }
@@ -9602,17 +7631,25 @@ fn eval_lia_program(
             Op::SinceUntilAfterRight {
                 p,
                 q,
-                pairs,
-                mut idx,
+                is_since,
+                anchor_i,
+                mut j_cur,
+                j_end,
             } => {
                 if vals.pop().unwrap() {
-                    let (_, k_start, k_end) = pairs[idx];
+                    let (k_start, k_end) = if is_since {
+                        (j_cur + 1, anchor_i + 1)
+                    } else {
+                        (anchor_i, j_cur)
+                    };
                     if k_start < k_end {
                         ops.push(Op::SinceUntilAfterMid {
                             p,
                             q,
-                            pairs,
-                            idx,
+                            is_since,
+                            anchor_i,
+                            j_cur,
+                            j_end,
                             k_cur: k_start,
                             k_end,
                         });
@@ -9622,11 +7659,17 @@ fn eval_lia_program(
                     vals.push(true);
                     continue;
                 }
-                idx += 1;
-                if idx < pairs.len() {
-                    let next_j = pairs[idx].0;
-                    ops.push(Op::SinceUntilAfterRight { p, q, pairs, idx });
-                    ops.push(Op::Enter(q, next_j));
+                j_cur += 1;
+                if j_cur < j_end {
+                    ops.push(Op::SinceUntilAfterRight {
+                        p,
+                        q,
+                        is_since,
+                        anchor_i,
+                        j_cur,
+                        j_end,
+                    });
+                    ops.push(Op::Enter(q, j_cur));
                 } else {
                     vals.push(false);
                 }
@@ -9634,8 +7677,10 @@ fn eval_lia_program(
             Op::SinceUntilAfterMid {
                 p,
                 q,
-                pairs,
-                mut idx,
+                is_since,
+                anchor_i,
+                mut j_cur,
+                j_end,
                 mut k_cur,
                 k_end,
             } => {
@@ -9645,8 +7690,10 @@ fn eval_lia_program(
                         ops.push(Op::SinceUntilAfterMid {
                             p,
                             q,
-                            pairs,
-                            idx,
+                            is_since,
+                            anchor_i,
+                            j_cur,
+                            j_end,
                             k_cur,
                             k_end,
                         });
@@ -9656,11 +7703,17 @@ fn eval_lia_program(
                     vals.push(true);
                     continue;
                 }
-                idx += 1;
-                if idx < pairs.len() {
-                    let next_j = pairs[idx].0;
-                    ops.push(Op::SinceUntilAfterRight { p, q, pairs, idx });
-                    ops.push(Op::Enter(q, next_j));
+                j_cur += 1;
+                if j_cur < j_end {
+                    ops.push(Op::SinceUntilAfterRight {
+                        p,
+                        q,
+                        is_since,
+                        anchor_i,
+                        j_cur,
+                        j_end,
+                    });
+                    ops.push(Op::Enter(q, j_cur));
                 } else {
                     vals.push(false);
                 }

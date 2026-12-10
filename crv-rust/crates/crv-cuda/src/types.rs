@@ -30,6 +30,26 @@ pub enum CudaFallbackReason {
     DeviceRuntimeFailure,
 }
 
+macro_rules! impl_two_limb_ord {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            impl Ord for $ty {
+                #[inline]
+                fn cmp(&self, other: &Self) -> Ordering {
+                    (self.hi, self.lo).cmp(&(other.hi, other.lo))
+                }
+            }
+
+            impl PartialOrd for $ty {
+                #[inline]
+                fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                    Some(self.cmp(other))
+                }
+            }
+        )+
+    };
+}
+
 /// Two-limb exact signed 128-bit integer (`value = hi * 2^64 + lo`), 8-byte aligned.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,23 +73,6 @@ impl I128Gpu {
     #[inline]
     pub const fn to_i128(self) -> i128 {
         (((self.hi as u64) as u128) << 64 | (self.lo as u128)) as i128
-    }
-}
-
-impl Ord for I128Gpu {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        match self.hi.cmp(&other.hi) {
-            Ordering::Equal => self.lo.cmp(&other.lo),
-            ord => ord,
-        }
-    }
-}
-
-impl PartialOrd for I128Gpu {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
     }
 }
 
@@ -98,22 +101,7 @@ impl U128Gpu {
     }
 }
 
-impl Ord for U128Gpu {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        match self.hi.cmp(&other.hi) {
-            Ordering::Equal => self.lo.cmp(&other.lo),
-            ord => ord,
-        }
-    }
-}
-
-impl PartialOrd for U128Gpu {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
+impl_two_limb_ord!(I128Gpu, U128Gpu);
 
 /// Overflow-free unsigned delta `hi_ts - lo_ts` assuming `hi_ts >= lo_ts`.
 /// Mirrors two's-complement PTX `sub.cc.u64` / `subc.u64`, handling full `i128::MAX - i128::MIN`.
@@ -173,13 +161,7 @@ impl IntervalGpu {
 
     #[inline]
     pub fn upper_ok(self, d: U128Gpu) -> bool {
-        if self.has_right == 0 {
-            true
-        } else if self.right_open != 0 {
-            d < self.right
-        } else {
-            d <= self.right
-        }
+        self.has_right == 0 || if self.right_open != 0 { d < self.right } else { d <= self.right }
     }
 
     #[inline]
@@ -270,56 +252,30 @@ impl HellyBoundGpu {
     }
 
     #[inline]
-    fn canonical(self) -> Self {
-        if self.present == 0 {
-            Self::NONE
-        } else {
-            Self::finite(self.val, self.strict != 0)
+    fn pick_tighter(a: Self, b: Self, take_greater: bool) -> Self {
+        match (a.present != 0, b.present != 0) {
+            (false, _) => b,
+            (true, false) => a,
+            (true, true) => {
+                let a_wins = match a.val.cmp(&b.val) {
+                    Ordering::Equal => a.strict >= b.strict,
+                    ord => (ord == Ordering::Greater) == take_greater,
+                };
+                if a_wins { a } else { b }
+            }
         }
     }
 
     /// Tighter lower bound (higher value wins; on ties, strict `>` dominates `>=`).
     #[inline]
     pub fn max_lower(a: Self, b: Self) -> Self {
-        let a = a.canonical();
-        let b = b.canonical();
-        match (a.present != 0, b.present != 0) {
-            (false, _) => b,
-            (true, false) => a,
-            (true, true) => match a.val.cmp(&b.val) {
-                Ordering::Greater => a,
-                Ordering::Less => b,
-                Ordering::Equal => {
-                    if a.strict >= b.strict {
-                        a
-                    } else {
-                        b
-                    }
-                }
-            },
-        }
+        Self::pick_tighter(a, b, true)
     }
 
     /// Tighter upper bound (smaller value wins; on ties, strict `<` dominates `<=`).
     #[inline]
     pub fn min_upper(a: Self, b: Self) -> Self {
-        let a = a.canonical();
-        let b = b.canonical();
-        match (a.present != 0, b.present != 0) {
-            (false, _) => b,
-            (true, false) => a,
-            (true, true) => match a.val.cmp(&b.val) {
-                Ordering::Less => a,
-                Ordering::Greater => b,
-                Ordering::Equal => {
-                    if a.strict >= b.strict {
-                        a
-                    } else {
-                        b
-                    }
-                }
-            },
-        }
+        Self::pick_tighter(a, b, false)
     }
 }
 
@@ -369,7 +325,7 @@ impl HellyMonoidGpu {
                 "HellyMonoidGpu guard_ok must be canonical 0/1",
             ));
         }
-        Ok(Self::new(guard_ok != 0, lo.canonical(), hi.canonical()))
+        Ok(Self::new(guard_ok != 0, lo, hi))
     }
 
     #[inline]
@@ -394,12 +350,11 @@ impl HellyMonoidGpu {
 
     #[inline]
     pub fn combine(self, rhs: Self) -> Self {
-        Self {
-            lo: HellyBoundGpu::max_lower(self.lo, rhs.lo),
-            hi: HellyBoundGpu::min_upper(self.hi, rhs.hi),
-            guard_ok: u8::from((self.guard_ok != 0) && (rhs.guard_ok != 0)),
-            _pad: [0; 7],
-        }
+        Self::new(
+            (self.guard_ok != 0) && (rhs.guard_ok != 0),
+            HellyBoundGpu::max_lower(self.lo, rhs.lo),
+            HellyBoundGpu::min_upper(self.hi, rhs.hi),
+        )
     }
 }
 
@@ -536,20 +491,13 @@ pub struct CsrTraceBatch {
 }
 
 impl CsrTraceBatch {
-    fn validate_parts(
-        ts_lo: &[u64],
-        ts_hi: &[i64],
-        flags: &[u8],
-        seg_offsets: &[u32],
-        seg_ids: &[u32],
-        orig_indices: &[u32],
-        orig_len: usize,
-    ) -> Result<(), CudaInputError> {
-        if ts_lo.len() != orig_len
-            || ts_hi.len() != orig_len
-            || flags.len() != orig_len
-            || seg_ids.len() != orig_len
-            || orig_indices.len() != orig_len
+    pub fn validate(&self) -> Result<(), CudaInputError> {
+        let orig_len = self.orig_len;
+        if self.ts_lo.len() != orig_len
+            || self.ts_hi.len() != orig_len
+            || self.flags.len() != orig_len
+            || self.seg_ids.len() != orig_len
+            || self.orig_indices.len() != orig_len
         {
             return Err(CudaInputError::InvalidCsrLayout(
                 "SoA column lengths must equal orig_len",
@@ -560,78 +508,62 @@ impl CsrTraceBatch {
                 "orig_len exceeds u32::MAX",
             ));
         }
-        if flags.iter().any(|&f| (f & !(FLAG_THETA | FLAG_ETA)) != 0) {
+        if self
+            .flags
+            .iter()
+            .any(|&f| (f & !(FLAG_THETA | FLAG_ETA)) != 0)
+        {
             return Err(CudaInputError::InvalidCsrLayout(
                 "flags contain unknown bits outside THETA|ETA",
             ));
         }
-        if seg_offsets.is_empty() || seg_offsets[0] != 0 {
+        if self.seg_offsets.is_empty() || self.seg_offsets[0] != 0 {
             return Err(CudaInputError::InvalidCsrLayout(
                 "seg_offsets must start with 0",
             ));
         }
-        if *seg_offsets.last().unwrap() as usize != orig_len {
+        if *self.seg_offsets.last().unwrap() as usize != orig_len {
             return Err(CudaInputError::InvalidCsrLayout(
                 "seg_offsets must end at orig_len",
             ));
         }
-        if orig_len == 0 && seg_offsets.len() != 1 {
+        if orig_len == 0 && self.seg_offsets.len() != 1 {
             return Err(CudaInputError::InvalidCsrLayout(
                 "empty batch must have canonical seg_offsets == [0]",
             ));
         }
 
-        let num_segs = seg_offsets.len() - 1;
+        let num_segs = self.seg_offsets.len() - 1;
         if u32::try_from(num_segs).is_err() {
             return Err(CudaInputError::InvalidCsrLayout(
                 "num_segments exceeds u32::MAX",
             ));
         }
-        // Validate monotonicity and upper bound across all segments BEFORE any slice indexing.
         for s in 0..num_segs {
-            let start = seg_offsets[s] as usize;
-            let end = seg_offsets[s + 1] as usize;
-            if start > end {
+            let start = self.seg_offsets[s] as usize;
+            let end = self.seg_offsets[s + 1] as usize;
+            if start > end || end > orig_len {
                 return Err(CudaInputError::InvalidCsrLayout(
-                    "seg_offsets must be non-decreasing",
+                    "seg_offsets must be non-decreasing and within orig_len",
                 ));
             }
-            if end > orig_len {
-                return Err(CudaInputError::InvalidCsrLayout(
-                    "seg_offsets exceeds orig_len",
-                ));
-            }
-        }
-        for s in 0..num_segs {
-            let start = seg_offsets[s] as usize;
-            let end = seg_offsets[s + 1] as usize;
             for idx in start..end {
-                if seg_ids[idx] as usize != s {
+                if self.seg_ids[idx] as usize != s {
                     return Err(CudaInputError::InvalidCsrLayout(
                         "seg_ids disagrees with seg_offsets range",
                     ));
                 }
-                if idx > start {
-                    let prev_t = I128Gpu {
-                        lo: ts_lo[idx - 1],
-                        hi: ts_hi[idx - 1],
-                    };
-                    let cur_t = I128Gpu {
-                        lo: ts_lo[idx],
-                        hi: ts_hi[idx],
-                    };
-                    if cur_t < prev_t {
-                        return Err(CudaInputError::NonMonotoneTimestamp {
-                            segment: s,
-                            index: orig_indices[idx] as usize,
-                        });
-                    }
+                if idx > start && self.timestamp_at(idx) < self.timestamp_at(idx - 1) {
+                    return Err(CudaInputError::NonMonotoneTimestamp {
+                        segment: s,
+                        index: self.orig_indices[idx] as usize,
+                    });
                 }
             }
         }
 
         let mut seen = vec![false; orig_len];
-        for &orig in orig_indices {
+        for &orig in &self.orig_indices {
             let o = orig as usize;
             if o >= orig_len || seen[o] {
                 return Err(CudaInputError::InvalidCsrLayout(
@@ -643,18 +575,6 @@ impl CsrTraceBatch {
         Ok(())
     }
 
-    pub fn validate(&self) -> Result<(), CudaInputError> {
-        Self::validate_parts(
-            &self.ts_lo,
-            &self.ts_hi,
-            &self.flags,
-            &self.seg_offsets,
-            &self.seg_ids,
-            &self.orig_indices,
-            self.orig_len,
-        )
-    }
-
     pub fn try_new(
         ts_lo: Vec<u64>,
         ts_hi: Vec<i64>,
@@ -664,16 +584,7 @@ impl CsrTraceBatch {
         orig_indices: Vec<u32>,
         orig_len: usize,
     ) -> Result<Self, CudaInputError> {
-        Self::validate_parts(
-            &ts_lo,
-            &ts_hi,
-            &flags,
-            &seg_offsets,
-            &seg_ids,
-            &orig_indices,
-            orig_len,
-        )?;
-        Ok(Self {
+        let batch = Self {
             ts_lo,
             ts_hi,
             flags,
@@ -681,7 +592,9 @@ impl CsrTraceBatch {
             seg_ids,
             orig_indices,
             orig_len,
-        })
+        };
+        batch.validate()?;
+        Ok(batch)
     }
 
     #[inline]

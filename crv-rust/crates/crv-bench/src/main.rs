@@ -16,8 +16,68 @@ fn next_arg(args: &[String], i: &mut usize, flag: &str) -> Result<String, String
         .ok_or_else(|| format!("missing value for `{flag}`"))
 }
 
-fn default_repo_root() -> PathBuf {
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+fn parse_flag<T: std::str::FromStr>(
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+) -> Result<T, String>
+where
+    T::Err: std::fmt::Display,
+{
+    next_arg(args, i, flag)?
+        .parse()
+        .map_err(|e| format!("bad {flag}: {e}"))
+}
+
+fn print_json_ok<T: serde::Serialize>(val: &T) -> Result<ExitCode, String> {
+    let json = serde_json::to_string(val).map_err(|e| e.to_string())?;
+    println!("{json}");
+    Ok(ExitCode::SUCCESS)
+}
+
+struct CommonBenchArgs {
+    repo_root: PathBuf,
+    benchmarks_dir: Option<PathBuf>,
+    out_dir: Option<PathBuf>,
+    seed: u64,
+}
+
+impl Default for CommonBenchArgs {
+    fn default() -> Self {
+        Self {
+            repo_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            benchmarks_dir: None,
+            out_dir: None,
+            seed: 20261205,
+        }
+    }
+}
+
+impl CommonBenchArgs {
+    fn try_consume(&mut self, args: &[String], i: &mut usize, flag: &str) -> Result<bool, String> {
+        match flag {
+            "--repo-root" => self.repo_root = PathBuf::from(next_arg(args, i, "--repo-root")?),
+            "--benchmarks-dir" => {
+                self.benchmarks_dir = Some(PathBuf::from(next_arg(args, i, "--benchmarks-dir")?));
+            }
+            "--out-dir" => self.out_dir = Some(PathBuf::from(next_arg(args, i, "--out-dir")?)),
+            "--seed" => self.seed = parse_flag(args, i, "--seed")?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn resolve_dirs(&self, default_out_leaf: &str) -> (PathBuf, PathBuf) {
+        let bdir = self
+            .benchmarks_dir
+            .clone()
+            .unwrap_or_else(|| self.repo_root.join("benchmarks"));
+        let odir = self
+            .out_dir
+            .clone()
+            .unwrap_or_else(|| bdir.join("results").join(default_out_leaf));
+        (bdir, odir)
+    }
 }
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
@@ -45,11 +105,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--monitor" => monitor = next_arg(rest, &mut i, "--monitor")?,
-                    "--n" => {
-                        n = next_arg(rest, &mut i, "--n")?
-                            .parse()
-                            .map_err(|e| format!("bad --n: {e}"))?;
-                    }
+                    "--n" => n = parse_flag(rest, &mut i, "--n")?,
                     other => return Err(format!("unknown flag `{other}`")),
                 }
                 i += 1;
@@ -60,9 +116,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             if n == 0 {
                 return Err("online-clone-worker: `--n` must be > 0".to_string());
             }
-            let res = run_online_clone_worker(&monitor, n)?;
-            println!("{}", serde_json::to_string(&res).unwrap());
-            Ok(ExitCode::SUCCESS)
+            print_json_ok(&run_online_clone_worker(&monitor, n)?)
         }
         "window-rss-worker" => {
             let mut n = 0usize;
@@ -72,21 +126,9 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
-                    "--n" => {
-                        n = next_arg(rest, &mut i, "--n")?
-                            .parse()
-                            .map_err(|e| format!("bad --n: {e}"))?;
-                    }
-                    "--window" => {
-                        window = next_arg(rest, &mut i, "--window")?
-                            .parse()
-                            .map_err(|e| format!("bad --window: {e}"))?;
-                    }
-                    "--stride" => {
-                        stride = next_arg(rest, &mut i, "--stride")?
-                            .parse()
-                            .map_err(|e| format!("bad --stride: {e}"))?;
-                    }
+                    "--n" => n = parse_flag(rest, &mut i, "--n")?,
+                    "--window" => window = parse_flag(rest, &mut i, "--window")?,
+                    "--stride" => stride = parse_flag(rest, &mut i, "--stride")?,
                     "--evict" => evict = true,
                     other => return Err(format!("unknown flag `{other}`")),
                 }
@@ -98,9 +140,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                         .to_string(),
                 );
             }
-            let res = run_window_rss_worker(n, window, evict, stride)?;
-            println!("{}", serde_json::to_string(&res).unwrap());
-            Ok(ExitCode::SUCCESS)
+            print_json_ok(&run_window_rss_worker(n, window, evict, stride)?)
         }
         "dogwood-rss-worker" => {
             let mut engine = String::new();
@@ -110,16 +150,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--engine" => engine = next_arg(rest, &mut i, "--engine")?,
-                    "--n" => {
-                        n = next_arg(rest, &mut i, "--n")?
-                            .parse()
-                            .map_err(|e| format!("bad --n: {e}"))?;
-                    }
-                    "--window" => {
-                        window = next_arg(rest, &mut i, "--window")?
-                            .parse()
-                            .map_err(|e| format!("bad --window: {e}"))?;
-                    }
+                    "--n" => n = parse_flag(rest, &mut i, "--n")?,
+                    "--window" => window = parse_flag(rest, &mut i, "--window")?,
                     other => return Err(format!("unknown flag `{other}`")),
                 }
                 i += 1;
@@ -130,45 +162,26 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             if n == 0 || window <= 0 {
                 return Err("dogwood-rss-worker: `--n` and `--window` must be > 0".to_string());
             }
-            let res = run_dogwood_rss_worker(&engine, n, window)?;
-            println!("{}", serde_json::to_string(&res).unwrap());
-            Ok(ExitCode::SUCCESS)
+            print_json_ok(&run_dogwood_rss_worker(&engine, n, window)?)
         }
         "dogwood-compare" => {
-            let mut repo_root = default_repo_root();
-            let mut benchmarks_dir: Option<PathBuf> = None;
-            let mut out_dir: Option<PathBuf> = None;
-            let mut seed = 20261205u64;
+            let mut common = CommonBenchArgs::default();
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--repo-root" => {
-                        repo_root = PathBuf::from(next_arg(rest, &mut i, "--repo-root")?);
-                    }
-                    "--benchmarks-dir" => {
-                        benchmarks_dir = Some(PathBuf::from(next_arg(rest, &mut i, "--benchmarks-dir")?));
-                    }
-                    "--out-dir" => {
-                        out_dir = Some(PathBuf::from(next_arg(rest, &mut i, "--out-dir")?));
-                    }
-                    "--seed" => {
-                        seed = next_arg(rest, &mut i, "--seed")?
-                            .parse()
-                            .map_err(|e| format!("bad --seed: {e}"))?;
-                    }
-                    other => return Err(format!("unknown flag `{other}`")),
+                let flag = rest[i].as_str();
+                if !common.try_consume(rest, &mut i, flag)? {
+                    return Err(format!("unknown flag `{flag}`"));
                 }
                 i += 1;
             }
-            let bdir = benchmarks_dir.unwrap_or_else(|| repo_root.join("benchmarks"));
-            let odir = out_dir.unwrap_or_else(|| bdir.join("results").join("dogwood_compare"));
+            let (_bdir, odir) = common.resolve_dirs("dogwood_compare");
             let provenance = collect_provenance(
-                &repo_root,
+                &common.repo_root,
                 "dogwood_compare",
-                seed,
+                common.seed,
                 vec![args.join(" ")],
             );
-            let report = run_dogwood_compare(&repo_root, &odir, &provenance, seed)?;
+            let report = run_dogwood_compare(&common.repo_root, &odir, &provenance, common.seed)?;
             println!(
                 "[DogwoodCompare] parity_cases={}, streaming_rows={}, authorizer_rows={}, correlated_rows={}, durable_rows={}, rss_rows={}, all_passed={}",
                 report.parity_rows.len(),
@@ -186,44 +199,27 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             }
         }
         "run-all" | "claim1-2" | "claim3" | "claim4" => {
-            let mut repo_root = default_repo_root();
-            let mut benchmarks_dir: Option<PathBuf> = None;
-            let mut out_dir: Option<PathBuf> = None;
+            let mut common = CommonBenchArgs::default();
             let mut profile = "pilot".to_string();
-            let mut seed = 20261205u64;
             let mut crv_bin: Option<PathBuf> = None;
 
             let mut i = 0;
             while i < rest.len() {
-                match rest[i].as_str() {
-                    "--repo-root" => {
-                        repo_root = PathBuf::from(next_arg(rest, &mut i, "--repo-root")?);
+                let flag = rest[i].as_str();
+                if !common.try_consume(rest, &mut i, flag)? {
+                    match flag {
+                        "--profile" => profile = next_arg(rest, &mut i, "--profile")?,
+                        "--crv-bin" => {
+                            crv_bin = Some(PathBuf::from(next_arg(rest, &mut i, "--crv-bin")?));
+                        }
+                        other => return Err(format!("unknown flag `{other}`")),
                     }
-                    "--benchmarks-dir" => {
-                        benchmarks_dir = Some(PathBuf::from(next_arg(rest, &mut i, "--benchmarks-dir")?));
-                    }
-                    "--out-dir" => {
-                        out_dir = Some(PathBuf::from(next_arg(rest, &mut i, "--out-dir")?));
-                    }
-                    "--profile" => {
-                        profile = next_arg(rest, &mut i, "--profile")?;
-                    }
-                    "--seed" => {
-                        seed = next_arg(rest, &mut i, "--seed")?
-                            .parse()
-                            .map_err(|e| format!("bad --seed: {e}"))?;
-                    }
-                    "--crv-bin" => {
-                        crv_bin = Some(PathBuf::from(next_arg(rest, &mut i, "--crv-bin")?));
-                    }
-                    other => return Err(format!("unknown flag `{other}`")),
                 }
                 i += 1;
             }
 
             validate_profile(&profile)?;
-            let bdir = benchmarks_dir.unwrap_or_else(|| repo_root.join("benchmarks"));
-            let odir = out_dir.unwrap_or_else(|| bdir.join("results").join(&profile));
+            let (bdir, odir) = common.resolve_dirs(&profile);
             if let Some(ref explicit_crv) = crv_bin {
                 if !explicit_crv.is_file() {
                     return Err(format!(
@@ -240,12 +236,20 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 "crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] --json".to_string(),
                 args.join(" "),
             ];
-            let provenance = collect_provenance(&repo_root, &profile, seed, invocations);
+            let provenance =
+                collect_provenance(&common.repo_root, &profile, common.seed, invocations);
 
             let mut ok = true;
             if sub == "run-all" || sub == "claim1-2" {
-                let crv_path = resolve_crv_bin(crv_bin.as_deref(), &repo_root)?;
-                let r12 = run_claim12(&repo_root, &bdir, &odir, Path::new(&crv_path), &provenance, seed)?;
+                let crv_path = resolve_crv_bin(crv_bin.as_deref(), &common.repo_root)?;
+                let r12 = run_claim12(
+                    &common.repo_root,
+                    &bdir,
+                    &odir,
+                    Path::new(&crv_path),
+                    &provenance,
+                    common.seed,
+                )?;
                 println!(
                     "[Claim 1-2] compile-once policies={}, eval_points={}, z3_matched={}/{}, upstream_matched={}/{}, cli_checks={}/{}, passed={}",
                     r12.claim1_compile_once_rows.len(),
@@ -261,7 +265,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 ok &= r12.all_passed;
             }
             if sub == "run-all" || sub == "claim3" {
-                let r3 = run_claim3(&odir, &provenance, &profile, seed)?;
+                let r3 = run_claim3(&odir, &provenance, &profile, common.seed)?;
                 println!(
                     "[Claim 3] single_rows={}, bitwidth_rows={}, part_rows={}, helly_rows={}, all_parity_ok={}",
                     r3.single_trace_rows.len(),
@@ -273,7 +277,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 ok &= r3.all_parity_ok;
             }
             if sub == "run-all" || sub == "claim4" {
-                let r4 = run_claim4(&odir, &provenance, &profile, seed)?;
+                let r4 = run_claim4(&odir, &provenance, &profile, common.seed)?;
                 println!(
                     "[Claim 4] tail_rows={}, clone_rows={}, rss_rows={}, all_parity_ok={}",
                     r4.online_tail_rows.len(),

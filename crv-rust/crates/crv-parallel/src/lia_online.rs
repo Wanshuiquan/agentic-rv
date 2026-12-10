@@ -1305,6 +1305,32 @@ pub fn lia_deque_step(
 
 } // verus!
 
+fn normalize_crt_state(state: CrtState) -> CrtState {
+    match state {
+        CrtState::Any => CrtState::Any,
+        CrtState::Inconsistent => CrtState::Inconsistent,
+        CrtState::Mod { modulus, rem } => CrtState::from_mod(&modulus, &rem),
+    }
+}
+
+fn expire_pairs_before<V>(dq: &mut VecDeque<(ExactRat, V)>, cutoff: &ExactRat) {
+    while dq.front().is_some_and(|(t, _)| t.lt_rat(cutoff)) {
+        dq.pop_front();
+    }
+}
+
+fn push_monotone_bound(
+    dq: &mut VecDeque<(ExactRat, ExactInt)>,
+    ts: &ExactRat,
+    val: &ExactInt,
+    pop_back_if: impl Fn(&ExactInt, &ExactInt) -> bool,
+) {
+    while dq.back().is_some_and(|(_, prev)| pop_back_if(prev, val)) {
+        dq.pop_back();
+    }
+    dq.push_back((ts.clone(), val.clone()));
+}
+
 /// Incremental sliding-window 1D LIA + congruence + exclusion monitor (`CrvBlock5.LiaHellyDeque`).
 ///
 /// Complexity profile (`Finding #6`):
@@ -1331,14 +1357,9 @@ impl LiaHellyDeque {
         if !crv_core::trace::exact_rat_is_wf(&window) || window.lt_rat(&ExactRat::zero()) {
             return None;
         }
-        let norm_static = match static_congr {
-            CrtState::Any => CrtState::Any,
-            CrtState::Inconsistent => CrtState::Inconsistent,
-            CrtState::Mod { modulus, rem } => CrtState::from_mod(&modulus, &rem),
-        };
         Some(Self {
             window,
-            static_congr: norm_static,
+            static_congr: normalize_crt_state(static_congr),
             false_guards: VecDeque::new(),
             deque_l: VecDeque::new(),
             deque_u: VecDeque::new(),
@@ -1436,12 +1457,8 @@ impl LiaHellyDeque {
         while self.false_guards.front().is_some_and(|t| t.lt_rat(&cutoff)) {
             self.false_guards.pop_front();
         }
-        while self.deque_l.front().is_some_and(|(t, _)| t.lt_rat(&cutoff)) {
-            self.deque_l.pop_front();
-        }
-        while self.deque_u.front().is_some_and(|(t, _)| t.lt_rat(&cutoff)) {
-            self.deque_u.pop_front();
-        }
+        expire_pairs_before(&mut self.deque_l, &cutoff);
+        expire_pairs_before(&mut self.deque_u, &cutoff);
         self.congr_swag.expire(&cutoff);
         while self.excl_queue.front().is_some_and(|(t, _)| t.lt_rat(&cutoff)) {
             if let Some((_, x)) = self.excl_queue.pop_front() {
@@ -1459,31 +1476,20 @@ impl LiaHellyDeque {
             self.false_guards.push_back(c.ts.clone());
         }
         if let Some(lb) = &c.opt_lower {
-            while self.deque_l.back().is_some_and(|(_, prev)| prev.le_int(lb)) {
-                self.deque_l.pop_back();
-            }
-            self.deque_l.push_back((c.ts.clone(), lb.clone()));
+            push_monotone_bound(&mut self.deque_l, &c.ts, lb, |prev, cur| prev.le_int(cur));
         }
         if let Some(ub) = &c.opt_upper {
-            while self.deque_u.back().is_some_and(|(_, prev)| ub.le_int(prev)) {
-                self.deque_u.pop_back();
-            }
-            self.deque_u.push_back((c.ts.clone(), ub.clone()));
+            push_monotone_bound(&mut self.deque_u, &c.ts, ub, |prev, cur| cur.le_int(prev));
         }
-        let congr_to_push = match extra_congr {
-            Some(cs) => Some(match cs {
-                CrtState::Any => CrtState::Any,
-                CrtState::Inconsistent => CrtState::Inconsistent,
-                CrtState::Mod { modulus, rem } => CrtState::from_mod(&modulus, &rem),
-            }),
-            None => c.opt_congr.as_ref().map(|(m, r)| {
+        let congr_to_push = extra_congr.map(normalize_crt_state).or_else(|| {
+            c.opt_congr.as_ref().map(|(m, r)| {
                 if *m == 0 {
                     CrtState::Inconsistent
                 } else {
                     CrtState::from_mod(&ExactInt::from_usize(*m), r)
                 }
-            }),
-        };
+            })
+        });
         if let Some(cs) = congr_to_push {
             self.congr_swag.push(c.ts.clone(), cs);
         }
@@ -1545,12 +1551,8 @@ impl OnlineStepMonitor<LiaHellyContribution> for LiaHellyDeque {
     }
 
     fn active_len(&self) -> usize {
-        self.false_guards
-            .len()
-            .max(self.deque_l.len())
-            .max(self.deque_u.len())
-            .max(self.congr_swag.len())
-            .max(self.excl_queue.len())
+        let (a, b, c, d, e) = self.queue_lens();
+        a.max(b).max(c).max(d).max(e)
     }
 }
 

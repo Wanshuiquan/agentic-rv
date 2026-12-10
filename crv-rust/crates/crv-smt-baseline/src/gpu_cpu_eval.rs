@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
+use crv_bench::claim3::{AggregatedCudaSamples, ProfiledCudaSample, measure_cuda_profiled};
 use crv_bench::generators::{SkewKind, SplitMix64, try_gen_partitioned_trace};
 use crv_bench::provenance::{
     collect_csv_provenance_comment, compute_timing_stats, discover_workspace_root,
@@ -9,9 +10,11 @@ use crv_bench::provenance::{
 };
 use crv_core::rqc::{LowerBound, UpperBound};
 use crv_core::{ExactRat, Interval, RightBound};
+#[cfg(test)]
+use crv_cuda::CudaPhaseTimings;
 use crv_cuda::{
-    AdaptiveDispatcher, CpuSimBackend, CudaPhaseTimings, ExecutionTarget, GpuBoundsMode,
-    GpuTemporalBackend, HellyEventInput, HellyWindowQuery, eval_helly_queries_exact,
+    AdaptiveDispatcher, CpuSimBackend, ExecutionTarget, GpuBoundsMode, GpuTemporalBackend,
+    HellyEventInput, HellyWindowQuery, eval_helly_queries_exact,
 };
 use crv_cuda_ffi::{CudaHardwareBackend, cuda_device_name, cuda_hardware_available};
 use crv_parallel::{
@@ -29,53 +32,63 @@ fn usize_to_exact_rat(v: usize) -> ExactRat {
     }
 }
 
-fn read_cpu_model() -> String {
-    read_host_cpu_model()
+fn meps(n: usize, ms: f64) -> f64 {
+    if ms > 0.0 {
+        (n as f64) / (ms * 1000.0)
+    } else {
+        0.0
+    }
 }
 
-fn measure_all_runs_ms<F>(
+fn format_gpu_device(target: ExecutionTarget) -> String {
+    match target {
+        ExecutionTarget::CudaHardware => {
+            cuda_device_name().unwrap_or_else(|| "CudaHardware".to_string())
+        }
+        ExecutionTarget::CpuSim => "none (CpuSimBackend)".to_string(),
+        ExecutionTarget::CpuFallback(reason) => format!("cpu-fallback ({reason:?})"),
+    }
+}
+
+fn count_verdict_mismatches(candidate: &[bool], reference: &[bool]) -> Result<usize, String> {
+    if candidate.len() != reference.len() {
+        return Err(format!(
+            "verdict vector length mismatch: got {}, expected {}",
+            candidate.len(),
+            reference.len()
+        ));
+    }
+    Ok(candidate
+        .iter()
+        .zip(reference.iter())
+        .filter(|(a, b)| a != b)
+        .count())
+}
+
+fn measure_verified_runs_ms<F>(
     warmup: usize,
     timed: usize,
+    reference: &[bool],
     mut f: F,
-) -> Result<(Vec<Vec<bool>>, f64), String>
+) -> Result<(usize, f64), String>
 where
     F: FnMut() -> Result<Vec<bool>, String>,
 {
     if timed == 0 {
-        return Err("measure_all_runs_ms requires timed > 0".to_string());
+        return Err("measure_verified_runs_ms requires timed > 0".to_string());
     }
-    let mut runs = Vec::with_capacity(warmup + timed);
+    let mut mismatches = 0usize;
     for _ in 0..warmup {
-        runs.push(f()?);
+        mismatches += count_verdict_mismatches(&f()?, reference)?;
     }
     let mut samples = Vec::with_capacity(timed);
     for _ in 0..timed {
         let t0 = Instant::now();
         let res = f()?;
         samples.push(t0.elapsed().as_nanos());
-        runs.push(res);
+        mismatches += count_verdict_mismatches(&res, reference)?;
     }
-    let stats = compute_timing_stats(warmup, &samples);
-    Ok((runs, stats.median_ms))
-}
-
-fn count_runs_mismatches(runs: &[Vec<bool>], reference: &[bool]) -> Result<usize, String> {
-    let mut mismatches = 0usize;
-    for (run_idx, run) in runs.iter().enumerate() {
-        if run.len() != reference.len() {
-            return Err(format!(
-                "verdict vector length mismatch on run {run_idx}: got {}, expected {}",
-                run.len(),
-                reference.len()
-            ));
-        }
-        for (a, b) in run.iter().zip(reference.iter()) {
-            if a != b {
-                mismatches += 1;
-            }
-        }
-    }
-    Ok(mismatches)
+    Ok((mismatches, compute_timing_stats(warmup, &samples).median_ms))
 }
 
 // ============================================================================
@@ -248,16 +261,7 @@ struct HellyPhaseMedians {
     stream_warm_ms: f64,
 }
 
-struct GpuHellySample {
-    marshal_ns: u128,
-    ffi_ns: u128,
-    total_ns: u128,
-    target: ExecutionTarget,
-    phase_timings: Option<CudaPhaseTimings>,
-}
-
 struct GpuHellyRun {
-    verdict_runs: Vec<Vec<bool>>,
     marshal_ms: f64,
     ffi_e2e_ms: Option<f64>,
     total_e2e_ms: f64,
@@ -265,6 +269,85 @@ struct GpuHellyRun {
     target: ExecutionTarget,
 }
 
+fn gpu_helly_run_from_agg(agg: AggregatedCudaSamples) -> GpuHellyRun {
+    let ffi_e2e_ms = matches!(agg.rep_target, ExecutionTarget::CudaHardware)
+        .then_some(agg.dispatch_median_ms);
+    let phase_medians = agg.phase_medians.map(|pt| HellyPhaseMedians {
+        h2d_ms: pt.h2d_ms,
+        kernel_ms: pt.kernel_ms,
+        d2h_ms: pt.d2h_ms,
+        stream_warm_ms: pt.h2d_ms + pt.kernel_ms + pt.d2h_ms,
+    });
+    GpuHellyRun {
+        marshal_ms: agg.marshal_median_ms,
+        ffi_e2e_ms,
+        total_e2e_ms: agg.timing.median_ms,
+        phase_medians,
+        target: agg.rep_target,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gpu_helly_verified<B: GpuTemporalBackend + Clone>(
+    backend: &B,
+    reject_fallback: bool,
+    seg_offsets: &[usize],
+    events: &[HellyEventInput],
+    queries: &[HellyWindowQuery],
+    warmup: usize,
+    timed: usize,
+    reference: Option<&[bool]>,
+) -> Result<(GpuHellyRun, usize), String> {
+    let disp = AdaptiveDispatcher::new(backend.clone(), 1);
+    let mut mismatches = 0usize;
+    let mut len_err: Option<String> = None;
+    let (agg, parity_ok) = measure_cuda_profiled(
+        "suite2-gpu",
+        reject_fallback,
+        warmup,
+        timed,
+        || {
+            let (verdicts, prof) =
+                disp.eval_helly_windows_profiled(seg_offsets, events, queries)?;
+            Ok((
+                verdicts,
+                ProfiledCudaSample {
+                    marshal_ns: prof.marshal_ns,
+                    ffi_ns: prof.ffi_ns,
+                    total_ns: prof.total_ns,
+                    target: prof.stats.target,
+                    phase_timings: prof.stats.phase_timings,
+                },
+            ))
+        },
+        |verdicts| {
+            let Some(ref_v) = reference else {
+                return true;
+            };
+            match count_verdict_mismatches(verdicts, ref_v) {
+                Ok(m) => {
+                    mismatches += m;
+                    m == 0
+                }
+                Err(e) => {
+                    if len_err.is_none() {
+                        len_err = Some(e);
+                    }
+                    false
+                }
+            }
+        },
+    )?;
+    if let Some(e) = len_err {
+        return Err(e);
+    }
+    if !parity_ok && mismatches == 0 {
+        mismatches = 1;
+    }
+    Ok((gpu_helly_run_from_agg(agg), mismatches))
+}
+
+#[cfg(test)]
 fn run_gpu_helly<B: GpuTemporalBackend + Clone>(
     backend: &B,
     reject_fallback: bool,
@@ -274,133 +357,17 @@ fn run_gpu_helly<B: GpuTemporalBackend + Clone>(
     warmup: usize,
     timed: usize,
 ) -> Result<GpuHellyRun, String> {
-    if timed == 0 {
-        return Err("run_gpu_helly requires timed > 0".to_string());
-    }
-    let disp = AdaptiveDispatcher::new(backend.clone(), 1);
-    let mut verdict_runs = Vec::with_capacity(warmup + timed);
-
-    for _ in 0..warmup {
-        let (w_verdicts, w_prof) = disp.eval_helly_windows_profiled(seg_offsets, events, queries)?;
-        if reject_fallback && !matches!(w_prof.stats.target, ExecutionTarget::CudaHardware) {
-            return Err(format!(
-                "cuda-hw mode requested for suite2-gpu warmup, but dispatcher ran on {:?}",
-                w_prof.stats.target
-            ));
-        }
-        verdict_runs.push(w_verdicts);
-    }
-
-    let mut samples = Vec::with_capacity(timed);
-    for _ in 0..timed {
-        let (verdicts, prof) = disp.eval_helly_windows_profiled(seg_offsets, events, queries)?;
-        if reject_fallback && !matches!(prof.stats.target, ExecutionTarget::CudaHardware) {
-            return Err(format!(
-                "cuda-hw mode requested for suite2-gpu, but dispatcher fell back to {:?}",
-                prof.stats.target
-            ));
-        }
-        verdict_runs.push(verdicts);
-        samples.push(GpuHellySample {
-            marshal_ns: prof.marshal_ns,
-            ffi_ns: prof.ffi_ns,
-            total_ns: prof.total_ns,
-            target: prof.stats.target,
-            phase_timings: prof.stats.phase_timings,
-        });
-    }
-
-    samples.sort_by_key(|s| s.total_ns);
-    let all_hw_ok = samples
-        .iter()
-        .all(|s| matches!(s.target, ExecutionTarget::CudaHardware));
-    let all_have_phases = all_hw_ok && samples.iter().all(|s| s.phase_timings.is_some());
-
-    let r = samples.len();
-    let (marshal_ms, raw_ffi_ms, total_e2e_ms, rep_target, phase_medians) = if r % 2 == 1 {
-        let s = &samples[r / 2];
-        let pm = if all_have_phases {
-            match s.phase_timings {
-                Some(pt)
-                    if pt.h2d_ms.is_finite()
-                        && pt.kernel_ms.is_finite()
-                        && pt.d2h_ms.is_finite() =>
-                {
-                    Some(HellyPhaseMedians {
-                        h2d_ms: pt.h2d_ms,
-                        kernel_ms: pt.kernel_ms,
-                        d2h_ms: pt.d2h_ms,
-                        stream_warm_ms: pt.h2d_ms + pt.kernel_ms + pt.d2h_ms,
-                    })
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        (
-            (s.marshal_ns as f64) / 1e6,
-            (s.ffi_ns as f64) / 1e6,
-            (s.total_ns as f64) / 1e6,
-            s.target,
-            pm,
-        )
-    } else {
-        let a = &samples[r / 2 - 1];
-        let b = &samples[r / 2];
-        let pm = if all_have_phases {
-            match (a.phase_timings, b.phase_timings) {
-                (Some(pa), Some(pb))
-                    if pa.h2d_ms.is_finite()
-                        && pa.kernel_ms.is_finite()
-                        && pa.d2h_ms.is_finite()
-                        && pb.h2d_ms.is_finite()
-                        && pb.kernel_ms.is_finite()
-                        && pb.d2h_ms.is_finite() =>
-                {
-                    let h2d_ms = 0.5 * (pa.h2d_ms + pb.h2d_ms);
-                    let kernel_ms = 0.5 * (pa.kernel_ms + pb.kernel_ms);
-                    let d2h_ms = 0.5 * (pa.d2h_ms + pb.d2h_ms);
-                    Some(HellyPhaseMedians {
-                        h2d_ms,
-                        kernel_ms,
-                        d2h_ms,
-                        stream_warm_ms: h2d_ms + kernel_ms + d2h_ms,
-                    })
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        (
-            0.5 * ((a.marshal_ns as f64) + (b.marshal_ns as f64)) / 1e6,
-            0.5 * ((a.ffi_ns as f64) + (b.ffi_ns as f64)) / 1e6,
-            0.5 * ((a.total_ns as f64) + (b.total_ns as f64)) / 1e6,
-            b.target,
-            pm,
-        )
-    };
-
-    let target = if all_hw_ok {
-        ExecutionTarget::CudaHardware
-    } else {
-        samples
-            .iter()
-            .find(|s| !matches!(s.target, ExecutionTarget::CudaHardware))
-            .map(|s| s.target)
-            .unwrap_or(rep_target)
-    };
-    let ffi_e2e_ms = if all_hw_ok { Some(raw_ffi_ms) } else { None };
-
-    Ok(GpuHellyRun {
-        verdict_runs,
-        marshal_ms,
-        ffi_e2e_ms,
-        total_e2e_ms,
-        phase_medians,
-        target,
-    })
+    run_gpu_helly_verified(
+        backend,
+        reject_fallback,
+        seg_offsets,
+        events,
+        queries,
+        warmup,
+        timed,
+        None,
+    )
+    .map(|(run, _)| run)
 }
 
 const SUITE2_GPU_CSV_HEADER: &[&str] = &[
@@ -446,21 +413,8 @@ fn format_suite2_gpu_csv_row(
     gpu_run: &GpuHellyRun,
     parity_mismatch: usize,
 ) -> Vec<String> {
-    let gpu_device = match gpu_run.target {
-        ExecutionTarget::CudaHardware => {
-            cuda_device_name().unwrap_or_else(|| "CudaHardware".to_string())
-        }
-        ExecutionTarget::CpuSim => "none (CpuSimBackend)".to_string(),
-        ExecutionTarget::CpuFallback(reason) => format!("cpu-fallback ({reason:?})"),
-    };
+    let gpu_device = format_gpu_device(gpu_run.target);
     let fallback = matches!(gpu_run.target, ExecutionTarget::CpuFallback(_));
-    let meps = |ms: f64| -> f64 {
-        if ms > 0.0 {
-            (n as f64) / (ms * 1000.0)
-        } else {
-            0.0
-        }
-    };
     let fmt_speedup = |num_ms: f64, den_ms: f64| -> String {
         if num_ms.is_finite() && den_ms.is_finite() && den_ms > 0.0 {
             format!("{:.4}", num_ms / den_ms)
@@ -472,7 +426,7 @@ fn format_suite2_gpu_csv_row(
     let (gpu_ffi_str, gpu_ffi_meps_str, sp_ffi_1t, sp_ffi_ray) = match gpu_run.ffi_e2e_ms {
         Some(ms) if ms.is_finite() && ms > 0.0 => (
             format!("{ms:.4}"),
-            format!("{:.4}", meps(ms)),
+            format!("{:.4}", meps(n, ms)),
             fmt_speedup(cpu_1t_ms, ms),
             fmt_speedup(cpu_rayon_ms, ms),
         ),
@@ -494,7 +448,7 @@ fn format_suite2_gpu_csv_row(
         match &gpu_run.phase_medians {
             Some(pm) => {
                 let warm_meps_str = if pm.stream_warm_ms.is_finite() && pm.stream_warm_ms > 0.0 {
-                    format!("{:.4}", meps(pm.stream_warm_ms))
+                    format!("{:.4}", meps(n, pm.stream_warm_ms))
                 } else {
                     "NA".to_string()
                 };
@@ -532,10 +486,10 @@ fn format_suite2_gpu_csv_row(
         gpu_kernel_str,
         gpu_d2h_str,
         gpu_warm_str,
-        format!("{:.4}", meps(cpu_1t_ms)),
-        format!("{:.4}", meps(cpu_rayon_ms)),
+        format!("{:.4}", meps(n, cpu_1t_ms)),
+        format!("{:.4}", meps(n, cpu_rayon_ms)),
         gpu_ffi_meps_str,
-        format!("{:.4}", meps(gpu_run.total_e2e_ms)),
+        format!("{:.4}", meps(n, gpu_run.total_e2e_ms)),
         gpu_warm_meps_str,
         sp_ffi_1t,
         sp_ffi_ray,
@@ -571,18 +525,11 @@ pub fn run_bench_suite2_gpu_with_backend<B: GpuTemporalBackend + Clone>(
         let _ = try_alloc_vec::<HellyEventInput>(n, "Suite2GpuConfig.n")?;
     }
 
-    let cpu_model = read_cpu_model();
-    let gpu_label = match backend.execution_target() {
-        ExecutionTarget::CudaHardware => {
-            cuda_device_name().unwrap_or_else(|| "CudaHardware".to_string())
-        }
-        ExecutionTarget::CpuSim => "none (CpuSimBackend)".to_string(),
-        ExecutionTarget::CpuFallback(r) => format!("cpu-fallback ({r:?})"),
-    };
+    let cpu_model = read_host_cpu_model();
     let prov_comment = collect_csv_provenance_comment(
         &discover_workspace_root(),
         cpu_model.clone(),
-        gpu_label,
+        format_gpu_device(backend.execution_target()),
     )?;
 
     let pool = rayon::ThreadPoolBuilder::new()
@@ -617,7 +564,7 @@ pub fn run_bench_suite2_gpu_with_backend<B: GpuTemporalBackend + Clone>(
                 .collect();
 
             // 1. CPU-1T serial HellyDeque (checking all warmup + timed runs)
-            let (cpu_1t_runs, cpu_1t_ms) = measure_all_runs_ms(warmup, timed, || {
+            let (mm_1t, cpu_1t_ms) = measure_verified_runs_ms(warmup, timed, &ref_verdicts, || {
                 let mut out = try_alloc_vec::<bool>(n, "suite2_gpu.cpu_1t_out")?;
                 for s in 0..k {
                     out.extend(eval_helly_deque_segment(
@@ -631,24 +578,30 @@ pub fn run_bench_suite2_gpu_with_backend<B: GpuTemporalBackend + Clone>(
             })?;
 
             // 2. CPU-Rayon parallel HellyDeque (checking all warmup + timed runs)
-            let (cpu_rayon_runs, cpu_rayon_ms) = measure_all_runs_ms(warmup, timed, || {
-                pool.install(|| {
-                    let per_seg: Vec<Vec<bool>> = (0..k)
-                        .into_par_iter()
-                        .map(|s| {
-                            eval_helly_deque_segment(&events, seg_offsets[s], seg_offsets[s + 1], w)
-                        })
-                        .collect::<Result<Vec<_>, String>>()?;
-                    let mut flat = try_alloc_vec::<bool>(n, "suite2_gpu.cpu_rayon_out")?;
-                    for v in per_seg {
-                        flat.extend(v);
-                    }
-                    Ok(flat)
-                })
-            })?;
+            let (mm_ray, cpu_rayon_ms) =
+                measure_verified_runs_ms(warmup, timed, &ref_verdicts, || {
+                    pool.install(|| {
+                        let per_seg: Vec<Vec<bool>> = (0..k)
+                            .into_par_iter()
+                            .map(|s| {
+                                eval_helly_deque_segment(
+                                    &events,
+                                    seg_offsets[s],
+                                    seg_offsets[s + 1],
+                                    w,
+                                )
+                            })
+                            .collect::<Result<Vec<_>, String>>()?;
+                        let mut flat = try_alloc_vec::<bool>(n, "suite2_gpu.cpu_rayon_out")?;
+                        for v in per_seg {
+                            flat.extend(v);
+                        }
+                        Ok(flat)
+                    })
+                })?;
 
             // 3. GPU Helly Batch (single profiled call per iteration, checking all warmup + timed runs)
-            let gpu_run = run_gpu_helly(
+            let (gpu_run, mm_gpu) = run_gpu_helly_verified(
                 backend,
                 reject_fallback,
                 &seg_offsets,
@@ -656,12 +609,10 @@ pub fn run_bench_suite2_gpu_with_backend<B: GpuTemporalBackend + Clone>(
                 &queries,
                 warmup,
                 timed,
+                Some(&ref_verdicts),
             )?;
 
-            let mut parity_mismatch = 0usize;
-            parity_mismatch += count_runs_mismatches(&cpu_1t_runs, &ref_verdicts)?;
-            parity_mismatch += count_runs_mismatches(&cpu_rayon_runs, &ref_verdicts)?;
-            parity_mismatch += count_runs_mismatches(&gpu_run.verdict_runs, &ref_verdicts)?;
+            let parity_mismatch = mm_1t + mm_ray + mm_gpu;
             total_parity_mismatch += parity_mismatch;
 
             rows.push(format_suite2_gpu_csv_row(
@@ -780,7 +731,7 @@ pub fn run_bench_csr_cpu(cfg: &CsrCpuConfig, out_dir: &Path) -> Result<(), Strin
         let _ = try_alloc_vec::<ExactRat>(n, "CsrCpuConfig.n")?;
     }
 
-    let cpu_model = read_cpu_model();
+    let cpu_model = read_host_cpu_model();
     let prov_comment = collect_csv_provenance_comment(
         &discover_workspace_root(),
         cpu_model.clone(),
@@ -823,82 +774,70 @@ pub fn run_bench_csr_cpu(cfg: &CsrCpuConfig, out_dir: &Path) -> Result<(), Strin
         let ref_verdicts = eval_partitioned_since_ref(&shards, &ptrace, &iv, n)?;
 
         // 1. CPU-1T SinceQueue (in-place O(1) amortized)
-        let (runs_1t_sq, cpu_1t_sq_ms) = measure_all_runs_ms(warmup, timed, || {
-            eval_partitioned_since_ref(&shards, &ptrace, &iv, n)
-        })?;
+        let (mm_1t_sq, cpu_1t_sq_ms) =
+            measure_verified_runs_ms(warmup, timed, &ref_verdicts, || {
+                eval_partitioned_since_ref(&shards, &ptrace, &iv, n)
+            })?;
 
         // 2. CPU-1T MergeRank
-        let (runs_1t_merge, cpu_1t_merge_ms) = measure_all_runs_ms(warmup, timed, || {
-            Ok(pool1
-                .install(|| parallel_partitioned_temporal(&ptrace, &iv, false, ScanMode::MergeRank)))
-        })?;
+        let (mm_1t_merge, cpu_1t_merge_ms) =
+            measure_verified_runs_ms(warmup, timed, &ref_verdicts, || {
+                Ok(pool1
+                    .install(|| parallel_partitioned_temporal(&ptrace, &iv, false, ScanMode::MergeRank)))
+            })?;
 
         // 3. CPU-Rayon SinceQueue (in-place O(1) amortized)
-        let (runs_ray_sq, cpu_rayon_sq_ms) = measure_all_runs_ms(warmup, timed, || {
-            pool_n.install(|| {
-                let shard_res: Vec<(&Vec<usize>, Vec<bool>)> = shards
-                    .par_iter()
-                    .map(|indices| {
-                        let mut sq = SinceQueue::new(iv.clone());
-                        let v: Vec<bool> = indices
-                            .iter()
-                            .map(|&idx| {
-                                sq.step_in_place(
-                                    ptrace.ts[idx].clone(),
-                                    ptrace.theta[idx],
-                                    ptrace.eta[idx],
-                                )
-                            })
-                            .collect();
-                        (indices, v)
-                    })
-                    .collect();
-                let mut out = try_alloc_vec::<bool>(n, "csr_cpu.ray_sq_out")?;
-                out.resize(n, false);
-                for (indices, vals) in shard_res {
-                    for (&idx, v) in indices.iter().zip(vals) {
-                        out[idx] = v;
+        let (mm_ray_sq, cpu_rayon_sq_ms) =
+            measure_verified_runs_ms(warmup, timed, &ref_verdicts, || {
+                pool_n.install(|| {
+                    let shard_res: Vec<(&Vec<usize>, Vec<bool>)> = shards
+                        .par_iter()
+                        .map(|indices| {
+                            let mut sq = SinceQueue::new(iv.clone());
+                            let v: Vec<bool> = indices
+                                .iter()
+                                .map(|&idx| {
+                                    sq.step_in_place(
+                                        ptrace.ts[idx].clone(),
+                                        ptrace.theta[idx],
+                                        ptrace.eta[idx],
+                                    )
+                                })
+                                .collect();
+                            (indices, v)
+                        })
+                        .collect();
+                    let mut out = try_alloc_vec::<bool>(n, "csr_cpu.ray_sq_out")?;
+                    out.resize(n, false);
+                    for (indices, vals) in shard_res {
+                        for (&idx, v) in indices.iter().zip(vals) {
+                            out[idx] = v;
+                        }
                     }
-                }
-                Ok(out)
-            })
-        })?;
+                    Ok(out)
+                })
+            })?;
 
         // 4. CPU-Rayon MergeRank
-        let (runs_ray_merge, cpu_rayon_merge_ms) = measure_all_runs_ms(warmup, timed, || {
-            Ok(pool_n
-                .install(|| parallel_partitioned_temporal(&ptrace, &iv, false, ScanMode::MergeRank)))
-        })?;
+        let (mm_ray_merge, cpu_rayon_merge_ms) =
+            measure_verified_runs_ms(warmup, timed, &ref_verdicts, || {
+                Ok(pool_n
+                    .install(|| parallel_partitioned_temporal(&ptrace, &iv, false, ScanMode::MergeRank)))
+            })?;
 
         // 5. CPU-Rayon BinarySearch (run for n <= 500_000 matching matched_cpu_vs_gpu.csv)
-        let (runs_ray_bs, cpu_rayon_bsearch_ms) = if n <= 500_000 {
-            let (runs, ms) = measure_all_runs_ms(warmup, timed, || {
+        let (mm_ray_bs, cpu_rayon_bsearch_ms) = if n <= 500_000 {
+            measure_verified_runs_ms(warmup, timed, &ref_verdicts, || {
                 Ok(pool_n.install(|| {
                     parallel_partitioned_temporal(&ptrace, &iv, false, ScanMode::BinarySearch)
                 }))
-            })?;
-            (Some(runs), ms)
+            })?
         } else {
-            (None, -1.0)
+            (0, -1.0)
         };
 
-        let mut mismatches = 0usize;
-        mismatches += count_runs_mismatches(&runs_1t_sq, &ref_verdicts)?;
-        mismatches += count_runs_mismatches(&runs_1t_merge, &ref_verdicts)?;
-        mismatches += count_runs_mismatches(&runs_ray_sq, &ref_verdicts)?;
-        mismatches += count_runs_mismatches(&runs_ray_merge, &ref_verdicts)?;
-        if let Some(ref bs_runs) = runs_ray_bs {
-            mismatches += count_runs_mismatches(bs_runs, &ref_verdicts)?;
-        }
+        let mismatches = mm_1t_sq + mm_1t_merge + mm_ray_sq + mm_ray_merge + mm_ray_bs;
         total_mismatches += mismatches;
-
-        let meps = |ms: f64| -> f64 {
-            if ms > 0.0 {
-                (n as f64) / (ms * 1000.0)
-            } else {
-                0.0
-            }
-        };
 
         rows.push(vec![
             n.to_string(),
@@ -910,9 +849,9 @@ pub fn run_bench_csr_cpu(cfg: &CsrCpuConfig, out_dir: &Path) -> Result<(), Strin
             format!("{cpu_rayon_sq_ms:.4}"),
             format!("{cpu_rayon_merge_ms:.4}"),
             format!("{cpu_rayon_bsearch_ms:.4}"),
-            format!("{:.4}", meps(cpu_1t_sq_ms)),
-            format!("{:.4}", meps(cpu_rayon_sq_ms)),
-            format!("{:.4}", meps(cpu_rayon_merge_ms)),
+            format!("{:.4}", meps(n, cpu_1t_sq_ms)),
+            format!("{:.4}", meps(n, cpu_rayon_sq_ms)),
+            format!("{:.4}", meps(n, cpu_rayon_merge_ms)),
             mismatches.to_string(),
         ]);
     }

@@ -80,11 +80,15 @@ pub fn prefix_max_scan(codes: &[usize]) -> (res: Vec<usize>)
 
 const PAR_THRESHOLD: usize = 256;
 
+/// Binary-tree Blelloch up-sweep/down-sweep parallel inclusive prefix-max scan
+/// (`O(n)` total work and `O(log n)` Fork-Join DAG span in pure safe Rust;
+/// `Box<ScanTree>` nodes are consumed by value and dropped in parallel during `down_sweep_scan_tree`).
 fn scan_max_par_alloc(codes: &[usize]) -> Vec<usize> {
     let n = codes.len();
     let mut out = Vec::with_capacity(n);
     (0..n).into_par_iter().map(|_| 0usize).collect_into_vec(&mut out);
-    scan_max_par(codes, &mut out, 0);
+    let tree = build_scan_tree_with(codes, &|| ());
+    down_sweep_scan_tree(tree, codes, &mut out, 0);
     out
 }
 
@@ -363,18 +367,6 @@ fn down_sweep_scan_tree<T: Send>(
             );
         }
     }
-}
-
-/// Binary-tree Blelloch up-sweep/down-sweep parallel inclusive prefix-max scan
-/// (`O(n)` total work and `O(log n)` Fork-Join DAG span in pure safe Rust;
-/// `Box<ScanTree>` nodes are consumed by value and dropped in parallel during `down_sweep_scan_tree`).
-fn scan_max_par(codes: &[usize], out: &mut [usize], incoming: usize) {
-    if codes.len() <= PAR_THRESHOLD {
-        scan_leaf_seq(codes, out, incoming);
-        return;
-    }
-    let tree = build_scan_tree_with(codes, &|| ());
-    down_sweep_scan_tree(tree, codes, out, incoming);
 }
 
 #[cfg(test)]

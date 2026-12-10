@@ -1403,52 +1403,16 @@ impl AlgebraicRoot {
         if !self.is_wf() || !other.is_wf() {
             return None;
         }
-        match (self, other) {
-            (AlgebraicRoot::Exact(a), AlgebraicRoot::Exact(b)) => {
-                Some(AlgebraicRoot::Exact(a.midpoint(b)))
-            }
-            (AlgebraicRoot::Exact(a), AlgebraicRoot::Isolated(iso))
-            | (AlgebraicRoot::Isolated(iso), AlgebraicRoot::Exact(a)) => {
-                let two = ExactRat::from_i64(2);
-                let shifted = iso
-                    .sqfree
-                    .compose_linear(&two, &a.neg())
-                    .normalize_positive_scale();
-                Some(AlgebraicRoot::Isolated(IsolatedRoot::from_validated(
-                    shifted,
-                    a.midpoint(&iso.lo),
-                    a.midpoint(&iso.hi),
-                )))
-            }
+        let (mut c1, mut c2, r_sf, chain) = match (self, other) {
             (AlgebraicRoot::Isolated(iso1), AlgebraicRoot::Isolated(iso2)) => {
                 let r_sf = composed_avg_poly(&iso1.sqfree, &iso2.sqfree)?.square_free_part();
                 let chain = r_sf.sturm_chain();
-                let mut c1 = self.clone();
-                let mut c2 = other.clone();
-                loop {
-                    match (&c1, &c2) {
-                        (AlgebraicRoot::Exact(_), _) | (_, AlgebraicRoot::Exact(_)) => break,
-                        (AlgebraicRoot::Isolated(ci1), AlgebraicRoot::Isolated(ci2)) => {
-                            let mid_lo = ci1.lo.midpoint(&ci2.lo);
-                            let mid_hi = ci1.hi.midpoint(&ci2.hi);
-                            let sl = Sign3::try_from_rat(&r_sf.eval_rat(&mid_lo))?;
-                            let sh = Sign3::try_from_rat(&r_sf.eval_rat(&mid_hi))?;
-                            if sl != Sign3::Zero
-                                && sh != Sign3::Zero
-                                && sturm_count_nonroot(&chain, &mid_lo, &mid_hi)? == 1
-                            {
-                                return Some(AlgebraicRoot::Isolated(IsolatedRoot::from_validated(
-                                    r_sf, mid_lo, mid_hi,
-                                )));
-                            }
-                        }
-                    }
-                    c1.refine_step();
-                    c2.refine_step();
-                }
-                match (&c1, &c2) {
+                (self.clone(), other.clone(), r_sf, chain)
+            }
+            _ => {
+                return Some(match (self, other) {
                     (AlgebraicRoot::Exact(a), AlgebraicRoot::Exact(b)) => {
-                        Some(AlgebraicRoot::Exact(a.midpoint(b)))
+                        AlgebraicRoot::Exact(a.midpoint(b))
                     }
                     (AlgebraicRoot::Exact(a), AlgebraicRoot::Isolated(iso))
                     | (AlgebraicRoot::Isolated(iso), AlgebraicRoot::Exact(a)) => {
@@ -1457,13 +1421,49 @@ impl AlgebraicRoot {
                             .sqfree
                             .compose_linear(&two, &a.neg())
                             .normalize_positive_scale();
-                        Some(AlgebraicRoot::Isolated(IsolatedRoot::from_validated(
+                        AlgebraicRoot::Isolated(IsolatedRoot::from_validated(
                             shifted,
                             a.midpoint(&iso.lo),
                             a.midpoint(&iso.hi),
-                        )))
+                        ))
                     }
                     (AlgebraicRoot::Isolated(_), AlgebraicRoot::Isolated(_)) => unreachable!(),
+                });
+            }
+        };
+        loop {
+            match (&c1, &c2) {
+                (AlgebraicRoot::Isolated(ci1), AlgebraicRoot::Isolated(ci2)) => {
+                    let mid_lo = ci1.lo.midpoint(&ci2.lo);
+                    let mid_hi = ci1.hi.midpoint(&ci2.hi);
+                    let sl = Sign3::try_from_rat(&r_sf.eval_rat(&mid_lo))?;
+                    let sh = Sign3::try_from_rat(&r_sf.eval_rat(&mid_hi))?;
+                    if sl != Sign3::Zero
+                        && sh != Sign3::Zero
+                        && sturm_count_nonroot(&chain, &mid_lo, &mid_hi)? == 1
+                    {
+                        return Some(AlgebraicRoot::Isolated(IsolatedRoot::from_validated(
+                            r_sf, mid_lo, mid_hi,
+                        )));
+                    }
+                    c1.refine_step();
+                    c2.refine_step();
+                }
+                (AlgebraicRoot::Exact(a), AlgebraicRoot::Exact(b)) => {
+                    return Some(AlgebraicRoot::Exact(a.midpoint(b)));
+                }
+                (AlgebraicRoot::Exact(a), AlgebraicRoot::Isolated(iso))
+                | (AlgebraicRoot::Isolated(iso), AlgebraicRoot::Exact(a)) => {
+                    let two = ExactRat::from_i64(2);
+                    let shifted = iso
+                        .sqfree
+                        .compose_linear(&two, &a.neg())
+                        .normalize_positive_scale();
+                    return Some(AlgebraicRoot::Isolated(IsolatedRoot::from_validated(
+                        shifted,
+                        a.midpoint(&iso.lo),
+                        a.midpoint(&iso.hi),
+                    )));
                 }
             }
         }
@@ -1655,15 +1655,12 @@ fn separate_sorted_roots(roots: &mut [AlgebraicRoot]) {
 /// Returns `None` if `!p.is_wf()` or the resulting root is not well-formed.
 pub fn default_jth_root(p: &UniPolyRat, j_zero_based: usize) -> Option<AlgebraicRoot> {
     let roots = try_isolate_ordered_real_roots(p)?;
-    let res = roots
-        .into_iter()
-        .nth(j_zero_based)
-        .unwrap_or_else(|| AlgebraicRoot::Exact(ExactRat::zero()));
-    if res.is_wf() {
-        Some(res)
-    } else {
-        None
-    }
+    Some(
+        roots
+            .into_iter()
+            .nth(j_zero_based)
+            .unwrap_or_else(|| AlgebraicRoot::Exact(ExactRat::zero())),
+    )
 }
 
 /// Checked variant of [`default_jth_root`], returning `None` if `!p.is_wf()`.
@@ -1680,178 +1677,17 @@ pub enum BoolNRA {
     Disj(Box<BoolNRA>, Box<BoolNRA>),
 }
 
-impl Drop for BoolNRA {
-    fn drop(&mut self) {
-        #[inline]
-        fn is_leaf(n: &BoolNRA) -> bool {
-            matches!(n, BoolNRA::Guard(_) | BoolNRA::Atom { .. })
-        }
-        #[inline]
-        fn all_children_leaves(n: &BoolNRA) -> bool {
-            match n {
-                BoolNRA::Guard(_) | BoolNRA::Atom { .. } => true,
-                BoolNRA::Neg(p) => is_leaf(p),
-                BoolNRA::Conj(p, q) | BoolNRA::Disj(p, q) => is_leaf(p) && is_leaf(q),
-            }
-        }
-        #[inline]
-        fn drain(n: &mut BoolNRA, stack: &mut Vec<BoolNRA>) {
-            match n {
-                BoolNRA::Guard(_) | BoolNRA::Atom { .. } => {}
-                BoolNRA::Neg(p) => {
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), BoolNRA::Guard(false)));
-                    }
-                }
-                BoolNRA::Conj(p, q) | BoolNRA::Disj(p, q) => {
-                    if !is_leaf(q) {
-                        stack.push(std::mem::replace(q.as_mut(), BoolNRA::Guard(false)));
-                    }
-                    if !is_leaf(p) {
-                        stack.push(std::mem::replace(p.as_mut(), BoolNRA::Guard(false)));
-                    }
-                }
-            }
-        }
-        if all_children_leaves(self) {
-            return;
-        }
-        let mut stack: Vec<BoolNRA> = Vec::new();
-        drain(self, &mut stack);
-        while let Some(mut node) = stack.pop() {
-            drain(&mut node, &mut stack);
-        }
-    }
+impl_iter_ast! {
+    ty: BoolNRA,
+    eq: true,
+    dummy: BoolNRA::Guard(false),
+    leaves_tuple: [Guard],
+    leaves_struct: [Atom { poly, op }],
+    unary: [Neg],
+    unary_scalar: [],
+    binary: [Conj, Disj],
+    binary_scalar: [],
 }
-
-impl core::fmt::Debug for BoolNRA {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        enum Tok<'a> {
-            Enter(&'a BoolNRA),
-            Str(&'static str),
-        }
-        let mut stack = vec![Tok::Enter(self)];
-        while let Some(tok) = stack.pop() {
-            match tok {
-                Tok::Str(s) => f.write_str(s)?,
-                Tok::Enter(node) => match node {
-                    BoolNRA::Guard(b) => f.debug_tuple("Guard").field(b).finish()?,
-                    BoolNRA::Atom { poly, op } => f
-                        .debug_struct("Atom")
-                        .field("poly", poly)
-                        .field("op", op)
-                        .finish()?,
-                    BoolNRA::Neg(p) => {
-                        f.write_str("Neg(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(p));
-                    }
-                    BoolNRA::Conj(p, q) => {
-                        f.write_str("Conj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                    BoolNRA::Disj(p, q) => {
-                        f.write_str("Disj(")?;
-                        stack.push(Tok::Str(")"));
-                        stack.push(Tok::Enter(q));
-                        stack.push(Tok::Str(", "));
-                        stack.push(Tok::Enter(p));
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Clone for BoolNRA {
-    fn clone(&self) -> Self {
-        enum Op<'a> {
-            Enter(&'a BoolNRA),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<BoolNRA> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    BoolNRA::Guard(b) => vals.push(BoolNRA::Guard(*b)),
-                    BoolNRA::Atom { poly, op } => vals.push(BoolNRA::Atom {
-                        poly: poly.clone(),
-                        op: *op,
-                    }),
-                    BoolNRA::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    BoolNRA::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    BoolNRA::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let p = vals.pop().unwrap();
-                    vals.push(BoolNRA::Neg(Box::new(p)));
-                }
-                Op::ExitConj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(BoolNRA::Conj(Box::new(p), Box::new(q)));
-                }
-                Op::ExitDisj => {
-                    let q = vals.pop().unwrap();
-                    let p = vals.pop().unwrap();
-                    vals.push(BoolNRA::Disj(Box::new(p), Box::new(q)));
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-}
-
-impl PartialEq for BoolNRA {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((lhs, rhs)) = stack.pop() {
-            match (lhs, rhs) {
-                (BoolNRA::Guard(a), BoolNRA::Guard(b)) => {
-                    if a != b {
-                        return false;
-                    }
-                }
-                (
-                    BoolNRA::Atom { poly: p1, op: o1 },
-                    BoolNRA::Atom { poly: p2, op: o2 },
-                ) => {
-                    if o1 != o2 || p1 != p2 {
-                        return false;
-                    }
-                }
-                (BoolNRA::Neg(p1), BoolNRA::Neg(p2)) => stack.push((p1, p2)),
-                (BoolNRA::Conj(p1, q1), BoolNRA::Conj(p2, q2))
-                | (BoolNRA::Disj(p1, q1), BoolNRA::Disj(p2, q2)) => {
-                    stack.push((q1, q2));
-                    stack.push((p1, p2));
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for BoolNRA {}
 
 impl BoolNRA {
     pub fn is_wf(&self) -> bool {
@@ -2450,29 +2286,29 @@ fn nra_decide_1_sturm(phi: &BoolNRA) -> Option<bool> {
     }
     let polys = dedup_nonconst_norm(&phi.polys_of());
     if polys.is_empty() {
-        return phi.eval_rat(&ExactRat::zero());
+        return Some(phi.eval_rat_wf(&ExactRat::zero()));
     }
     let mut all_roots: Vec<AlgebraicRoot> = Vec::new();
     for p in &polys {
         all_roots.extend(try_isolate_ordered_real_roots(p)?);
     }
     if all_roots.is_empty() {
-        return phi.eval_rat(&ExactRat::zero());
+        return Some(phi.eval_rat_wf(&ExactRat::zero()));
     }
     all_roots.sort_by(AlgebraicRoot::cmp_roots);
     all_roots.dedup_by(|a, b| a.cmp_roots(b) == Ordering::Equal);
     separate_sorted_roots(&mut all_roots);
 
-    if phi.eval_rat(&all_roots[0].lower_bound_rat().sub(&ExactRat::one()))? {
+    if phi.eval_rat_wf(&all_roots[0].lower_bound_rat().sub(&ExactRat::one())) {
         return Some(true);
     }
     for win in all_roots.windows(2) {
         let mid = win[0].upper_bound_rat().midpoint(win[1].lower_bound_rat());
-        if phi.eval_rat(&mid)? {
+        if phi.eval_rat_wf(&mid) {
             return Some(true);
         }
     }
-    if phi.eval_rat(&all_roots.last()?.upper_bound_rat().add(&ExactRat::one()))? {
+    if phi.eval_rat_wf(&all_roots.last()?.upper_bound_rat().add(&ExactRat::one())) {
         return Some(true);
     }
     for r in &all_roots {

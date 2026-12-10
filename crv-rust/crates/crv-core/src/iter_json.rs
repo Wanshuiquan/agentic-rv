@@ -232,6 +232,50 @@ impl fmt::Debug for IterJsonValue {
     }
 }
 
+fn check_unique_keys(
+    entries: &[(String, IterJsonValue)],
+    ctx: &str,
+) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    for (k, _) in entries {
+        if !seen.insert(k.as_str()) {
+            return Err(format_duplicate_field_error(ctx, k));
+        }
+    }
+    Ok(())
+}
+
+pub fn write_escaped_str(w: &mut impl std::io::Write, s: &str) -> std::io::Result<()> {
+    w.write_all(b"\"")?;
+    let bytes = s.as_bytes();
+    let mut chunk_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            if chunk_start < i {
+                w.write_all(&bytes[chunk_start..i])?;
+            }
+            match b {
+                b'"' => w.write_all(b"\\\"")?,
+                b'\\' => w.write_all(b"\\\\")?,
+                0x08 => w.write_all(b"\\b")?,
+                0x0c => w.write_all(b"\\f")?,
+                b'\n' => w.write_all(b"\\n")?,
+                b'\r' => w.write_all(b"\\r")?,
+                b'\t' => w.write_all(b"\\t")?,
+                other => write!(w, "\\u{:04x}", other)?,
+            }
+            chunk_start = i + 1;
+        }
+        i += 1;
+    }
+    if chunk_start < bytes.len() {
+        w.write_all(&bytes[chunk_start..])?;
+    }
+    w.write_all(b"\"")
+}
+
 impl IterJsonValue {
     /// Parse an RFC 8259 JSON document iteratively with no recursion depth limit.
     pub fn parse(input: &str) -> Result<Self, IterJsonError> {
@@ -301,12 +345,7 @@ impl IterJsonValue {
         let entries = self
             .as_object()
             .ok_or_else(|| format!("{ctx}: expected JSON object"))?;
-        let mut seen = std::collections::HashSet::with_capacity(entries.len());
-        for (k, _) in entries {
-            if !seen.insert(k.as_str()) {
-                return Err(format_duplicate_field_error(ctx, k));
-            }
-        }
+        check_unique_keys(entries, ctx)?;
         Ok(entries)
     }
 
@@ -322,12 +361,7 @@ impl IterJsonValue {
                     }
                 }
                 IterJsonValue::Object(entries) => {
-                    let mut seen = std::collections::HashSet::with_capacity(entries.len());
-                    for (k, _) in entries {
-                        if !seen.insert(k.as_str()) {
-                            return Err(format_duplicate_field_error(ctx, k));
-                        }
-                    }
+                    check_unique_keys(entries, ctx)?;
                     for (_, val) in entries.iter().rev() {
                         stack.push(val);
                     }
@@ -352,37 +386,6 @@ impl IterJsonValue {
 
     /// Iteratively serialize `self` as compact RFC 8259 JSON into `w` with no recursion limit.
     pub fn write_json(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        fn write_escaped_str(w: &mut impl std::io::Write, s: &str) -> std::io::Result<()> {
-            w.write_all(b"\"")?;
-            let bytes = s.as_bytes();
-            let mut chunk_start = 0;
-            let mut i = 0;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b == b'"' || b == b'\\' || b < 0x20 {
-                    if chunk_start < i {
-                        w.write_all(&bytes[chunk_start..i])?;
-                    }
-                    match b {
-                        b'"' => w.write_all(b"\\\"")?,
-                        b'\\' => w.write_all(b"\\\\")?,
-                        0x08 => w.write_all(b"\\b")?,
-                        0x0c => w.write_all(b"\\f")?,
-                        b'\n' => w.write_all(b"\\n")?,
-                        b'\r' => w.write_all(b"\\r")?,
-                        b'\t' => w.write_all(b"\\t")?,
-                        other => write!(w, "\\u{:04x}", other)?,
-                    }
-                    chunk_start = i + 1;
-                }
-                i += 1;
-            }
-            if chunk_start < bytes.len() {
-                w.write_all(&bytes[chunk_start..])?;
-            }
-            w.write_all(b"\"")
-        }
-
         enum Tok<'a> {
             Enter(&'a IterJsonValue),
             Bytes(&'static [u8]),

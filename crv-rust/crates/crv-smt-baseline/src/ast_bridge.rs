@@ -6,12 +6,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crv_bench::z3_oracle::{
-    collect_smtlib_tokens, future_window_index_range, past_window_index_range,
+    EnvSlice, collect_smtlib_tokens, exact_rat_is_wf, future_window_index_range,
+    past_window_index_range, strip_even_negs_core,
 };
 use crv_core::rqc::{LowerBound, UpperBound};
 use crv_core::{
     CmpOp, CoreFormula, ExactInt, ExactRat, IndexedTrace, IntArithAtom, IntFormula,
-    IntIndexedTrace, IntPoly, Interval, Poly, RightBound, Snapshot,
+    IntIndexedTrace, IntPoly, Poly, Snapshot,
 };
 use crv_cuda::HellyEventInput;
 use num_bigint::BigInt;
@@ -195,27 +196,23 @@ pub fn exact_int_to_int(v: &ExactInt) -> Int {
     }
 }
 
-pub fn cmp_op_real(op: CmpOp, lhs: &Real, rhs: &Real) -> Bool {
-    match op {
-        CmpOp::Eq => lhs.eq(rhs),
-        CmpOp::Ne => lhs.eq(rhs).not(),
-        CmpOp::Lt => lhs.lt(rhs),
-        CmpOp::Le => lhs.le(rhs),
-        CmpOp::Gt => lhs.gt(rhs),
-        CmpOp::Ge => lhs.ge(rhs),
-    }
+macro_rules! impl_cmp_op {
+    ($name:ident, $ty:ty) => {
+        pub fn $name(op: CmpOp, lhs: &$ty, rhs: &$ty) -> Bool {
+            match op {
+                CmpOp::Eq => lhs.eq(rhs),
+                CmpOp::Ne => lhs.eq(rhs).not(),
+                CmpOp::Lt => lhs.lt(rhs),
+                CmpOp::Le => lhs.le(rhs),
+                CmpOp::Gt => lhs.gt(rhs),
+                CmpOp::Ge => lhs.ge(rhs),
+            }
+        }
+    };
 }
 
-pub fn cmp_op_int(op: CmpOp, lhs: &Int, rhs: &Int) -> Bool {
-    match op {
-        CmpOp::Eq => lhs.eq(rhs),
-        CmpOp::Ne => lhs.eq(rhs).not(),
-        CmpOp::Lt => lhs.lt(rhs),
-        CmpOp::Le => lhs.le(rhs),
-        CmpOp::Gt => lhs.gt(rhs),
-        CmpOp::Ge => lhs.ge(rhs),
-    }
-}
+impl_cmp_op!(cmp_op_real, Real);
+impl_cmp_op!(cmp_op_int, Int);
 
 pub fn bool_and(items: &[Bool]) -> Bool {
     match items.len() {
@@ -239,54 +236,6 @@ pub fn bool_or(items: &[Bool]) -> Bool {
     }
 }
 
-fn real_add(items: &[Real]) -> Real {
-    match items.len() {
-        0 => Real::from_rational(0, 1),
-        1 => items[0].clone(),
-        _ => Real::add(items),
-    }
-}
-
-fn real_mul(items: &[Real]) -> Real {
-    match items.len() {
-        0 => Real::from_rational(1, 1),
-        1 => items[0].clone(),
-        _ => Real::mul(items),
-    }
-}
-
-fn int_add(items: &[Int]) -> Int {
-    match items.len() {
-        0 => Int::from_i64(0),
-        1 => items[0].clone(),
-        _ => Int::add(items),
-    }
-}
-
-fn int_mul(items: &[Int]) -> Int {
-    match items.len() {
-        0 => Int::from_i64(1),
-        1 => items[0].clone(),
-        _ => Int::mul(items),
-    }
-}
-
-fn exact_rat_is_wf(r: &ExactRat) -> bool {
-    match r {
-        ExactRat::Small { den, .. } => *den > 0,
-        ExactRat::Big(big) => big.den_bigint() > &BigInt::from(0),
-    }
-}
-
-fn interval_is_wf(iv: &Interval) -> bool {
-    exact_rat_is_wf(&iv.left)
-        && match &iv.right {
-            RightBound::Finite(u) => exact_rat_is_wf(u),
-            RightBound::Infinite => true,
-        }
-        && iv.is_well_formed()
-}
-
 fn try_exact_rat_to_real(r: &ExactRat) -> Result<Real, String> {
     if !exact_rat_is_wf(r) {
         return Err("non-well-formed ExactRat".to_string());
@@ -300,314 +249,188 @@ fn try_exact_rat_to_real(r: &ExactRat) -> Result<Real, String> {
     }
 }
 
-enum EnvSlice<'a, T> {
-    Forward(&'a [T]),
-    Reversed(&'a [T]),
-}
-
-impl<T> Clone for EnvSlice<'_, T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for EnvSlice<'_, T> {}
-
-impl<'a, T> EnvSlice<'a, T> {
-    fn len(self) -> usize {
-        match self {
-            EnvSlice::Forward(s) | EnvSlice::Reversed(s) => s.len(),
-        }
-    }
-
-    fn get(self, idx: usize) -> Result<&'a T, String> {
-        let len = self.len();
-        let opt = match self {
-            EnvSlice::Forward(s) => s.get(idx),
-            EnvSlice::Reversed(s) => len.checked_sub(1 + idx).and_then(|pos| s.get(pos)),
-        };
-        opt.ok_or_else(|| format!("de Bruijn variable index {idx} out of bounds for env len {len}"))
-    }
-}
-
-fn validate_poly_with_len(p: &Poly, env_len: usize) -> Result<(), String> {
-    let mut stack = vec![p];
-    while let Some(node) = stack.pop() {
-        match node {
-            Poly::Const(q) => {
-                if !exact_rat_is_wf(q) {
-                    return Err("non-well-formed rational constant in Poly".to_string());
-                }
-            }
-            Poly::Var(v) => {
-                if *v >= env_len {
-                    return Err(format!(
-                        "Poly variable index {v} out of bounds for env len {env_len}"
-                    ));
-                }
-            }
-            Poly::Add(a, b) | Poly::Sub(a, b) | Poly::Mul(a, b) => {
-                stack.push(b);
-                stack.push(a);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_int_poly_with_len(p: &IntPoly, env_len: usize) -> Result<(), String> {
-    let mut stack = vec![p];
-    while let Some(node) = stack.pop() {
-        match node {
-            IntPoly::Const(_) => {}
-            IntPoly::Var(v) => {
-                if *v >= env_len {
-                    return Err(format!(
-                        "IntPoly variable index {v} out of bounds for env len {env_len}"
-                    ));
-                }
-            }
-            IntPoly::Add(a, b) | IntPoly::Sub(a, b) | IntPoly::Mul(a, b) => {
-                stack.push(b);
-                stack.push(a);
-            }
-        }
-    }
-    Ok(())
-}
-
 fn validate_core_formula(f: &CoreFormula, env_len: usize) -> Result<(), String> {
-    let mut stack = vec![(f, env_len)];
-    while let Some((node, cur_len)) = stack.pop() {
-        match node {
-            CoreFormula::Atom(a) => {
-                validate_poly_with_len(&a.lhs, cur_len)?;
-                validate_poly_with_len(&a.rhs, cur_len)?;
-            }
-            CoreFormula::Rel { args, .. } => {
-                for &v in args {
-                    if v >= cur_len {
-                        return Err(format!(
-                            "CoreFormula::Rel variable index {v} out of bounds for env len {cur_len}"
-                        ));
-                    }
-                }
-            }
-            CoreFormula::Tp(v) => {
-                if *v >= cur_len {
-                    return Err(format!(
-                        "CoreFormula::Tp variable index {v} out of bounds for env len {cur_len}"
-                    ));
-                }
-            }
-            CoreFormula::Neg(p) => stack.push((p, cur_len)),
-            CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q) => {
-                stack.push((q, cur_len));
-                stack.push((p, cur_len));
-            }
-            CoreFormula::Prev(iv, p)
-            | CoreFormula::Once(iv, p)
-            | CoreFormula::Next(iv, p)
-            | CoreFormula::Eventually(iv, p) => {
-                if !interval_is_wf(iv) {
-                    return Err("non-well-formed interval in CoreFormula".to_string());
-                }
-                stack.push((p, cur_len));
-            }
-            CoreFormula::Since(iv, p, q) | CoreFormula::Until(iv, p, q) => {
-                if !interval_is_wf(iv) {
-                    return Err("non-well-formed interval in CoreFormula".to_string());
-                }
-                stack.push((q, cur_len));
-                stack.push((p, cur_len));
-            }
-            CoreFormula::ExAdom(p) | CoreFormula::ExR(p) => {
-                stack.push((p, cur_len.saturating_add(1)));
-            }
-        }
+    if !f.all_intervals_well_formed() {
+        return Err("non-well-formed interval in CoreFormula".to_string());
+    }
+    if !f.all_rats_wf() {
+        return Err("non-well-formed rational constant in Poly".to_string());
+    }
+    if f.min_env_len() > env_len {
+        return Err(format!(
+            "CoreFormula variable index out of bounds for env len {env_len}"
+        ));
     }
     Ok(())
 }
 
 fn validate_int_formula(f: &IntFormula, env_len: usize) -> Result<(), String> {
-    let mut stack = vec![(f, env_len)];
-    while let Some((node, cur_len)) = stack.pop() {
-        match node {
-            IntFormula::Atom(IntArithAtom::Cmp { lhs, rhs, .. }) => {
-                validate_int_poly_with_len(lhs, cur_len)?;
-                validate_int_poly_with_len(rhs, cur_len)?;
-            }
-            IntFormula::Atom(IntArithAtom::Congr { expr, modulus, .. }) => {
-                if *modulus == 0 {
-                    return Err("zero modulus in IntArithAtom::Congr".to_string());
-                }
-                validate_int_poly_with_len(expr, cur_len)?;
-            }
-            IntFormula::Rel { args, .. } => {
-                for &v in args {
-                    if v >= cur_len {
-                        return Err(format!(
-                            "IntFormula::Rel variable index {v} out of bounds for env len {cur_len}"
-                        ));
-                    }
-                }
-            }
-            IntFormula::Tp(v) => {
-                if *v >= cur_len {
-                    return Err(format!(
-                        "IntFormula::Tp variable index {v} out of bounds for env len {cur_len}"
-                    ));
-                }
-            }
-            IntFormula::Neg(p) => stack.push((p, cur_len)),
-            IntFormula::Conj(p, q) | IntFormula::Disj(p, q) => {
-                stack.push((q, cur_len));
-                stack.push((p, cur_len));
-            }
-            IntFormula::Prev(iv, p)
-            | IntFormula::Once(iv, p)
-            | IntFormula::Next(iv, p)
-            | IntFormula::Eventually(iv, p) => {
-                if !interval_is_wf(iv) {
-                    return Err("non-well-formed interval in IntFormula".to_string());
-                }
-                stack.push((p, cur_len));
-            }
-            IntFormula::Since(iv, p, q) | IntFormula::Until(iv, p, q) => {
-                if !interval_is_wf(iv) {
-                    return Err("non-well-formed interval in IntFormula".to_string());
-                }
-                stack.push((q, cur_len));
-                stack.push((p, cur_len));
-            }
-            IntFormula::ExAdom(p) | IntFormula::ExZ(p) => {
-                stack.push((p, cur_len.saturating_add(1)));
-            }
-        }
+    if !f.all_moduli_valid() {
+        return Err("zero modulus in IntArithAtom::Congr".to_string());
+    }
+    if !f.all_intervals_well_formed() {
+        return Err("non-well-formed interval in IntFormula".to_string());
+    }
+    if f.min_env_len() > env_len {
+        return Err(format!(
+            "IntFormula variable index out of bounds for env len {env_len}"
+        ));
     }
     Ok(())
 }
 
-pub fn poly_to_real(p: &Poly, env: &[Real]) -> Result<Real, String> {
-    poly_to_real_env(p, EnvSlice::Forward(env))
+enum PolyKind<'a, P, V> {
+    Const(Result<V, String>),
+    Var(usize),
+    Add(&'a P, &'a P),
+    Sub(&'a P, &'a P),
+    Mul(&'a P, &'a P),
 }
 
-fn poly_to_real_env(p: &Poly, env: EnvSlice<'_, Real>) -> Result<Real, String> {
-    validate_poly_with_len(p, env.len())?;
-    enum Op<'a> {
-        Enter(&'a Poly),
-        ExitAdd(usize),
-        ExitMul(usize),
-        ExitSubChain(usize),
+trait Z3Poly: Sized {
+    type Val: Clone;
+    fn validate_len(&self, env_len: usize) -> Result<(), String>;
+    fn kind(&self) -> PolyKind<'_, Self, Self::Val>;
+    fn add_vals(items: &[Self::Val]) -> Self::Val;
+    fn mul_vals(items: &[Self::Val]) -> Self::Val;
+    fn sub_pair(lhs: &Self::Val, rhs: &Self::Val) -> Self::Val;
+    fn neg_val(val: &Self::Val) -> Self::Val;
+    fn empty_err() -> &'static str;
+}
+
+impl Z3Poly for Poly {
+    type Val = Real;
+
+    fn validate_len(&self, env_len: usize) -> Result<(), String> {
+        if !self.all_rats_wf() {
+            return Err("non-well-formed rational constant in Poly".to_string());
+        }
+        if self.min_env_len() > env_len {
+            return Err(format!(
+                "Poly variable index out of bounds for env len {env_len}"
+            ));
+        }
+        Ok(())
     }
-    let mut ops = vec![Op::Enter(p)];
-    let mut vals: Vec<Real> = Vec::new();
-    while let Some(op) = ops.pop() {
-        match op {
-            Op::Enter(node) => match node {
-                Poly::Const(q) => vals.push(try_exact_rat_to_real(q)?),
-                Poly::Var(v) => vals.push(env.get(*v)?.clone()),
-                Poly::Add(_, _) => {
-                    let mut pending = vec![node];
-                    let mut terms = Vec::new();
-                    while let Some(cur) = pending.pop() {
-                        if let Poly::Add(a, b) = cur {
-                            pending.push(b);
-                            pending.push(a);
-                        } else {
-                            terms.push(cur);
-                        }
-                    }
-                    ops.push(Op::ExitAdd(terms.len()));
-                    for t in terms.into_iter().rev() {
-                        ops.push(Op::Enter(t));
-                    }
-                }
-                Poly::Mul(_, _) => {
-                    let mut pending = vec![node];
-                    let mut factors = Vec::new();
-                    while let Some(cur) = pending.pop() {
-                        if let Poly::Mul(a, b) = cur {
-                            pending.push(b);
-                            pending.push(a);
-                        } else {
-                            factors.push(cur);
-                        }
-                    }
-                    ops.push(Op::ExitMul(factors.len()));
-                    for fac in factors.into_iter().rev() {
-                        ops.push(Op::Enter(fac));
-                    }
-                }
-                Poly::Sub(_, _) => {
-                    let mut sub_rhs = Vec::new();
-                    let mut head = node;
-                    while let Poly::Sub(l, r) = head {
-                        sub_rhs.push(r);
-                        head = l;
-                    }
-                    sub_rhs.reverse();
-                    ops.push(Op::ExitSubChain(sub_rhs.len()));
-                    for r in sub_rhs.into_iter().rev() {
-                        ops.push(Op::Enter(r));
-                    }
-                    ops.push(Op::Enter(head));
-                }
-            },
-            Op::ExitAdd(k) => {
-                let start = vals.len() - k;
-                let items = vals.split_off(start);
-                vals.push(real_add(&items));
-            }
-            Op::ExitMul(k) => {
-                let start = vals.len() - k;
-                let items = vals.split_off(start);
-                vals.push(real_mul(&items));
-            }
-            Op::ExitSubChain(sub_len) => {
-                let start = vals.len() - (1 + sub_len);
-                let items = vals.split_off(start);
-                if sub_len == 1 {
-                    vals.push(&items[0] - &items[1]);
-                } else {
-                    let mut sum_terms = Vec::with_capacity(items.len());
-                    sum_terms.push(items[0].clone());
-                    for r in &items[1..] {
-                        sum_terms.push(r.unary_minus());
-                    }
-                    vals.push(real_add(&sum_terms));
-                }
-            }
+
+    fn kind(&self) -> PolyKind<'_, Self, Real> {
+        match self {
+            Poly::Const(q) => PolyKind::Const(try_exact_rat_to_real(q)),
+            Poly::Var(v) => PolyKind::Var(*v),
+            Poly::Add(a, b) => PolyKind::Add(a, b),
+            Poly::Sub(a, b) => PolyKind::Sub(a, b),
+            Poly::Mul(a, b) => PolyKind::Mul(a, b),
         }
     }
-    vals.pop()
-        .ok_or_else(|| "internal error: empty Real polynomial stack".to_string())
+
+    fn add_vals(items: &[Real]) -> Real {
+        match items.len() {
+            0 => Real::from_rational(0, 1),
+            1 => items[0].clone(),
+            _ => Real::add(items),
+        }
+    }
+
+    fn mul_vals(items: &[Real]) -> Real {
+        match items.len() {
+            0 => Real::from_rational(1, 1),
+            1 => items[0].clone(),
+            _ => Real::mul(items),
+        }
+    }
+
+    fn sub_pair(lhs: &Real, rhs: &Real) -> Real {
+        lhs - rhs
+    }
+
+    fn neg_val(val: &Real) -> Real {
+        val.unary_minus()
+    }
+
+    fn empty_err() -> &'static str {
+        "internal error: empty Real polynomial stack"
+    }
+}
+
+impl Z3Poly for IntPoly {
+    type Val = Int;
+
+    fn validate_len(&self, env_len: usize) -> Result<(), String> {
+        if self.min_env_len() > env_len {
+            return Err(format!(
+                "IntPoly variable index out of bounds for env len {env_len}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn kind(&self) -> PolyKind<'_, Self, Int> {
+        match self {
+            IntPoly::Const(c) => PolyKind::Const(Ok(exact_int_to_int(c))),
+            IntPoly::Var(v) => PolyKind::Var(*v),
+            IntPoly::Add(a, b) => PolyKind::Add(a, b),
+            IntPoly::Sub(a, b) => PolyKind::Sub(a, b),
+            IntPoly::Mul(a, b) => PolyKind::Mul(a, b),
+        }
+    }
+
+    fn add_vals(items: &[Int]) -> Int {
+        match items.len() {
+            0 => Int::from_i64(0),
+            1 => items[0].clone(),
+            _ => Int::add(items),
+        }
+    }
+
+    fn mul_vals(items: &[Int]) -> Int {
+        match items.len() {
+            0 => Int::from_i64(1),
+            1 => items[0].clone(),
+            _ => Int::mul(items),
+        }
+    }
+
+    fn sub_pair(lhs: &Int, rhs: &Int) -> Int {
+        lhs - rhs
+    }
+
+    fn neg_val(val: &Int) -> Int {
+        val.unary_minus()
+    }
+
+    fn empty_err() -> &'static str {
+        "internal error: empty Int polynomial stack"
+    }
+}
+
+pub fn poly_to_real(p: &Poly, env: &[Real]) -> Result<Real, String> {
+    poly_to_z3_env(p, EnvSlice::Forward(env))
 }
 
 pub fn int_poly_to_int(p: &IntPoly, env: &[Int]) -> Result<Int, String> {
-    int_poly_to_int_env(p, EnvSlice::Forward(env))
+    poly_to_z3_env(p, EnvSlice::Forward(env))
 }
 
-fn int_poly_to_int_env(p: &IntPoly, env: EnvSlice<'_, Int>) -> Result<Int, String> {
-    validate_int_poly_with_len(p, env.len())?;
-    enum Op<'a> {
-        Enter(&'a IntPoly),
+fn poly_to_z3_env<P: Z3Poly>(p: &P, env: EnvSlice<'_, P::Val>) -> Result<P::Val, String> {
+    p.validate_len(env.len())?;
+    enum Op<'a, P> {
+        Enter(&'a P),
         ExitAdd(usize),
         ExitMul(usize),
         ExitSubChain(usize),
     }
     let mut ops = vec![Op::Enter(p)];
-    let mut vals: Vec<Int> = Vec::new();
+    let mut vals: Vec<P::Val> = Vec::new();
     while let Some(op) = ops.pop() {
         match op {
-            Op::Enter(node) => match node {
-                IntPoly::Const(c) => vals.push(exact_int_to_int(c)),
-                IntPoly::Var(v) => vals.push(env.get(*v)?.clone()),
-                IntPoly::Add(_, _) => {
+            Op::Enter(node) => match node.kind() {
+                PolyKind::Const(res) => vals.push(res?),
+                PolyKind::Var(v) => vals.push(env.get(v)?.clone()),
+                PolyKind::Add(_, _) => {
                     let mut pending = vec![node];
                     let mut terms = Vec::new();
                     while let Some(cur) = pending.pop() {
-                        if let IntPoly::Add(a, b) = cur {
+                        if let PolyKind::Add(a, b) = cur.kind() {
                             pending.push(b);
                             pending.push(a);
                         } else {
@@ -619,11 +442,11 @@ fn int_poly_to_int_env(p: &IntPoly, env: EnvSlice<'_, Int>) -> Result<Int, Strin
                         ops.push(Op::Enter(t));
                     }
                 }
-                IntPoly::Mul(_, _) => {
+                PolyKind::Mul(_, _) => {
                     let mut pending = vec![node];
                     let mut factors = Vec::new();
                     while let Some(cur) = pending.pop() {
-                        if let IntPoly::Mul(a, b) = cur {
+                        if let PolyKind::Mul(a, b) = cur.kind() {
                             pending.push(b);
                             pending.push(a);
                         } else {
@@ -635,10 +458,10 @@ fn int_poly_to_int_env(p: &IntPoly, env: EnvSlice<'_, Int>) -> Result<Int, Strin
                         ops.push(Op::Enter(fac));
                     }
                 }
-                IntPoly::Sub(_, _) => {
+                PolyKind::Sub(_, _) => {
                     let mut sub_rhs = Vec::new();
                     let mut head = node;
-                    while let IntPoly::Sub(l, r) = head {
+                    while let PolyKind::Sub(l, r) = head.kind() {
                         sub_rhs.push(r);
                         head = l;
                     }
@@ -653,31 +476,30 @@ fn int_poly_to_int_env(p: &IntPoly, env: EnvSlice<'_, Int>) -> Result<Int, Strin
             Op::ExitAdd(k) => {
                 let start = vals.len() - k;
                 let items = vals.split_off(start);
-                vals.push(int_add(&items));
+                vals.push(P::add_vals(&items));
             }
             Op::ExitMul(k) => {
                 let start = vals.len() - k;
                 let items = vals.split_off(start);
-                vals.push(int_mul(&items));
+                vals.push(P::mul_vals(&items));
             }
             Op::ExitSubChain(sub_len) => {
                 let start = vals.len() - (1 + sub_len);
                 let items = vals.split_off(start);
                 if sub_len == 1 {
-                    vals.push(&items[0] - &items[1]);
+                    vals.push(P::sub_pair(&items[0], &items[1]));
                 } else {
                     let mut sum_terms = Vec::with_capacity(items.len());
                     sum_terms.push(items[0].clone());
                     for r in &items[1..] {
-                        sum_terms.push(r.unary_minus());
+                        sum_terms.push(P::neg_val(r));
                     }
-                    vals.push(int_add(&sum_terms));
+                    vals.push(P::add_vals(&sum_terms));
                 }
             }
         }
     }
-    vals.pop()
-        .ok_or_else(|| "internal error: empty Int polynomial stack".to_string())
+    vals.pop().ok_or_else(|| P::empty_err().to_string())
 }
 
 pub fn int_atom_to_bool(atom: &IntArithAtom, env: &[Int]) -> Result<Bool, String> {
@@ -688,14 +510,14 @@ fn int_atom_to_bool_env(atom: &IntArithAtom, env: EnvSlice<'_, Int>) -> Result<B
     match atom {
         IntArithAtom::Cmp { op, lhs, rhs } => Ok(cmp_op_int(
             *op,
-            &int_poly_to_int_env(lhs, env)?,
-            &int_poly_to_int_env(rhs, env)?,
+            &poly_to_z3_env(lhs, env)?,
+            &poly_to_z3_env(rhs, env)?,
         )),
         IntArithAtom::Congr { expr, modulus, rem } => {
             if *modulus == 0 {
                 return Err("zero modulus in IntArithAtom::Congr".to_string());
             }
-            let e = int_poly_to_int_env(expr, env)?;
+            let e = poly_to_z3_env(expr, env)?;
             let r = exact_int_to_int(rem);
             let m = Int::from_big_int(&BigInt::from(*modulus));
             Ok((e - r).modulo(&m).eq(&Int::from_i64(0)))
@@ -728,17 +550,6 @@ pub fn helly_event_to_bool(ev: &HellyEventInput, z: &Real) -> Bool {
     bool_and(&conjs)
 }
 
-fn strip_even_negs_core(mut cur: &CoreFormula) -> &CoreFormula {
-    while let CoreFormula::Neg(inner) = cur {
-        if let CoreFormula::Neg(inner2) = inner.as_ref() {
-            cur = inner2;
-        } else {
-            break;
-        }
-    }
-    cur
-}
-
 fn strip_even_negs_int(mut cur: &IntFormula) -> &IntFormula {
     while let IntFormula::Neg(inner) = cur {
         if let IntFormula::Neg(inner2) = inner.as_ref() {
@@ -748,6 +559,27 @@ fn strip_even_negs_int(mut cur: &IntFormula) -> &IntFormula {
         }
     }
     cur
+}
+
+fn prepend_skolems<T: Clone>(skolem_vars: &[T], env_z3: Vec<T>) -> Vec<T> {
+    if skolem_vars.is_empty() {
+        env_z3
+    } else {
+        let mut combined = Vec::with_capacity(skolem_vars.len() + env_z3.len());
+        combined.extend(skolem_vars.iter().rev().cloned());
+        combined.extend(env_z3);
+        combined
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CoreTranslationTarget<'a> {
+    Trace(&'a IndexedTrace),
+    Snapshot {
+        snap: &'a Snapshot,
+        global_idx: usize,
+        adom: &'a [ExactRat],
+    },
 }
 
 /// Translates `(CoreFormula, IndexedTrace, i, env)` directly into an in-process Z3 `Bool` AST,
@@ -760,34 +592,29 @@ pub fn translate_core_formula(
     env: &[Real],
     depth: &mut usize,
 ) -> Result<Bool, String> {
-    let mut avoid = collect_env_avoid_set(env);
-    translate_core_formula_inner(f, trace, i, env, depth, &mut avoid)
-}
-
-fn translate_core_formula_inner(
-    f: &CoreFormula,
-    trace: &IndexedTrace,
-    i: usize,
-    env: &[Real],
-    depth: &mut usize,
-    used: &mut EnvAvoidSet,
-) -> Result<Bool, String> {
     if i >= trace.ts().len() || i >= trace.snapshots().len() || !trace.is_wf() {
         return Err(format!("invalid or out-of-range trace anchor {i} in translate_core_formula"));
     }
     validate_core_formula(f, env.len())?;
-    translate_core_formula_inner_prevalidated(f, trace, i, env, depth, used)
+    let mut avoid = collect_env_avoid_set(env);
+    translate_core_formula_inner_prevalidated(
+        f,
+        CoreTranslationTarget::Trace(trace),
+        i,
+        env,
+        depth,
+        &mut avoid,
+    )
 }
 
 fn translate_core_formula_inner_prevalidated(
     f: &CoreFormula,
-    trace: &IndexedTrace,
+    target: CoreTranslationTarget<'_>,
     i: usize,
     env: &[Real],
     depth: &mut usize,
     used: &mut EnvAvoidSet,
 ) -> Result<Bool, String> {
-
     enum Op<'a> {
         Enter { node: &'a CoreFormula, idx: usize },
         ExitNeg,
@@ -798,6 +625,10 @@ fn translate_core_formula_inner_prevalidated(
         ExitExR(Real),
     }
 
+    let exr_prefix = match target {
+        CoreTranslationTarget::Trace(_) => "z",
+        CoreTranslationTarget::Snapshot { .. } => "zs",
+    };
     let mut env_stack: Vec<Real> = env.iter().rev().cloned().collect();
     let mut ops = vec![Op::Enter { node: f, idx: i }];
     let mut vals: Vec<Bool> = Vec::new();
@@ -843,8 +674,8 @@ fn translate_core_formula_inner_prevalidated(
                 match node {
                     CoreFormula::Neg(_) => unreachable!("stripped above"),
                     CoreFormula::Atom(a) => {
-                        let lhs = poly_to_real_env(&a.lhs, EnvSlice::Reversed(&env_stack))?;
-                        let rhs = poly_to_real_env(&a.rhs, EnvSlice::Reversed(&env_stack))?;
+                        let lhs = poly_to_z3_env(&a.lhs, EnvSlice::Reversed(&env_stack))?;
+                        let rhs = poly_to_z3_env(&a.rhs, EnvSlice::Reversed(&env_stack))?;
                         vals.push(cmp_op_real(a.op, &lhs, &rhs));
                     }
                     CoreFormula::Rel { rel, args } => {
@@ -853,7 +684,12 @@ fn translate_core_formula_inner_prevalidated(
                         for &v in args {
                             arg_vars.push(env_view.get(v)?.clone());
                         }
-                        let tuples = trace.snapshots()[idx].tuples_for(rel);
+                        let tuples = match target {
+                            CoreTranslationTarget::Trace(trace) => {
+                                trace.snapshots()[idx].tuples_for(rel)
+                            }
+                            CoreTranslationTarget::Snapshot { snap, .. } => snap.tuples_for(rel),
+                        };
                         let mut branches = Vec::new();
                         for t in tuples {
                             if t.len() == arg_vars.len() {
@@ -867,116 +703,112 @@ fn translate_core_formula_inner_prevalidated(
                         vals.push(bool_or(&branches));
                     }
                     CoreFormula::Tp(v) => {
-                        let var = EnvSlice::Reversed(&env_stack).get(*v)?.clone();
-                        let global_i = trace.base_idx() + idx;
+                        let var = EnvSlice::Reversed(&env_stack).get(*v)?;
+                        let global_i = match target {
+                            CoreTranslationTarget::Trace(trace) => trace.base_idx() + idx,
+                            CoreTranslationTarget::Snapshot { global_idx, .. } => global_idx,
+                        };
                         let idx_real = Real::from_rational_str(&global_i.to_string(), "1")
                             .ok_or_else(|| "trace index exceeds Z3 rational formatting".to_string())?;
                         vals.push(var.eq(&idx_real));
                     }
-                    CoreFormula::Conj(_, _) => {
+                    CoreFormula::Conj(_, _) | CoreFormula::Disj(_, _) => {
+                        let is_conj = matches!(node, CoreFormula::Conj(_, _));
                         let mut pending = vec![node];
                         let mut leaves = Vec::new();
                         while let Some(cur) = pending.pop() {
                             let stripped = strip_even_negs_core(cur);
-                            if let CoreFormula::Conj(p, q) = stripped {
-                                pending.push(q);
-                                pending.push(p);
-                            } else {
-                                leaves.push(stripped);
-                            }
-                        }
-                        ops.push(Op::ExitAnd(leaves.len()));
-                        for leaf in leaves.into_iter().rev() {
-                            ops.push(Op::Enter { node: leaf, idx });
-                        }
-                    }
-                    CoreFormula::Disj(_, _) => {
-                        let mut pending = vec![node];
-                        let mut leaves = Vec::new();
-                        while let Some(cur) = pending.pop() {
-                            let stripped = strip_even_negs_core(cur);
-                            if let CoreFormula::Disj(p, q) = stripped {
-                                pending.push(q);
-                                pending.push(p);
-                            } else {
-                                leaves.push(stripped);
-                            }
-                        }
-                        ops.push(Op::ExitOr(leaves.len()));
-                        for leaf in leaves.into_iter().rev() {
-                            ops.push(Op::Enter { node: leaf, idx });
-                        }
-                    }
-                    CoreFormula::Prev(iv, p) => {
-                        if idx > 0 && iv.contains(&trace.ts()[idx].sub(&trace.ts()[idx - 1])) {
-                            ops.push(Op::Enter {
-                                node: p,
-                                idx: idx - 1,
-                            });
-                        } else {
-                            vals.push(Bool::from_bool(false));
-                        }
-                    }
-                    CoreFormula::Next(iv, p) => {
-                        if idx + 1 < trace.ts().len()
-                            && iv.contains(&trace.ts()[idx + 1].sub(&trace.ts()[idx]))
-                        {
-                            ops.push(Op::Enter {
-                                node: p,
-                                idx: idx + 1,
-                            });
-                        } else {
-                            vals.push(Bool::from_bool(false));
-                        }
-                    }
-                    CoreFormula::Once(iv, p) => {
-                        let range = past_window_index_range(trace.ts(), idx, iv);
-                        if range.is_empty() {
-                            vals.push(Bool::from_bool(false));
-                        } else {
-                            ops.push(Op::ExitOr(range.len()));
-                            for j in range.rev() {
-                                ops.push(Op::Enter { node: p, idx: j });
-                            }
-                        }
-                    }
-                    CoreFormula::Eventually(iv, p) => {
-                        let range = future_window_index_range(trace.ts(), idx, iv);
-                        if range.is_empty() {
-                            vals.push(Bool::from_bool(false));
-                        } else {
-                            ops.push(Op::ExitOr(range.len()));
-                            for j in range.rev() {
-                                ops.push(Op::Enter { node: p, idx: j });
-                            }
-                        }
-                    }
-                    CoreFormula::Since(iv, p, q) => {
-                        let range = past_window_index_range(trace.ts(), idx, iv);
-                        if range.is_empty() {
-                            vals.push(Bool::from_bool(false));
-                        } else {
-                            ops.push(Op::ExitOr(range.len()));
-                            for j in range.rev() {
-                                let p_count = idx - j;
-                                ops.push(Op::ExitAnd(1 + p_count));
-                                for k in ((j + 1)..=idx).rev() {
-                                    ops.push(Op::Enter { node: p, idx: k });
+                            match (is_conj, stripped) {
+                                (true, CoreFormula::Conj(p, q))
+                                | (false, CoreFormula::Disj(p, q)) => {
+                                    pending.push(q);
+                                    pending.push(p);
                                 }
-                                ops.push(Op::Enter { node: q, idx: j });
+                                _ => leaves.push(stripped),
                             }
                         }
+                        ops.push(if is_conj {
+                            Op::ExitAnd(leaves.len())
+                        } else {
+                            Op::ExitOr(leaves.len())
+                        });
+                        for leaf in leaves.into_iter().rev() {
+                            ops.push(Op::Enter { node: leaf, idx });
+                        }
                     }
-                    CoreFormula::Until(iv, p, q) => {
-                        let range = future_window_index_range(trace.ts(), idx, iv);
+                    CoreFormula::Prev(iv, p) | CoreFormula::Next(iv, p) => {
+                        let CoreTranslationTarget::Trace(trace) = target else {
+                            return Err(
+                                "temporal operator encountered inside snapshot translation"
+                                    .to_string(),
+                            );
+                        };
+                        let is_next = matches!(node, CoreFormula::Next(_, _));
+                        let adj = if is_next {
+                            (idx + 1 < trace.ts().len()).then(|| idx + 1)
+                        } else {
+                            idx.checked_sub(1)
+                        };
+                        let valid = adj.filter(|&j| {
+                            let dt = if is_next {
+                                trace.ts()[j].sub(&trace.ts()[idx])
+                            } else {
+                                trace.ts()[idx].sub(&trace.ts()[j])
+                            };
+                            iv.contains(&dt)
+                        });
+                        if let Some(next_idx) = valid {
+                            ops.push(Op::Enter {
+                                node: p,
+                                idx: next_idx,
+                            });
+                        } else {
+                            vals.push(Bool::from_bool(false));
+                        }
+                    }
+                    CoreFormula::Once(iv, p) | CoreFormula::Eventually(iv, p) => {
+                        let CoreTranslationTarget::Trace(trace) = target else {
+                            return Err(
+                                "temporal operator encountered inside snapshot translation"
+                                    .to_string(),
+                            );
+                        };
+                        let range = if matches!(node, CoreFormula::Once(_, _)) {
+                            past_window_index_range(trace.ts(), idx, iv)
+                        } else {
+                            future_window_index_range(trace.ts(), idx, iv)
+                        };
                         if range.is_empty() {
                             vals.push(Bool::from_bool(false));
                         } else {
                             ops.push(Op::ExitOr(range.len()));
                             for j in range.rev() {
-                                let p_count = j - idx;
-                                ops.push(Op::ExitAnd(1 + p_count));
-                                for k in (idx..j).rev() {
+                                ops.push(Op::Enter { node: p, idx: j });
+                            }
+                        }
+                    }
+                    CoreFormula::Since(iv, p, q) | CoreFormula::Until(iv, p, q) => {
+                        let CoreTranslationTarget::Trace(trace) = target else {
+                            return Err(
+                                "temporal operator encountered inside snapshot translation"
+                                    .to_string(),
+                            );
+                        };
+                        let is_since = matches!(node, CoreFormula::Since(_, _, _));
+                        let range = if is_since {
+                            past_window_index_range(trace.ts(), idx, iv)
+                        } else {
+                            future_window_index_range(trace.ts(), idx, iv)
+                        };
+                        if range.is_empty() {
+                            vals.push(Bool::from_bool(false));
+                        } else {
+                            ops.push(Op::ExitOr(range.len()));
+                            for j in range.rev() {
+                                let (p_start, p_end) =
+                                    if is_since { (j + 1, idx + 1) } else { (idx, j) };
+                                ops.push(Op::ExitAnd(1 + (p_end - p_start)));
+                                for k in (p_start..p_end).rev() {
                                     ops.push(Op::Enter { node: p, idx: k });
                                 }
                                 ops.push(Op::Enter { node: q, idx: j });
@@ -984,7 +816,14 @@ fn translate_core_formula_inner_prevalidated(
                         }
                     }
                     CoreFormula::ExAdom(p) => {
-                        let adom_vals = trace.active_domain_values();
+                        let owned_adom;
+                        let adom_vals = match target {
+                            CoreTranslationTarget::Trace(trace) => {
+                                owned_adom = trace.active_domain_values();
+                                owned_adom.as_slice()
+                            }
+                            CoreTranslationTarget::Snapshot { adom, .. } => adom,
+                        };
                         if adom_vals.is_empty() {
                             vals.push(Bool::from_bool(false));
                         } else {
@@ -998,7 +837,7 @@ fn translate_core_formula_inner_prevalidated(
                         }
                     }
                     CoreFormula::ExR(p) => {
-                        let var = mint_fresh_real("z", used);
+                        let var = mint_fresh_real(exr_prefix, used);
                         *depth = depth.saturating_add(1);
                         ops.push(Op::ExitExR(var.clone()));
                         ops.push(Op::Enter { node: p, idx });
@@ -1013,43 +852,17 @@ fn translate_core_formula_inner_prevalidated(
         .ok_or_else(|| "internal error: empty CoreFormula translation stack".to_string())
 }
 
-fn poly_snapshot_wf(p: &Poly, env_len: usize, _depth: usize) -> bool {
-    validate_poly_with_len(p, env_len).is_ok()
-}
-
-/// Pure structural validation matching `translate_core_snapshot`: iteratively enforces
-/// rational well-formedness, de Bruijn bounds (`idx < env_len`), and rejects nested temporal
-/// operators even when `ExAdom` is instantiated with an empty active domain.
-pub fn validate_core_snapshot_shape(
-    formula: &CoreFormula,
-    env_len: usize,
-    _depth: usize,
-) -> bool {
-    let mut stack = vec![(formula, env_len)];
-    while let Some((node, cur_len)) = stack.pop() {
+fn is_non_temporal_core(f: &CoreFormula) -> bool {
+    let mut stack = vec![f];
+    while let Some(node) = stack.pop() {
         match node {
-            CoreFormula::Atom(a) => {
-                if !poly_snapshot_wf(&a.lhs, cur_len, 0) || !poly_snapshot_wf(&a.rhs, cur_len, 0) {
-                    return false;
-                }
+            CoreFormula::Atom(_) | CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {}
+            CoreFormula::Neg(p) | CoreFormula::ExAdom(p) | CoreFormula::ExR(p) => {
+                stack.push(p);
             }
-            CoreFormula::Rel { args, .. } => {
-                if !args.iter().all(|&v| v < cur_len) {
-                    return false;
-                }
-            }
-            CoreFormula::Tp(v) => {
-                if *v >= cur_len {
-                    return false;
-                }
-            }
-            CoreFormula::Neg(p) => stack.push((p, cur_len)),
             CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q) => {
-                stack.push((q, cur_len));
-                stack.push((p, cur_len));
-            }
-            CoreFormula::ExAdom(p) | CoreFormula::ExR(p) => {
-                stack.push((p, cur_len.saturating_add(1)));
+                stack.push(q);
+                stack.push(p);
             }
             CoreFormula::Prev(_, _)
             | CoreFormula::Once(_, _)
@@ -1060,6 +873,17 @@ pub fn validate_core_snapshot_shape(
         }
     }
     true
+}
+
+/// Pure structural validation matching `translate_core_snapshot`: iteratively enforces
+/// rational well-formedness, de Bruijn bounds (`idx < env_len`), and rejects nested temporal
+/// operators even when `ExAdom` is instantiated with an empty active domain.
+pub fn validate_core_snapshot_shape(
+    formula: &CoreFormula,
+    env_len: usize,
+    _depth: usize,
+) -> bool {
+    formula.all_rats_wf() && formula.min_env_len() <= env_len && is_non_temporal_core(formula)
 }
 
 /// Checked variant of [`translate_core_snapshot`] returning `Result<Bool, String>` with
@@ -1082,7 +906,18 @@ pub fn try_translate_core_snapshot(
         return Err("non-well-formed rational in active domain".to_string());
     }
     let mut avoid = collect_env_avoid_set(env);
-    translate_core_snapshot_inner(f, snap, global_idx, adom, env, depth, &mut avoid)
+    translate_core_formula_inner_prevalidated(
+        f,
+        CoreTranslationTarget::Snapshot {
+            snap,
+            global_idx,
+            adom,
+        },
+        0,
+        env,
+        depth,
+        &mut avoid,
+    )
 }
 
 /// Translates a snapshot-local (non-temporal) `CoreFormula` at a single `Snapshot`.
@@ -1096,170 +931,6 @@ pub fn translate_core_snapshot(
     depth: &mut usize,
 ) -> Option<Bool> {
     try_translate_core_snapshot(f, snap, global_idx, adom, env, depth).ok()
-}
-
-fn translate_core_snapshot_inner(
-    f: &CoreFormula,
-    snap: &Snapshot,
-    global_idx: usize,
-    adom: &[ExactRat],
-    env: &[Real],
-    depth: &mut usize,
-    used: &mut EnvAvoidSet,
-) -> Result<Bool, String> {
-    enum Op<'a> {
-        Enter(&'a CoreFormula),
-        ExitNeg,
-        ExitAnd(usize),
-        ExitOr(usize),
-        PushEnv(Real),
-        ExitPopEnv,
-        ExitExR(Real),
-    }
-
-    let idx_real = Real::from_rational_str(&global_idx.to_string(), "1")
-        .ok_or_else(|| "global index exceeds Z3 rational formatting".to_string())?;
-    let mut env_stack: Vec<Real> = env.iter().rev().cloned().collect();
-    let mut ops = vec![Op::Enter(f)];
-    let mut vals: Vec<Bool> = Vec::new();
-
-    while let Some(op) = ops.pop() {
-        match op {
-            Op::PushEnv(r) => env_stack.push(r),
-            Op::ExitPopEnv => {
-                let _ = env_stack.pop();
-            }
-            Op::ExitNeg => {
-                let v = vals
-                    .pop()
-                    .ok_or_else(|| "internal error: ExitNeg on empty stack".to_string())?;
-                vals.push(v.not());
-            }
-            Op::ExitAnd(k) => {
-                let start = vals.len() - k;
-                let items = vals.split_off(start);
-                vals.push(bool_and(&items));
-            }
-            Op::ExitOr(k) => {
-                let start = vals.len() - k;
-                let items = vals.split_off(start);
-                vals.push(bool_or(&items));
-            }
-            Op::ExitExR(var) => {
-                let _ = env_stack.pop();
-                let inner = vals
-                    .pop()
-                    .ok_or_else(|| "internal error: ExitExR on empty stack".to_string())?;
-                vals.push(exists_const(&[&var], &[], &inner));
-            }
-            Op::Enter(mut node) => {
-                let mut neg_parity = false;
-                while let CoreFormula::Neg(p) = node {
-                    neg_parity = !neg_parity;
-                    node = p;
-                }
-                if neg_parity {
-                    ops.push(Op::ExitNeg);
-                }
-                match node {
-                    CoreFormula::Neg(_) => unreachable!("stripped above"),
-                    CoreFormula::Atom(a) => {
-                        let lhs = poly_to_real_env(&a.lhs, EnvSlice::Reversed(&env_stack))?;
-                        let rhs = poly_to_real_env(&a.rhs, EnvSlice::Reversed(&env_stack))?;
-                        vals.push(cmp_op_real(a.op, &lhs, &rhs));
-                    }
-                    CoreFormula::Rel { rel, args } => {
-                        let env_view = EnvSlice::Reversed(&env_stack);
-                        let mut arg_vars = Vec::with_capacity(args.len());
-                        for &v in args {
-                            arg_vars.push(env_view.get(v)?.clone());
-                        }
-                        let tuples = snap.tuples_for(rel);
-                        let mut branches = Vec::new();
-                        for t in tuples {
-                            if t.len() == arg_vars.len() {
-                                let mut eqs = Vec::with_capacity(arg_vars.len());
-                                for (var, val) in arg_vars.iter().zip(t.iter()) {
-                                    eqs.push(var.eq(&try_exact_rat_to_real(val)?));
-                                }
-                                branches.push(bool_and(&eqs));
-                            }
-                        }
-                        vals.push(bool_or(&branches));
-                    }
-                    CoreFormula::Tp(v) => {
-                        let var = EnvSlice::Reversed(&env_stack).get(*v)?;
-                        vals.push(var.eq(&idx_real));
-                    }
-                    CoreFormula::Conj(_, _) => {
-                        let mut pending = vec![node];
-                        let mut leaves = Vec::new();
-                        while let Some(cur) = pending.pop() {
-                            let stripped = strip_even_negs_core(cur);
-                            if let CoreFormula::Conj(p, q) = stripped {
-                                pending.push(q);
-                                pending.push(p);
-                            } else {
-                                leaves.push(stripped);
-                            }
-                        }
-                        ops.push(Op::ExitAnd(leaves.len()));
-                        for leaf in leaves.into_iter().rev() {
-                            ops.push(Op::Enter(leaf));
-                        }
-                    }
-                    CoreFormula::Disj(_, _) => {
-                        let mut pending = vec![node];
-                        let mut leaves = Vec::new();
-                        while let Some(cur) = pending.pop() {
-                            let stripped = strip_even_negs_core(cur);
-                            if let CoreFormula::Disj(p, q) = stripped {
-                                pending.push(q);
-                                pending.push(p);
-                            } else {
-                                leaves.push(stripped);
-                            }
-                        }
-                        ops.push(Op::ExitOr(leaves.len()));
-                        for leaf in leaves.into_iter().rev() {
-                            ops.push(Op::Enter(leaf));
-                        }
-                    }
-                    CoreFormula::ExAdom(p) => {
-                        if adom.is_empty() {
-                            vals.push(Bool::from_bool(false));
-                        } else {
-                            ops.push(Op::ExitOr(adom.len()));
-                            for v in adom.iter().rev() {
-                                let r = try_exact_rat_to_real(v)?;
-                                ops.push(Op::ExitPopEnv);
-                                ops.push(Op::Enter(p));
-                                ops.push(Op::PushEnv(r));
-                            }
-                        }
-                    }
-                    CoreFormula::ExR(p) => {
-                        let var = mint_fresh_real("zs", used);
-                        *depth = depth.saturating_add(1);
-                        ops.push(Op::ExitExR(var.clone()));
-                        ops.push(Op::Enter(p));
-                        env_stack.push(var);
-                    }
-                    CoreFormula::Prev(_, _)
-                    | CoreFormula::Once(_, _)
-                    | CoreFormula::Since(_, _, _)
-                    | CoreFormula::Next(_, _)
-                    | CoreFormula::Eventually(_, _)
-                    | CoreFormula::Until(_, _, _) => {
-                        return Err("temporal operator encountered inside snapshot translation".to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    vals.pop()
-        .ok_or_else(|| "internal error: empty snapshot translation stack".to_string())
 }
 
 /// Top-level `CoreFormula` -> `(skolem_vars, Bool)` helper.
@@ -1303,16 +974,15 @@ pub(crate) fn core_formula_to_z3_ast_prevalidated(
             cur = inner;
         }
     }
-    let combined_env = if skolem_vars.is_empty() {
-        env_z3
-    } else {
-        let mut combined = Vec::with_capacity(skolem_vars.len() + env_z3.len());
-        combined.extend(skolem_vars.iter().rev().cloned());
-        combined.extend(env_z3);
-        combined
-    };
-    let body =
-        translate_core_formula_inner_prevalidated(cur, trace, i, &combined_env, &mut depth, &mut used)?;
+    let combined_env = prepend_skolems(&skolem_vars, env_z3);
+    let body = translate_core_formula_inner_prevalidated(
+        cur,
+        CoreTranslationTarget::Trace(trace),
+        i,
+        &combined_env,
+        &mut depth,
+        &mut used,
+    )?;
     Ok((skolem_vars, body))
 }
 
@@ -1326,23 +996,12 @@ pub fn translate_int_formula(
     env: &[Int],
     depth: &mut usize,
 ) -> Result<Bool, String> {
-    let mut avoid = collect_env_avoid_set(env);
-    translate_int_formula_inner(f, trace, i, env, depth, &mut avoid)
-}
-
-fn translate_int_formula_inner(
-    f: &IntFormula,
-    trace: &IntIndexedTrace,
-    i: usize,
-    env: &[Int],
-    depth: &mut usize,
-    used: &mut EnvAvoidSet,
-) -> Result<Bool, String> {
     if i >= trace.ts().len() || i >= trace.snapshots().len() || !trace.is_wf() {
         return Err(format!("invalid or out-of-range trace anchor {i} in translate_int_formula"));
     }
     validate_int_formula(f, env.len())?;
-    translate_int_formula_inner_prevalidated(f, trace, i, env, depth, used)
+    let mut avoid = collect_env_avoid_set(env);
+    translate_int_formula_inner_prevalidated(f, trace, i, env, depth, &mut avoid)
 }
 
 fn translate_int_formula_inner_prevalidated(
@@ -1353,7 +1012,6 @@ fn translate_int_formula_inner_prevalidated(
     depth: &mut usize,
     used: &mut EnvAvoidSet,
 ) -> Result<Bool, String> {
-
     enum Op<'a> {
         Enter { node: &'a IntFormula, idx: usize },
         ExitNeg,
@@ -1437,110 +1095,85 @@ fn translate_int_formula_inner_prevalidated(
                         let idx_int = Int::from_big_int(&BigInt::from(global_i));
                         vals.push(var.eq(&idx_int));
                     }
-                    IntFormula::Conj(_, _) => {
+                    IntFormula::Conj(_, _) | IntFormula::Disj(_, _) => {
+                        let is_conj = matches!(node, IntFormula::Conj(_, _));
                         let mut pending = vec![node];
                         let mut leaves = Vec::new();
                         while let Some(cur) = pending.pop() {
                             let stripped = strip_even_negs_int(cur);
-                            if let IntFormula::Conj(p, q) = stripped {
-                                pending.push(q);
-                                pending.push(p);
-                            } else {
-                                leaves.push(stripped);
-                            }
-                        }
-                        ops.push(Op::ExitAnd(leaves.len()));
-                        for leaf in leaves.into_iter().rev() {
-                            ops.push(Op::Enter { node: leaf, idx });
-                        }
-                    }
-                    IntFormula::Disj(_, _) => {
-                        let mut pending = vec![node];
-                        let mut leaves = Vec::new();
-                        while let Some(cur) = pending.pop() {
-                            let stripped = strip_even_negs_int(cur);
-                            if let IntFormula::Disj(p, q) = stripped {
-                                pending.push(q);
-                                pending.push(p);
-                            } else {
-                                leaves.push(stripped);
-                            }
-                        }
-                        ops.push(Op::ExitOr(leaves.len()));
-                        for leaf in leaves.into_iter().rev() {
-                            ops.push(Op::Enter { node: leaf, idx });
-                        }
-                    }
-                    IntFormula::Prev(iv, p) => {
-                        if idx > 0 && iv.contains(&trace.ts()[idx].sub(&trace.ts()[idx - 1])) {
-                            ops.push(Op::Enter {
-                                node: p,
-                                idx: idx - 1,
-                            });
-                        } else {
-                            vals.push(Bool::from_bool(false));
-                        }
-                    }
-                    IntFormula::Next(iv, p) => {
-                        if idx + 1 < trace.ts().len()
-                            && iv.contains(&trace.ts()[idx + 1].sub(&trace.ts()[idx]))
-                        {
-                            ops.push(Op::Enter {
-                                node: p,
-                                idx: idx + 1,
-                            });
-                        } else {
-                            vals.push(Bool::from_bool(false));
-                        }
-                    }
-                    IntFormula::Once(iv, p) => {
-                        let range = past_window_index_range(trace.ts(), idx, iv);
-                        if range.is_empty() {
-                            vals.push(Bool::from_bool(false));
-                        } else {
-                            ops.push(Op::ExitOr(range.len()));
-                            for j in range.rev() {
-                                ops.push(Op::Enter { node: p, idx: j });
-                            }
-                        }
-                    }
-                    IntFormula::Eventually(iv, p) => {
-                        let range = future_window_index_range(trace.ts(), idx, iv);
-                        if range.is_empty() {
-                            vals.push(Bool::from_bool(false));
-                        } else {
-                            ops.push(Op::ExitOr(range.len()));
-                            for j in range.rev() {
-                                ops.push(Op::Enter { node: p, idx: j });
-                            }
-                        }
-                    }
-                    IntFormula::Since(iv, p, q) => {
-                        let range = past_window_index_range(trace.ts(), idx, iv);
-                        if range.is_empty() {
-                            vals.push(Bool::from_bool(false));
-                        } else {
-                            ops.push(Op::ExitOr(range.len()));
-                            for j in range.rev() {
-                                let p_count = idx - j;
-                                ops.push(Op::ExitAnd(1 + p_count));
-                                for k in ((j + 1)..=idx).rev() {
-                                    ops.push(Op::Enter { node: p, idx: k });
+                            match (is_conj, stripped) {
+                                (true, IntFormula::Conj(p, q))
+                                | (false, IntFormula::Disj(p, q)) => {
+                                    pending.push(q);
+                                    pending.push(p);
                                 }
-                                ops.push(Op::Enter { node: q, idx: j });
+                                _ => leaves.push(stripped),
                             }
                         }
+                        ops.push(if is_conj {
+                            Op::ExitAnd(leaves.len())
+                        } else {
+                            Op::ExitOr(leaves.len())
+                        });
+                        for leaf in leaves.into_iter().rev() {
+                            ops.push(Op::Enter { node: leaf, idx });
+                        }
                     }
-                    IntFormula::Until(iv, p, q) => {
-                        let range = future_window_index_range(trace.ts(), idx, iv);
+                    IntFormula::Prev(iv, p) | IntFormula::Next(iv, p) => {
+                        let is_next = matches!(node, IntFormula::Next(_, _));
+                        let adj = if is_next {
+                            (idx + 1 < trace.ts().len()).then(|| idx + 1)
+                        } else {
+                            idx.checked_sub(1)
+                        };
+                        let valid = adj.filter(|&j| {
+                            let dt = if is_next {
+                                trace.ts()[j].sub(&trace.ts()[idx])
+                            } else {
+                                trace.ts()[idx].sub(&trace.ts()[j])
+                            };
+                            iv.contains(&dt)
+                        });
+                        if let Some(next_idx) = valid {
+                            ops.push(Op::Enter {
+                                node: p,
+                                idx: next_idx,
+                            });
+                        } else {
+                            vals.push(Bool::from_bool(false));
+                        }
+                    }
+                    IntFormula::Once(iv, p) | IntFormula::Eventually(iv, p) => {
+                        let range = if matches!(node, IntFormula::Once(_, _)) {
+                            past_window_index_range(trace.ts(), idx, iv)
+                        } else {
+                            future_window_index_range(trace.ts(), idx, iv)
+                        };
                         if range.is_empty() {
                             vals.push(Bool::from_bool(false));
                         } else {
                             ops.push(Op::ExitOr(range.len()));
                             for j in range.rev() {
-                                let p_count = j - idx;
-                                ops.push(Op::ExitAnd(1 + p_count));
-                                for k in (idx..j).rev() {
+                                ops.push(Op::Enter { node: p, idx: j });
+                            }
+                        }
+                    }
+                    IntFormula::Since(iv, p, q) | IntFormula::Until(iv, p, q) => {
+                        let is_since = matches!(node, IntFormula::Since(_, _, _));
+                        let range = if is_since {
+                            past_window_index_range(trace.ts(), idx, iv)
+                        } else {
+                            future_window_index_range(trace.ts(), idx, iv)
+                        };
+                        if range.is_empty() {
+                            vals.push(Bool::from_bool(false));
+                        } else {
+                            ops.push(Op::ExitOr(range.len()));
+                            for j in range.rev() {
+                                let (p_start, p_end) =
+                                    if is_since { (j + 1, idx + 1) } else { (idx, j) };
+                                ops.push(Op::ExitAnd(1 + (p_end - p_start)));
+                                for k in (p_start..p_end).rev() {
                                     ops.push(Op::Enter { node: p, idx: k });
                                 }
                                 ops.push(Op::Enter { node: q, idx: j });
@@ -1611,14 +1244,7 @@ pub(crate) fn int_formula_to_z3_ast_prevalidated(
             cur = inner;
         }
     }
-    let combined_env = if skolem_vars.is_empty() {
-        env_z3
-    } else {
-        let mut combined = Vec::with_capacity(skolem_vars.len() + env_z3.len());
-        combined.extend(skolem_vars.iter().rev().cloned());
-        combined.extend(env_z3);
-        combined
-    };
+    let combined_env = prepend_skolems(&skolem_vars, env_z3);
     let body = translate_int_formula_inner_prevalidated(
         cur,
         trace,

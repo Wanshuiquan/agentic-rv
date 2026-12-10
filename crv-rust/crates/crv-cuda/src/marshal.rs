@@ -39,27 +39,32 @@ pub fn gcd_positive_u128(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
+#[inline]
+fn extract_small_wf(r: &ExactRat) -> Result<(i128, u128), MarshalError> {
+    if !exact_rat_is_wf(r) {
+        return Err(
+            CudaInputError::MalformedRational("rational denominator must be positive").into(),
+        );
+    }
+    match r {
+        ExactRat::Small { num, den } => Ok((*num, *den as u128)),
+        ExactRat::Big(_) => Err(CudaFallbackReason::NonSmallRational.into()),
+    }
+}
+
 pub(crate) fn scale_exact_rat_to_i128(
     r: &ExactRat,
     common_den: u128,
 ) -> Result<i128, MarshalError> {
-    if !exact_rat_is_wf(r) {
-        return Err(CudaInputError::MalformedRational("rational denominator must be positive").into());
-    }
-    let ExactRat::Small { num, den } = r else {
-        return Err(CudaFallbackReason::NonSmallRational.into());
-    };
-    if *den <= 0 {
-        return Err(CudaInputError::MalformedRational("rational denominator must be positive").into());
-    }
-    let factor = common_den / (*den as u128);
+    let (num, den) = extract_small_wf(r)?;
+    let factor = common_den / den;
     let abs_scaled = num
         .unsigned_abs()
         .checked_mul(factor)
         .ok_or(MarshalError::Fallback(
             CudaFallbackReason::ScaledValueOverflow,
         ))?;
-    if *num >= 0 {
+    if num >= 0 {
         i128::try_from(abs_scaled)
             .map_err(|_| MarshalError::Fallback(CudaFallbackReason::ScaledValueOverflow))
     } else if abs_scaled == (i128::MAX as u128) + 1 {
@@ -77,20 +82,7 @@ where
 {
     let mut lcm_den: u128 = 1;
     for r in vals {
-        if !exact_rat_is_wf(r) {
-            return Err(
-                CudaInputError::MalformedRational("rational denominator must be positive").into(),
-            );
-        }
-        let ExactRat::Small { den, .. } = r else {
-            return Err(CudaFallbackReason::NonSmallRational.into());
-        };
-        if *den <= 0 {
-            return Err(
-                CudaInputError::MalformedRational("rational denominator must be positive").into(),
-            );
-        }
-        let d = *den as u128;
+        let (_, d) = extract_small_wf(r)?;
         let g = gcd_positive_u128(lcm_den, d);
         lcm_den = (lcm_den / g)
             .checked_mul(d)
@@ -198,37 +190,53 @@ pub fn validate_partitioned_trace_inputs<'a>(
     Ok(segments)
 }
 
-/// Marshal a validated single monotone trace and interval into exact SoA CSR buffers.
-pub fn marshal_single_trace(
+fn prepare_common_den_and_interval(
+    ts: &[ExactRat],
+    interval: &Interval,
+) -> Result<(u128, IntervalGpu), MarshalError> {
+    let right_opt = match &interval.right {
+        RightBound::Infinite => None,
+        RightBound::Finite(u) => Some(u),
+    };
+    let common_den = compute_common_den(
+        ts.iter()
+            .chain(std::iter::once(&interval.left))
+            .chain(right_opt),
+    )?;
+    let iv_gpu = scale_interval(interval, common_den)?;
+    Ok((common_den, iv_gpu))
+}
+
+fn empty_csr_batch() -> Result<CsrTraceBatch, MarshalError> {
+    Ok(CsrTraceBatch::try_new(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![0],
+        Vec::new(),
+        Vec::new(),
+        0,
+    )?)
+}
+
+#[inline]
+fn pack_flags(theta: bool, eta: bool) -> u8 {
+    (if theta { FLAG_THETA } else { 0 }) | (if eta { FLAG_ETA } else { 0 })
+}
+
+pub(crate) fn marshal_single_trace_validated(
     ts: &[ExactRat],
     theta: &[bool],
     eta: &[bool],
     interval: &Interval,
 ) -> Result<(CsrTraceBatch, IntervalGpu), MarshalError> {
-    validate_single_trace_inputs(ts, theta, eta, interval)?;
     let n = ts.len();
     if u32::try_from(n).is_err() {
         return Err(CudaFallbackReason::IndexExceedsU32.into());
     }
-
-    let mut extra = vec![&interval.left];
-    if let RightBound::Finite(u) = &interval.right {
-        extra.push(u);
-    }
-    let common_den = compute_common_den(ts.iter().chain(extra.into_iter()))?;
-    let iv_gpu = scale_interval(interval, common_den)?;
-
+    let (common_den, iv_gpu) = prepare_common_den_and_interval(ts, interval)?;
     if n == 0 {
-        let batch = CsrTraceBatch::try_new(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            vec![0],
-            Vec::new(),
-            Vec::new(),
-            0,
-        )?;
-        return Ok((batch, iv_gpu));
+        return Ok((empty_csr_batch()?, iv_gpu));
     }
 
     let mut ts_lo = Vec::with_capacity(n);
@@ -237,12 +245,10 @@ pub fn marshal_single_trace(
     let mut orig_indices = Vec::with_capacity(n);
 
     for i in 0..n {
-        let scaled = scale_exact_rat_to_i128(&ts[i], common_den)?;
-        let gpu_t = I128Gpu::from_i128(scaled);
+        let gpu_t = I128Gpu::from_i128(scale_exact_rat_to_i128(&ts[i], common_den)?);
         ts_lo.push(gpu_t.lo);
         ts_hi.push(gpu_t.hi);
-        let f = (if theta[i] { FLAG_THETA } else { 0 }) | (if eta[i] { FLAG_ETA } else { 0 });
-        flags.push(f);
+        flags.push(pack_flags(theta[i], eta[i]));
         orig_indices.push(i as u32);
     }
 
@@ -258,38 +264,31 @@ pub fn marshal_single_trace(
     Ok((batch, iv_gpu))
 }
 
-/// Marshal a validated key-partitioned trace into a flattened multi-segment CSR batch.
-pub fn marshal_partitioned_trace(
-    keys: &[PartitionTuple],
+/// Marshal a validated single monotone trace and interval into exact SoA CSR buffers.
+pub fn marshal_single_trace(
     ts: &[ExactRat],
     theta: &[bool],
     eta: &[bool],
     interval: &Interval,
 ) -> Result<(CsrTraceBatch, IntervalGpu), MarshalError> {
-    let segments = validate_partitioned_trace_inputs(keys, ts, theta, eta, interval)?;
+    validate_single_trace_inputs(ts, theta, eta, interval)?;
+    marshal_single_trace_validated(ts, theta, eta, interval)
+}
+
+pub(crate) fn marshal_partitioned_trace_from_segments(
+    segments: &[Vec<usize>],
+    ts: &[ExactRat],
+    theta: &[bool],
+    eta: &[bool],
+    interval: &Interval,
+) -> Result<(CsrTraceBatch, IntervalGpu), MarshalError> {
     let n = ts.len();
     if u32::try_from(n).is_err() || u32::try_from(segments.len()).is_err() {
         return Err(CudaFallbackReason::IndexExceedsU32.into());
     }
-
-    let mut extra = vec![&interval.left];
-    if let RightBound::Finite(u) = &interval.right {
-        extra.push(u);
-    }
-    let common_den = compute_common_den(ts.iter().chain(extra.into_iter()))?;
-    let iv_gpu = scale_interval(interval, common_den)?;
-
+    let (common_den, iv_gpu) = prepare_common_den_and_interval(ts, interval)?;
     if n == 0 {
-        let batch = CsrTraceBatch::try_new(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            vec![0],
-            Vec::new(),
-            Vec::new(),
-            0,
-        )?;
-        return Ok((batch, iv_gpu));
+        return Ok((empty_csr_batch()?, iv_gpu));
     }
 
     let mut ts_lo = Vec::with_capacity(n);
@@ -300,16 +299,13 @@ pub fn marshal_partitioned_trace(
     let mut seg_offsets = Vec::with_capacity(segments.len() + 1);
     seg_offsets.push(0u32);
 
-    for (seg_id, indices) in segments.into_iter().enumerate() {
+    for (seg_id, indices) in segments.iter().enumerate() {
         let seg_u32 = seg_id as u32;
-        for orig_idx in indices {
-            let scaled = scale_exact_rat_to_i128(&ts[orig_idx], common_den)?;
-            let gpu_t = I128Gpu::from_i128(scaled);
+        for &orig_idx in indices {
+            let gpu_t = I128Gpu::from_i128(scale_exact_rat_to_i128(&ts[orig_idx], common_den)?);
             ts_lo.push(gpu_t.lo);
             ts_hi.push(gpu_t.hi);
-            let f = (if theta[orig_idx] { FLAG_THETA } else { 0 })
-                | (if eta[orig_idx] { FLAG_ETA } else { 0 });
-            flags.push(f);
+            flags.push(pack_flags(theta[orig_idx], eta[orig_idx]));
             orig_indices.push(orig_idx as u32);
             seg_ids.push(seg_u32);
         }
@@ -326,4 +322,16 @@ pub fn marshal_partitioned_trace(
         n,
     )?;
     Ok((batch, iv_gpu))
+}
+
+/// Marshal a validated key-partitioned trace into a flattened multi-segment CSR batch.
+pub fn marshal_partitioned_trace(
+    keys: &[PartitionTuple],
+    ts: &[ExactRat],
+    theta: &[bool],
+    eta: &[bool],
+    interval: &Interval,
+) -> Result<(CsrTraceBatch, IntervalGpu), MarshalError> {
+    let segments = validate_partitioned_trace_inputs(keys, ts, theta, eta, interval)?;
+    marshal_partitioned_trace_from_segments(&segments, ts, theta, eta, interval)
 }

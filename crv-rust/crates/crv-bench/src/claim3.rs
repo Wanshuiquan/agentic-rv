@@ -138,22 +138,53 @@ fn target_strings(target: ExecutionTarget) -> (&'static str, bool, String) {
     }
 }
 
-struct ProfiledCudaSample {
-    marshal_ns: u128,
-    ffi_ns: u128,
-    total_ns: u128,
-    target: ExecutionTarget,
-    phase_timings: Option<CudaPhaseTimings>,
+#[derive(Debug, Clone)]
+pub struct ProfiledCudaSample {
+    pub marshal_ns: u128,
+    pub ffi_ns: u128,
+    pub total_ns: u128,
+    pub target: ExecutionTarget,
+    pub phase_timings: Option<CudaPhaseTimings>,
 }
 
-struct AggregatedCudaSamples {
-    timing: TimingStats,
-    marshal_median_ms: f64,
-    dispatch_median_ms: f64,
-    phase_medians: Option<CudaPhaseTimings>,
-    rep_target: ExecutionTarget,
-    fallback_triggered: bool,
-    fallback_reason: String,
+#[derive(Debug, Clone)]
+pub struct AggregatedCudaSamples {
+    pub timing: TimingStats,
+    pub marshal_median_ms: f64,
+    pub dispatch_median_ms: f64,
+    pub phase_medians: Option<CudaPhaseTimings>,
+    pub rep_target: ExecutionTarget,
+    pub fallback_triggered: bool,
+    pub fallback_reason: String,
+}
+
+macro_rules! cuda_sample_from_prof {
+    ($prof:expr) => {{
+        let p = $prof;
+        ProfiledCudaSample {
+            marshal_ns: p.marshal_ns,
+            ffi_ns: p.ffi_ns,
+            total_ns: p.total_ns,
+            target: p.stats.target,
+            phase_timings: p.stats.phase_timings,
+        }
+    }};
+}
+
+fn execution_target_label(rep_target: ExecutionTarget, hw_name: Option<&str>) -> String {
+    let (target_label, _, _) = target_strings(rep_target);
+    match rep_target {
+        ExecutionTarget::CudaHardware => hw_name.unwrap_or(target_label).to_string(),
+        _ => target_label.to_string(),
+    }
+}
+
+fn throughput_meps(n: usize, median_ms: f64) -> f64 {
+    if median_ms > 0.0 {
+        (n as f64) / (median_ms * 1_000.0)
+    } else {
+        0.0
+    }
 }
 
 fn finite_nonneg_phases(pt: CudaPhaseTimings) -> bool {
@@ -236,6 +267,46 @@ fn aggregate_profiled_cuda_samples(
     })
 }
 
+/// Executes a profiled CUDA backend `warmup + timed` times (once per iteration),
+/// checking fallback rejection and parity on every warmup and timed iteration.
+pub fn measure_cuda_profiled<R, F, V>(
+    label: &str,
+    reject_fallback: bool,
+    warmup: usize,
+    timed: usize,
+    mut run_once: F,
+    mut verify: V,
+) -> Result<(AggregatedCudaSamples, bool), String>
+where
+    F: FnMut() -> Result<(R, ProfiledCudaSample), String>,
+    V: FnMut(&R) -> bool,
+{
+    if timed == 0 {
+        return Err(format!("{label} requires timed > 0"));
+    }
+    let mut mismatch_count = 0usize;
+    let mut samples = Vec::with_capacity(timed);
+    for iter in 0..(warmup + timed) {
+        let is_warmup = iter < warmup;
+        let (out, sample) = run_once()?;
+        if reject_fallback && !matches!(sample.target, ExecutionTarget::CudaHardware) {
+            let phase = if is_warmup { " during warmup" } else { "" };
+            return Err(format!(
+                "{label} unexpectedly ran on {:?}{phase}",
+                sample.target
+            ));
+        }
+        if !verify(&out) {
+            mismatch_count += 1;
+        }
+        if !is_warmup {
+            samples.push(sample);
+        }
+    }
+    let agg = aggregate_profiled_cuda_samples(warmup, samples)?;
+    Ok((agg, mismatch_count == 0))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn measure_cuda_partitioned_backend<B: GpuTemporalBackend + Clone>(
     name: &str,
@@ -251,61 +322,22 @@ pub fn measure_cuda_partitioned_backend<B: GpuTemporalBackend + Clone>(
     warmup: usize,
     timed: usize,
 ) -> Result<PartitionedCsrRow, String> {
-    if timed == 0 {
-        return Err(format!("measure_cuda_partitioned_backend `{name}` requires timed > 0"));
-    }
     let disp = AdaptiveDispatcher::new(backend.clone(), 1);
-    let mut mismatch_count = 0usize;
-    for _ in 0..warmup {
-        let (verdicts, prof) = disp
-            .eval_partitioned_profiled(ptrace, iv, false)
-            .map_err(|e| format!("warmup part ({name}): {e:?}"))?;
-        if reject_fallback && !matches!(prof.stats.target, ExecutionTarget::CudaHardware) {
-            return Err(format!(
-                "cuda-hw backend `{name}` unexpectedly ran on {:?} during warmup",
-                prof.stats.target
-            ));
-        }
-        if verdicts.as_slice() != ref_part {
-            mismatch_count += 1;
-        }
-    }
-    let mut samples = Vec::with_capacity(timed);
-    for _ in 0..timed {
-        let (verdicts, prof) = disp
-            .eval_partitioned_profiled(ptrace, iv, false)
-            .map_err(|e| format!("dispatch part ({name}): {e:?}"))?;
-        if reject_fallback && !matches!(prof.stats.target, ExecutionTarget::CudaHardware) {
-            return Err(format!(
-                "cuda-hw backend `{name}` unexpectedly ran on {:?}",
-                prof.stats.target
-            ));
-        }
-        if verdicts.as_slice() != ref_part {
-            mismatch_count += 1;
-        }
-        samples.push(ProfiledCudaSample {
-            marshal_ns: prof.marshal_ns,
-            ffi_ns: prof.ffi_ns,
-            total_ns: prof.total_ns,
-            target: prof.stats.target,
-            phase_timings: prof.stats.phase_timings,
-        });
-    }
-    let agg = aggregate_profiled_cuda_samples(warmup, samples)?;
-    let (target_label, _, _) = target_strings(agg.rep_target);
-    let execution_target = match agg.rep_target {
-        ExecutionTarget::CudaHardware => hw_name.unwrap_or(target_label).to_string(),
-        _ => target_label.to_string(),
-    };
-    let h2d_ms = agg.phase_medians.map(|pt| pt.h2d_ms);
-    let kernel_median_ms = agg.phase_medians.map(|pt| pt.kernel_ms);
-    let d2h_ms = agg.phase_medians.map(|pt| pt.d2h_ms);
-    let meps = if agg.timing.median_ms > 0.0 {
-        (part_n as f64) / (agg.timing.median_ms * 1_000.0)
-    } else {
-        0.0
-    };
+    let label = format!("measure_cuda_partitioned_backend `{name}`");
+    let (agg, parity_ok) = measure_cuda_profiled(
+        &label,
+        reject_fallback,
+        warmup,
+        timed,
+        || {
+            disp.eval_partitioned_profiled(ptrace, iv, false)
+                .map(|(verdicts, prof)| (verdicts, cuda_sample_from_prof!(prof)))
+                .map_err(|e| format!("dispatch part ({name}): {e:?}"))
+        },
+        |verdicts| verdicts.as_slice() == ref_part,
+    )?;
+    let execution_target = execution_target_label(agg.rep_target, hw_name);
+    let meps = throughput_meps(part_n, agg.timing.median_ms);
     Ok(PartitionedCsrRow {
         n: part_n,
         k_partitions: k,
@@ -315,13 +347,13 @@ pub fn measure_cuda_partitioned_backend<B: GpuTemporalBackend + Clone>(
         timing: agg.timing,
         marshal_median_ms: agg.marshal_median_ms,
         dispatch_median_ms: agg.dispatch_median_ms,
-        h2d_ms,
-        kernel_median_ms,
-        d2h_ms,
+        h2d_ms: agg.phase_medians.map(|pt| pt.h2d_ms),
+        kernel_median_ms: agg.phase_medians.map(|pt| pt.kernel_ms),
+        d2h_ms: agg.phase_medians.map(|pt| pt.d2h_ms),
         fallback_triggered: agg.fallback_triggered,
         fallback_reason: agg.fallback_reason,
         throughput_meps: meps,
-        parity_ok: mismatch_count == 0,
+        parity_ok,
     })
 }
 
@@ -341,61 +373,26 @@ pub fn measure_cuda_helly_backend<B: GpuTemporalBackend + Clone>(
     warmup: usize,
     timed: usize,
 ) -> Result<HellyBatchRow, String> {
-    if timed == 0 {
-        return Err("measure_cuda_helly_backend requires timed > 0".to_string());
-    }
     let disp = AdaptiveDispatcher::new(backend.clone(), 1);
-    let matches_exact = |verdicts: &[bool]| -> bool {
-        verdicts.len() == exact_out.len()
-            && verdicts
-                .iter()
-                .zip(exact_out.iter())
-                .all(|(&got, &(exp, _))| got == exp)
-    };
-    let mut mismatch_count = 0usize;
-    for _ in 0..warmup {
-        let (out, prof) = disp
-            .eval_helly_windows_profiled(seg_offsets, events, queries)
-            .map_err(|e| format!("dispatch helly warmup: {e:?}"))?;
-        if reject_fallback && !matches!(prof.stats.target, ExecutionTarget::CudaHardware) {
-            return Err(format!(
-                "cuda-hw helly backend unexpectedly ran on {:?} during warmup",
-                prof.stats.target
-            ));
-        }
-        if !matches_exact(&out) {
-            mismatch_count += 1;
-        }
-    }
-    let mut samples = Vec::with_capacity(timed);
-    for _ in 0..timed {
-        let (out, prof) = disp
-            .eval_helly_windows_profiled(seg_offsets, events, queries)
-            .map_err(|e| format!("dispatch helly: {e:?}"))?;
-        if reject_fallback && !matches!(prof.stats.target, ExecutionTarget::CudaHardware) {
-            return Err(format!(
-                "cuda-hw helly backend unexpectedly ran on {:?}",
-                prof.stats.target
-            ));
-        }
-        if !matches_exact(&out) {
-            mismatch_count += 1;
-        }
-        samples.push(ProfiledCudaSample {
-            marshal_ns: prof.marshal_ns,
-            ffi_ns: prof.ffi_ns,
-            total_ns: prof.total_ns,
-            target: prof.stats.target,
-            phase_timings: prof.stats.phase_timings,
-        });
-    }
-    let agg = aggregate_profiled_cuda_samples(warmup, samples)?;
-    let (target_label, _, _) = target_strings(agg.rep_target);
-    let execution_target = match agg.rep_target {
-        ExecutionTarget::CudaHardware => hw_name.unwrap_or(target_label).to_string(),
-        _ => target_label.to_string(),
-    };
-    let kernel_median_ms = agg.phase_medians.map(|pt| pt.kernel_ms);
+    let (agg, parity_ok) = measure_cuda_profiled(
+        "measure_cuda_helly_backend",
+        reject_fallback,
+        warmup,
+        timed,
+        || {
+            disp.eval_helly_windows_profiled(seg_offsets, events, queries)
+                .map(|(out, prof)| (out, cuda_sample_from_prof!(prof)))
+                .map_err(|e| format!("dispatch helly: {e:?}"))
+        },
+        |verdicts| {
+            verdicts.len() == exact_out.len()
+                && verdicts
+                    .iter()
+                    .zip(exact_out.iter())
+                    .all(|(&got, &(exp, _))| got == exp)
+        },
+    )?;
+    let execution_target = execution_target_label(agg.rep_target, hw_name);
     Ok(HellyBatchRow {
         n: hn,
         k_partitions: hk,
@@ -406,10 +403,10 @@ pub fn measure_cuda_helly_backend<B: GpuTemporalBackend + Clone>(
         cuda_sim_timing: agg.timing,
         marshal_median_ms: agg.marshal_median_ms,
         dispatch_median_ms: agg.dispatch_median_ms,
-        kernel_median_ms,
+        kernel_median_ms: agg.phase_medians.map(|pt| pt.kernel_ms),
         execution_target,
         fallback_triggered: agg.fallback_triggered,
-        parity_ok: mismatch_count == 0,
+        parity_ok,
     })
 }
 
@@ -427,39 +424,20 @@ pub fn measure_cuda_single_bitwidth<B: GpuTemporalBackend + Clone>(
     warmup: usize,
     timed: usize,
 ) -> Result<BitWidthRow, String> {
-    if timed == 0 {
-        return Err(format!("measure_cuda_single_bitwidth `{eng_name}` requires timed > 0"));
-    }
     let disp = AdaptiveDispatcher::new(backend.clone(), 1);
-    let mut mismatch_count = 0usize;
-    for _ in 0..warmup {
-        let (verdicts, _) = disp
-            .eval_single_temporal_profiled(ts, theta, eta, iv, false)
-            .map_err(|e| format!("claim3 bitwidth warmup dispatcher ({eng_name}): {e:?}"))?;
-        if verdicts.as_slice() != ref_since {
-            mismatch_count += 1;
-        }
-    }
-
-    let mut samples = Vec::with_capacity(timed);
-    for _ in 0..timed {
-        let (verdicts, prof) = disp
-            .eval_single_temporal_profiled(ts, theta, eta, iv, false)
-            .map_err(|e| format!("dispatcher err ({eng_name}): {e:?}"))?;
-        if verdicts.as_slice() != ref_since {
-            mismatch_count += 1;
-        }
-        samples.push(ProfiledCudaSample {
-            marshal_ns: prof.marshal_ns,
-            ffi_ns: prof.ffi_ns,
-            total_ns: prof.total_ns,
-            target: prof.stats.target,
-            phase_timings: prof.stats.phase_timings,
-        });
-    }
-
-    let agg = aggregate_profiled_cuda_samples(warmup, samples)?;
-    let kernel_median_ms = agg.phase_medians.map(|pt| pt.kernel_ms);
+    let label = format!("measure_cuda_single_bitwidth `{eng_name}`");
+    let (agg, parity_ok) = measure_cuda_profiled(
+        &label,
+        false,
+        warmup,
+        timed,
+        || {
+            disp.eval_single_temporal_profiled(ts, theta, eta, iv, false)
+                .map(|(verdicts, prof)| (verdicts, cuda_sample_from_prof!(prof)))
+                .map_err(|e| format!("dispatcher err ({eng_name}): {e:?}"))
+        },
+        |verdicts| verdicts.as_slice() == ref_since,
+    )?;
     Ok(BitWidthRow {
         n,
         threads: 1,
@@ -468,35 +446,53 @@ pub fn measure_cuda_single_bitwidth<B: GpuTemporalBackend + Clone>(
         timing: agg.timing,
         marshal_median_ms: agg.marshal_median_ms,
         dispatch_median_ms: agg.dispatch_median_ms,
-        kernel_median_ms,
+        kernel_median_ms: agg.phase_medians.map(|pt| pt.kernel_ms),
         fallback_triggered: agg.fallback_triggered,
         fallback_reason: agg.fallback_reason,
-        parity_ok: mismatch_count == 0,
+        parity_ok,
     })
 }
 
-pub fn run_claim3(
-    out_dir: &Path,
-    provenance: &Provenance,
-    profile: &str,
-    seed: u64,
-) -> Result<Claim3Report, String> {
-    crate::provenance::validate_profile(profile)?;
-    let warmup = 3usize;
-    let timed = 10usize;
-    let is_full = profile == "full";
-    let iv = Interval::closed(ExactRat::zero(), ExactRat::from_i64(10));
+fn build_rayon_pool(threads: usize) -> Result<rayon::ThreadPool, String> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|e| format!("rayon pool {threads}: {e}"))
+}
 
-    // 1. Single-trace CPU scaling & thread sweep (MergeRank vs BinarySearch)
-    let single_ns: Vec<usize> = if is_full {
-        vec![1_000, 10_000, 100_000, 1_000_000]
+fn cuda_hw_label() -> String {
+    match cuda_device_name() {
+        Some(dev) => format!("CudaHardware({dev})"),
+        None => "CudaHardware".to_string(),
+    }
+}
+
+fn fmt_opt_ms(v: Option<f64>) -> String {
+    v.map_or_else(|| "null".to_string(), |x| format!("{x:.6}"))
+}
+
+fn ref_since_trace(ts: &[ExactRat], theta: &[bool], eta: &[bool], iv: &Interval) -> Vec<bool> {
+    if ts.len() <= 1_000 {
+        direct_since_ref(ts, theta, eta, iv)
     } else {
-        vec![1_000, 10_000, 100_000]
-    };
-    let thread_counts: Vec<usize> = vec![1, 2, 4, 8, 16];
-    let mut single_rows = Vec::new();
+        parallel_since_with_mode(ts, theta, eta, iv, ScanMode::MergeRank)
+    }
+}
 
-    for &n in &single_ns {
+fn sweep_single_trace(
+    seed: u64,
+    is_full: bool,
+    iv: &Interval,
+    warmup: usize,
+    timed: usize,
+) -> Result<Vec<SingleTraceRow>, String> {
+    let single_ns: &[usize] = if is_full {
+        &[1_000, 10_000, 100_000, 1_000_000]
+    } else {
+        &[1_000, 10_000, 100_000]
+    };
+    let mut rows = Vec::new();
+    for &n in single_ns {
         for skew in [SkewKind::Uniform, SkewKind::HeavyTies] {
             let (ts, theta, eta) = gen_temporal_trace(
                 seed ^ (n as u64) ^ ((skew as u64 + 1) * 0x1000),
@@ -504,67 +500,43 @@ pub fn run_claim3(
                 skew,
                 BitWidthKind::SmallI128,
             );
-            let ref_since = if n <= 1_000 {
-                direct_since_ref(&ts, &theta, &eta, &iv)
-            } else {
-                parallel_since_with_mode(&ts, &theta, &eta, &iv, ScanMode::MergeRank)
-            };
+            let ref_since = ref_since_trace(&ts, &theta, &eta, iv);
             let ref_until = if n <= 1_000 {
-                direct_until_ref(&ts, &theta, &eta, &iv)
+                direct_until_ref(&ts, &theta, &eta, iv)
             } else {
-                parallel_until_with_mode(&ts, &theta, &eta, &iv, ScanMode::MergeRank)
+                parallel_until_with_mode(&ts, &theta, &eta, iv, ScanMode::MergeRank)
             };
-
-            let threads_for_n: Vec<usize> = if n == 100_000 || (is_full && n >= 100_000) {
-                thread_counts.clone()
-            } else {
-                vec![1, 4, 16]
-            };
-
-            for &threads in &threads_for_n {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .map_err(|e| format!("rayon pool {threads}: {e}"))?;
-
-                for op in ["since", "until"] {
+            let threads_for_n: &[usize] = if n >= 100_000 { &[1, 2, 4, 8, 16] } else { &[1, 4, 16] };
+            for &threads in threads_for_n {
+                let pool = build_rayon_pool(threads)?;
+                for (op, expected) in [("since", &ref_since), ("until", &ref_until)] {
                     for (mode_name, mode) in [
                         ("MergeRank", ScanMode::MergeRank),
                         ("BinarySearch", ScanMode::BinarySearch),
                     ] {
-                        let expected = if op == "since" {
-                            ref_since.as_slice()
-                        } else {
-                            ref_until.as_slice()
-                        };
                         let (_out, stats, parity_ok) = pool.install(|| {
                             measure_fn_verified(
                                 warmup,
                                 timed,
                                 || {
                                     if op == "since" {
-                                        parallel_since_with_mode(&ts, &theta, &eta, &iv, mode)
+                                        parallel_since_with_mode(&ts, &theta, &eta, iv, mode)
                                     } else {
-                                        parallel_until_with_mode(&ts, &theta, &eta, &iv, mode)
+                                        parallel_until_with_mode(&ts, &theta, &eta, iv, mode)
                                     }
                                 },
-                                |out| out.as_slice() == expected,
+                                |out| out.as_slice() == expected.as_slice(),
                             )
                         })?;
-                        let meps = if stats.median_ms > 0.0 {
-                            (n as f64) / (stats.median_ms * 1_000.0)
-                        } else {
-                            0.0
-                        };
-                        single_rows.push(SingleTraceRow {
+                        rows.push(SingleTraceRow {
                             n,
                             threads,
                             op: op.to_string(),
                             mode: mode_name.to_string(),
                             skew: skew.label().to_string(),
                             bitwidth: BitWidthKind::SmallI128.label().to_string(),
+                            throughput_meps: throughput_meps(n, stats.median_ms),
                             timing: stats,
-                            throughput_meps: meps,
                             parity_ok,
                         });
                     }
@@ -572,32 +544,37 @@ pub fn run_claim3(
             }
         }
     }
+    Ok(rows)
+}
 
-    // 2. Rational bit-width sweep: SmallI128 vs MixedPrimesLcmOverflow vs BigRationalExact
-    let bw_ns: Vec<usize> = if is_full {
-        vec![1_000, 10_000, 50_000]
+fn sweep_bitwidth(
+    seed: u64,
+    is_full: bool,
+    iv: &Interval,
+    warmup: usize,
+    timed: usize,
+) -> Result<Vec<BitWidthRow>, String> {
+    let bw_ns: &[usize] = if is_full {
+        &[1_000, 10_000, 50_000]
     } else {
-        vec![1_000, 10_000]
+        &[1_000, 10_000]
     };
-    let mut bitwidth_rows = Vec::new();
-    for &n in &bw_ns {
+    let mut rows = Vec::new();
+    for &n in bw_ns {
         for bw in [
             BitWidthKind::SmallI128,
             BitWidthKind::MixedPrimesLcmOverflow,
             BitWidthKind::BigRationalExact,
         ] {
-            let (ts, theta, eta) =
-                gen_temporal_trace(seed ^ (n as u64) ^ ((bw as u64 + 1) * 0x9999), n, SkewKind::Uniform, bw);
-            let ref_since = if n <= 1_000 {
-                direct_since_ref(&ts, &theta, &eta, &iv)
-            } else {
-                parallel_since_with_mode(&ts, &theta, &eta, &iv, ScanMode::MergeRank)
-            };
+            let (ts, theta, eta) = gen_temporal_trace(
+                seed ^ (n as u64) ^ ((bw as u64 + 1) * 0x9999),
+                n,
+                SkewKind::Uniform,
+                bw,
+            );
+            let ref_since = ref_since_trace(&ts, &theta, &eta, iv);
             for &threads in &[1usize, 16usize] {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .map_err(|e| format!("rayon pool {threads}: {e}"))?;
+                let pool = build_rayon_pool(threads)?;
                 for (eng_name, mode) in [
                     ("cpu_merge_rank", ScanMode::MergeRank),
                     ("cpu_binary_search", ScanMode::BinarySearch),
@@ -606,11 +583,11 @@ pub fn run_claim3(
                         measure_fn_verified(
                             warmup,
                             timed,
-                            || parallel_since_with_mode(&ts, &theta, &eta, &iv, mode),
+                            || parallel_since_with_mode(&ts, &theta, &eta, iv, mode),
                             |out| out.as_slice() == ref_since.as_slice(),
                         )
                     })?;
-                    bitwidth_rows.push(BitWidthRow {
+                    rows.push(BitWidthRow {
                         n,
                         threads,
                         bitwidth: bw.label().to_string(),
@@ -625,21 +602,19 @@ pub fn run_claim3(
                     });
                 }
             }
-
-            // AdaptiveDispatcher breakdown on CpuSimBackend (quantifying fallback trigger & marshaling cost)
             for (eng_name, gmode) in [
                 ("cuda_sim_bsearch", GpuBoundsMode::BinarySearch),
                 ("cuda_sim_merge", GpuBoundsMode::MergePath),
             ] {
                 let backend = CpuSimBackend::new(256, gmode);
-                bitwidth_rows.push(measure_cuda_single_bitwidth(
+                rows.push(measure_cuda_single_bitwidth(
                     eng_name,
                     &backend,
                     bw.label(),
                     &ts,
                     &theta,
                     &eta,
-                    &iv,
+                    iv,
                     &ref_since,
                     n,
                     warmup,
@@ -648,21 +623,63 @@ pub fn run_claim3(
             }
         }
     }
+    Ok(rows)
+}
 
-    // 3. Partitioned CSR multi-segment scaling & CpuSim breakdown
+#[allow(clippy::too_many_arguments)]
+fn push_partitioned_cuda_modes<B: GpuTemporalBackend + Clone>(
+    rows: &mut Vec<PartitionedCsrRow>,
+    modes: [(&str, GpuBoundsMode); 2],
+    hw_name: Option<&str>,
+    reject_fallback: bool,
+    make_backend: impl Fn(GpuBoundsMode) -> B,
+    ptrace: &PartitionedTrace,
+    iv: &Interval,
+    ref_part: &[bool],
+    part_n: usize,
+    k: usize,
+    skew_label: &str,
+    warmup: usize,
+    timed: usize,
+) -> Result<(), String> {
+    for (name, gmode) in modes {
+        let backend = make_backend(gmode);
+        rows.push(measure_cuda_partitioned_backend(
+            name,
+            hw_name,
+            reject_fallback,
+            &backend,
+            ptrace,
+            iv,
+            ref_part,
+            part_n,
+            k,
+            skew_label,
+            warmup,
+            timed,
+        )?);
+    }
+    Ok(())
+}
+
+fn sweep_partitioned_csr(
+    seed: u64,
+    is_full: bool,
+    iv: &Interval,
+    warmup: usize,
+    timed: usize,
+) -> Result<Vec<PartitionedCsrRow>, String> {
     let part_n = if is_full { 1_000_000 } else { 50_000 };
-    let k_list: Vec<usize> = if is_full {
-        vec![1, 16, 256, 4096]
+    let k_list: &[usize] = if is_full {
+        &[1, 16, 256, 4096]
     } else {
-        vec![1, 16, 256, 1024]
+        &[1, 16, 256, 1024]
     };
-    let mut part_rows = Vec::new();
-    let pool16 = rayon::ThreadPoolBuilder::new()
-        .num_threads(16)
-        .build()
-        .map_err(|e| format!("rayon pool 16: {e}"))?;
+    let mut rows = Vec::new();
+    let pool16 = build_rayon_pool(16)?;
+    let hw_label = cuda_hardware_available().then(cuda_hw_label);
 
-    for &k in &k_list {
+    for &k in k_list {
         for skew in [SkewKind::Uniform, SkewKind::HeavyTies] {
             let ptrace = gen_partitioned_trace(
                 seed ^ (k as u64 * 0x777) ^ ((skew as u64 + 1) * 0x222),
@@ -671,10 +688,10 @@ pub fn run_claim3(
                 skew,
             );
             let ref_part = if part_n <= 1_000 {
-                direct_partitioned_ref(&ptrace.keys, &ptrace.ts, &ptrace.theta, &ptrace.eta, &iv, false)
+                direct_partitioned_ref(&ptrace.keys, &ptrace.ts, &ptrace.theta, &ptrace.eta, iv, false)
             } else {
                 pool16.install(|| {
-                    parallel_partitioned_temporal(&ptrace, &iv, false, ScanMode::MergeRank)
+                    parallel_partitioned_temporal(&ptrace, iv, false, ScanMode::MergeRank)
                 })
             };
 
@@ -686,21 +703,17 @@ pub fn run_claim3(
                     measure_fn_verified(
                         warmup,
                         timed,
-                        || parallel_partitioned_temporal(&ptrace, &iv, false, mode),
+                        || parallel_partitioned_temporal(&ptrace, iv, false, mode),
                         |out| out.as_slice() == ref_part.as_slice(),
                     )
                 })?;
-                let meps = if stats.median_ms > 0.0 {
-                    (part_n as f64) / (stats.median_ms * 1_000.0)
-                } else {
-                    0.0
-                };
-                part_rows.push(PartitionedCsrRow {
+                rows.push(PartitionedCsrRow {
                     n: part_n,
                     k_partitions: k,
                     skew: skew.label().to_string(),
                     backend: name.to_string(),
                     execution_target: "CPU-Rayon-16T".to_string(),
+                    throughput_meps: throughput_meps(part_n, stats.median_ms),
                     timing: stats,
                     marshal_median_ms: 0.0,
                     dispatch_median_ms: 0.0,
@@ -709,23 +722,41 @@ pub fn run_claim3(
                     d2h_ms: None,
                     fallback_triggered: false,
                     fallback_reason: "none".to_string(),
-                    throughput_meps: meps,
                     parity_ok,
                 });
             }
 
-            for (name, gmode) in [
-                ("cuda_sim_bsearch", GpuBoundsMode::BinarySearch),
-                ("cuda_sim_merge", GpuBoundsMode::MergePath),
-            ] {
-                let backend = CpuSimBackend::new(256, gmode);
-                let row = measure_cuda_partitioned_backend(
-                    name,
-                    None,
-                    false,
-                    &backend,
+            push_partitioned_cuda_modes(
+                &mut rows,
+                [
+                    ("cuda_sim_bsearch", GpuBoundsMode::BinarySearch),
+                    ("cuda_sim_merge", GpuBoundsMode::MergePath),
+                ],
+                None,
+                false,
+                |gm| CpuSimBackend::new(256, gm),
+                &ptrace,
+                iv,
+                &ref_part,
+                part_n,
+                k,
+                skew.label(),
+                warmup,
+                timed,
+            )?;
+
+            if let Some(ref hw_lbl) = hw_label {
+                push_partitioned_cuda_modes(
+                    &mut rows,
+                    [
+                        ("cuda_hw_bsearch", GpuBoundsMode::BinarySearch),
+                        ("cuda_hw_merge", GpuBoundsMode::MergePath),
+                    ],
+                    Some(hw_lbl),
+                    true,
+                    CudaHardwareBackend::new,
                     &ptrace,
-                    &iv,
+                    iv,
                     &ref_part,
                     part_n,
                     k,
@@ -733,42 +764,23 @@ pub fn run_claim3(
                     warmup,
                     timed,
                 )?;
-                part_rows.push(row);
-            }
-
-            if cuda_hardware_available() {
-                let hw_label = match cuda_device_name() {
-                    Some(dev) => format!("CudaHardware({dev})"),
-                    None => "CudaHardware".to_string(),
-                };
-                for (name, gmode) in [
-                    ("cuda_hw_bsearch", GpuBoundsMode::BinarySearch),
-                    ("cuda_hw_merge", GpuBoundsMode::MergePath),
-                ] {
-                    let backend = CudaHardwareBackend::new(gmode);
-                    part_rows.push(measure_cuda_partitioned_backend(
-                        name,
-                        Some(&hw_label),
-                        true,
-                        &backend,
-                        &ptrace,
-                        &iv,
-                        &ref_part,
-                        part_n,
-                        k,
-                        skew.label(),
-                        warmup,
-                        timed,
-                    )?);
-                }
             }
         }
     }
+    Ok(rows)
+}
 
-    // 4. Multi-window Helly evaluation, CpuSim & optional CudaHardware segment-tree parity
-    let helly_ns: Vec<usize> = if is_full { vec![1_000, 10_000, 100_000] } else { vec![1_000, 10_000] };
-    let mut helly_rows = Vec::new();
-    for &hn in &helly_ns {
+fn sweep_helly_batch(
+    seed: u64,
+    is_full: bool,
+    warmup: usize,
+    timed: usize,
+) -> Result<Vec<HellyBatchRow>, String> {
+    let helly_ns: &[usize] = if is_full { &[1_000, 10_000, 100_000] } else { &[1_000, 10_000] };
+    let mut rows = Vec::new();
+    let hw_label = cuda_hardware_available().then(cuda_hw_label);
+
+    for &hn in helly_ns {
         for &hk in &[1usize, 16, 256] {
             let (seg_offsets, events, queries) =
                 gen_helly_batch(seed ^ (hn as u64) ^ (hk as u64 * 0x555), hn, hk, 16);
@@ -787,7 +799,7 @@ pub fn run_claim3(
             )?;
             let closed_cnt = exact_out.iter().filter(|&&(_, sc)| sc).count();
             let sim_backend = CpuSimBackend::new(256, GpuBoundsMode::BinarySearch);
-            let mut sim_helly_row = measure_cuda_helly_backend(
+            let mut sim_row = measure_cuda_helly_backend(
                 None,
                 false,
                 &sim_backend,
@@ -802,17 +814,13 @@ pub fn run_claim3(
                 warmup,
                 timed,
             )?;
-            sim_helly_row.parity_ok &= exact_ok;
-            helly_rows.push(sim_helly_row);
+            sim_row.parity_ok &= exact_ok;
+            rows.push(sim_row);
 
-            if cuda_hardware_available() {
-                let hw_label = match cuda_device_name() {
-                    Some(dev) => format!("CudaHardware({dev})"),
-                    None => "CudaHardware".to_string(),
-                };
+            if let Some(ref hw_lbl) = hw_label {
                 let hw_backend = CudaHardwareBackend::new(GpuBoundsMode::BinarySearch);
-                let mut hw_helly_row = measure_cuda_helly_backend(
-                    Some(&hw_label),
+                let mut hw_row = measure_cuda_helly_backend(
+                    Some(hw_lbl),
                     true,
                     &hw_backend,
                     &seg_offsets,
@@ -826,11 +834,30 @@ pub fn run_claim3(
                     warmup,
                     timed,
                 )?;
-                hw_helly_row.parity_ok &= exact_ok;
-                helly_rows.push(hw_helly_row);
+                hw_row.parity_ok &= exact_ok;
+                rows.push(hw_row);
             }
         }
     }
+    Ok(rows)
+}
+
+pub fn run_claim3(
+    out_dir: &Path,
+    provenance: &Provenance,
+    profile: &str,
+    seed: u64,
+) -> Result<Claim3Report, String> {
+    crate::provenance::validate_profile(profile)?;
+    let warmup = 3usize;
+    let timed = 10usize;
+    let is_full = profile == "full";
+    let iv = Interval::closed(ExactRat::zero(), ExactRat::from_i64(10));
+
+    let single_rows = sweep_single_trace(seed, is_full, &iv, warmup, timed)?;
+    let bitwidth_rows = sweep_bitwidth(seed, is_full, &iv, warmup, timed)?;
+    let part_rows = sweep_partitioned_csr(seed, is_full, &iv, warmup, timed)?;
+    let helly_rows = sweep_helly_batch(seed, is_full, warmup, timed)?;
 
     let all_parity_ok = single_rows.iter().all(|r| r.parity_ok)
         && bitwidth_rows.iter().all(|r| r.parity_ok)
@@ -848,7 +875,6 @@ pub fn run_claim3(
 
     write_json_pretty(&out_dir.join("claim3_summary.json"), &report)?;
 
-    // Write CSV tables
     write_csv_with_provenance(
         &out_dir.join("claim3_single_trace.csv"),
         provenance,
@@ -918,8 +944,7 @@ pub fn run_claim3(
                     format!("{:.6}", r.timing.iqr_ms),
                     format!("{:.6}", r.marshal_median_ms),
                     format!("{:.6}", r.dispatch_median_ms),
-                    r.kernel_median_ms
-                        .map_or_else(|| "null".to_string(), |v| format!("{v:.6}")),
+                    fmt_opt_ms(r.kernel_median_ms),
                     r.fallback_triggered.to_string(),
                     r.fallback_reason.clone(),
                     r.parity_ok.to_string(),
@@ -963,10 +988,9 @@ pub fn run_claim3(
                     format!("{:.6}", r.timing.iqr_ms),
                     format!("{:.6}", r.marshal_median_ms),
                     format!("{:.6}", r.dispatch_median_ms),
-                    r.h2d_ms.map_or_else(|| "null".to_string(), |v| format!("{v:.6}")),
-                    r.kernel_median_ms
-                        .map_or_else(|| "null".to_string(), |v| format!("{v:.6}")),
-                    r.d2h_ms.map_or_else(|| "null".to_string(), |v| format!("{v:.6}")),
+                    fmt_opt_ms(r.h2d_ms),
+                    fmt_opt_ms(r.kernel_median_ms),
+                    fmt_opt_ms(r.d2h_ms),
                     r.fallback_triggered.to_string(),
                     r.fallback_reason.clone(),
                     format!("{:.4}", r.throughput_meps),
@@ -1008,8 +1032,7 @@ pub fn run_claim3(
                     format!("{:.6}", r.cuda_sim_timing.median_ms),
                     format!("{:.6}", r.marshal_median_ms),
                     format!("{:.6}", r.dispatch_median_ms),
-                    r.kernel_median_ms
-                        .map_or_else(|| "null".to_string(), |v| format!("{v:.6}")),
+                    fmt_opt_ms(r.kernel_median_ms),
                     r.execution_target.clone(),
                     r.fallback_triggered.to_string(),
                     r.parity_ok.to_string(),

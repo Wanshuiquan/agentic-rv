@@ -26,7 +26,7 @@ use crate::provenance::{
     Provenance, TimingStats, compute_timing_stats, write_csv_with_provenance, write_json_pretty,
 };
 use crate::z3_oracle::{
-    Z3Summary, core_formula_to_smt_queries_batch, direct_since_ref, helly_query_to_smt,
+    SmtQuery, Z3Summary, core_formula_to_smt_queries_batch, direct_since_ref, helly_query_to_smt,
     parse_core_formula_spec_iter, run_z3_queries,
 };
 
@@ -119,7 +119,7 @@ pub struct Claim12Report {
     pub all_passed: bool,
 }
 
-fn parse_bool_vec_iter(v: &IterJsonValue) -> Option<Vec<bool>> {
+pub fn parse_bool_vec_iter(v: &IterJsonValue) -> Option<Vec<bool>> {
     let arr = v.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
@@ -250,54 +250,108 @@ pub fn eval_dogwood_report_matches_expected(
         .all(|(k, &b)| lv.get(k).and_then(IterJsonValue::as_bool) == Some(b))
 }
 
-fn json_field_str(obj: &IterJsonValue, key: &str, ctx: &str) -> Result<String, String> {
-    obj.get(key)
-        .and_then(IterJsonValue::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| format!("missing string `{key}` in {ctx}"))
+/// Lightweight typed field accessor over an `IterJsonValue` object with context-tagged errors.
+#[derive(Clone, Copy)]
+pub struct IterJsonObj<'a> {
+    val: &'a IterJsonValue,
+    ctx: &'a str,
 }
 
-fn json_field_str_opt(obj: &IterJsonValue, key: &str) -> Result<Option<String>, String> {
-    match obj.get(key) {
-        None => Ok(None),
-        Some(v) if v.is_null() => Ok(None),
-        Some(v) => v
-            .as_str()
-            .map(|s| Some(s.to_string()))
-            .ok_or_else(|| format!("expected string `{key}`")),
+impl<'a> IterJsonObj<'a> {
+    pub fn new(val: &'a IterJsonValue, ctx: &'a str) -> Self {
+        Self { val, ctx }
+    }
+
+    pub fn from_unique(val: &'a IterJsonValue, ctx: &'a str) -> Result<Self, String> {
+        let _ = val.as_unique_object(ctx)?;
+        Ok(Self { val, ctx })
+    }
+
+    pub fn get(&self, key: &str) -> Option<&'a IterJsonValue> {
+        self.val.get(key)
+    }
+
+    pub fn req_val(&self, key: &str) -> Result<&'a IterJsonValue, String> {
+        self.val
+            .get(key)
+            .ok_or_else(|| format!("missing `{key}` in {}", self.ctx))
+    }
+
+    pub fn req_str(&self, key: &str) -> Result<String, String> {
+        self.val
+            .get(key)
+            .and_then(IterJsonValue::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("missing string `{key}` in {}", self.ctx))
+    }
+
+    pub fn opt_str(&self, key: &str) -> Result<Option<String>, String> {
+        match self.val.get(key) {
+            None => Ok(None),
+            Some(v) if v.is_null() => Ok(None),
+            Some(v) => v
+                .as_str()
+                .map(|s| Some(s.to_string()))
+                .ok_or_else(|| format!("expected string `{key}`")),
+        }
+    }
+
+    pub fn req_bool(&self, key: &str) -> Result<bool, String> {
+        self.val
+            .get(key)
+            .and_then(IterJsonValue::as_bool)
+            .ok_or_else(|| format!("missing bool `{key}` in {}", self.ctx))
+    }
+
+    pub fn opt_bool_or(&self, key: &str, default: bool) -> Result<bool, String> {
+        match self.val.get(key) {
+            None => Ok(default),
+            Some(b) => b.as_bool().ok_or_else(|| format!("expected bool `{key}`")),
+        }
+    }
+
+    pub fn req_array(&self, key: &str) -> Result<&'a [IterJsonValue], String> {
+        self.val
+            .get(key)
+            .and_then(IterJsonValue::as_array)
+            .ok_or_else(|| format!("missing array `{key}` in {}", self.ctx))
+    }
+
+    pub fn opt_bool_vec(&self, key: &str) -> Result<Option<Vec<bool>>, String> {
+        match self.val.get(key) {
+            None => Ok(None),
+            Some(v) if v.is_null() => Ok(None),
+            Some(v) => {
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| format!("expected array `{key}`"))?;
+                let mut bs = Vec::with_capacity(arr.len());
+                for item in arr {
+                    bs.push(
+                        item.as_bool()
+                            .ok_or_else(|| format!("expected bool in {key}"))?,
+                    );
+                }
+                Ok(Some(bs))
+            }
+        }
     }
 }
 
 pub fn parse_manifest_file_iter(raw: &str) -> Result<ManifestFile, String> {
-    let root = IterJsonValue::parse_unique(raw, "ManifestFile")?;
-    let suite_version = json_field_str(&root, "suite_version", "ManifestFile")?;
-    let date = json_field_str(&root, "date", "ManifestFile")?;
+    let root_val = IterJsonValue::parse_unique(raw, "ManifestFile")?;
+    let root = IterJsonObj::new(&root_val, "ManifestFile");
+    let suite_version = root.req_str("suite_version")?;
+    let date = root.req_str("date")?;
 
-    let policies_arr = root
-        .get("policies")
-        .and_then(IterJsonValue::as_array)
-        .ok_or_else(|| "missing array `policies` in ManifestFile".to_string())?;
+    let policies_arr = root.req_array("policies")?;
     if policies_arr.is_empty() {
         return Err("ManifestFile `policies` must be non-empty".to_string());
     }
     let mut policies = Vec::with_capacity(policies_arr.len());
-    for p in policies_arr {
-        let id = json_field_str(p, "id", "ManifestPolicy")?;
-        let family = json_field_str(p, "family", "ManifestPolicy")?;
-        let engine = json_field_str(p, "engine", "ManifestPolicy")?;
-        let policy_path = json_field_str(p, "policy_path", "ManifestPolicy")?;
-        let description = json_field_str(p, "description", "ManifestPolicy")?;
-        let expected_static_check = p
-            .get("expected_static_check")
-            .ok_or_else(|| "missing `expected_static_check` in ManifestPolicy".to_string())?
-            .clone();
-        let required_event_schema = json_field_str(p, "required_event_schema", "ManifestPolicy")?;
-        let pinned_oracle_classification =
-            json_field_str(p, "pinned_oracle_classification", "ManifestPolicy")?;
-        let refs_arr = p
-            .get("counterexample_refs")
-            .and_then(IterJsonValue::as_array)
-            .ok_or_else(|| "missing array `counterexample_refs` in ManifestPolicy".to_string())?;
+    for p_val in policies_arr {
+        let p = IterJsonObj::new(p_val, "ManifestPolicy");
+        let refs_arr = p.req_array("counterexample_refs")?;
         let mut counterexample_refs = Vec::with_capacity(refs_arr.len());
         for r in refs_arr {
             counterexample_refs.push(
@@ -311,8 +365,6 @@ pub fn parse_manifest_file_iter(raw: &str) -> Result<ManifestFile, String> {
             Some(v) if v.is_null() => None,
             Some(v) => Some(IntervalSpec::from_iter_json(v)?),
         };
-        let temporal_trace_path = json_field_str_opt(p, "temporal_trace_path")?;
-
         let micro_traces = match p.get("micro_traces") {
             None => Vec::new(),
             Some(v) => {
@@ -320,32 +372,8 @@ pub fn parse_manifest_file_iter(raw: &str) -> Result<ManifestFile, String> {
                     .as_array()
                     .ok_or_else(|| "expected array `micro_traces` in ManifestPolicy".to_string())?;
                 let mut out = Vec::with_capacity(arr.len());
-                for mt in arr {
-                    let _ = mt.as_unique_object("ManifestTraceCase")?;
-                    let trace_path = json_field_str(mt, "trace_path", "ManifestTraceCase")?;
-                    let partition = match mt.get("partition") {
-                        None => false,
-                        Some(b) => b
-                            .as_bool()
-                            .ok_or_else(|| "expected bool `partition`".to_string())?,
-                    };
-                    let expected_verdicts = match mt.get("expected_verdicts") {
-                        None => None,
-                        Some(ev) if ev.is_null() => None,
-                        Some(ev) => {
-                            let arr = ev
-                                .as_array()
-                                .ok_or_else(|| "expected array `expected_verdicts`".to_string())?;
-                            let mut bs = Vec::with_capacity(arr.len());
-                            for item in arr {
-                                bs.push(
-                                    item.as_bool()
-                                        .ok_or_else(|| "expected bool in expected_verdicts".to_string())?,
-                                );
-                            }
-                            Some(bs)
-                        }
-                    };
+                for mt_val in arr {
+                    let mt = IterJsonObj::from_unique(mt_val, "ManifestTraceCase")?;
                     let expected_leaf_verdicts = match mt.get("expected_leaf_verdicts") {
                         None => None,
                         Some(el) if el.is_null() => None,
@@ -364,13 +392,12 @@ pub fn parse_manifest_file_iter(raw: &str) -> Result<ManifestFile, String> {
                             Some(map)
                         }
                     };
-                    let expected_error = json_field_str_opt(mt, "expected_error")?;
                     out.push(ManifestTraceCase {
-                        trace_path,
-                        partition,
-                        expected_verdicts,
+                        trace_path: mt.req_str("trace_path")?,
+                        partition: mt.opt_bool_or("partition", false)?,
+                        expected_verdicts: mt.opt_bool_vec("expected_verdicts")?,
                         expected_leaf_verdicts,
-                        expected_error,
+                        expected_error: mt.opt_str("expected_error")?,
                     });
                 }
                 out
@@ -378,35 +405,32 @@ pub fn parse_manifest_file_iter(raw: &str) -> Result<ManifestFile, String> {
         };
 
         policies.push(ManifestPolicy {
-            id,
-            family,
-            engine,
-            policy_path,
-            description,
-            expected_static_check,
-            required_event_schema,
-            pinned_oracle_classification,
+            id: p.req_str("id")?,
+            family: p.req_str("family")?,
+            engine: p.req_str("engine")?,
+            policy_path: p.req_str("policy_path")?,
+            description: p.req_str("description")?,
+            expected_static_check: p.req_val("expected_static_check")?.clone(),
+            required_event_schema: p.req_str("required_event_schema")?,
+            pinned_oracle_classification: p.req_str("pinned_oracle_classification")?,
             counterexample_refs,
             temporal_interval,
-            temporal_trace_path,
+            temporal_trace_path: p.opt_str("temporal_trace_path")?,
             micro_traces,
         });
     }
 
-    let neg_arr = root
-        .get("negative_trace_rejections")
-        .and_then(IterJsonValue::as_array)
-        .ok_or_else(|| "missing array `negative_trace_rejections` in ManifestFile".to_string())?;
+    let neg_arr = root.req_array("negative_trace_rejections")?;
     if neg_arr.is_empty() {
         return Err("ManifestFile `negative_trace_rejections` must be non-empty".to_string());
     }
     let mut negative_trace_rejections = Vec::with_capacity(neg_arr.len());
-    for n in neg_arr {
-        let _ = n.as_unique_object("NegativeTraceSpec")?;
+    for n_val in neg_arr {
+        let neg = IterJsonObj::from_unique(n_val, "NegativeTraceSpec")?;
         negative_trace_rejections.push(NegativeTraceSpec {
-            engine: json_field_str(n, "engine", "NegativeTraceSpec")?,
-            trace_path: json_field_str(n, "trace_path", "NegativeTraceSpec")?,
-            expected_error_substr: json_field_str(n, "expected_error_substr", "NegativeTraceSpec")?,
+            engine: neg.req_str("engine")?,
+            trace_path: neg.req_str("trace_path")?,
+            expected_error_substr: neg.req_str("expected_error_substr")?,
         });
     }
 
@@ -418,21 +442,51 @@ pub fn parse_manifest_file_iter(raw: &str) -> Result<ManifestFile, String> {
     })
 }
 
-fn load_core_formula(path: &Path) -> Result<CoreFormula, String> {
+pub fn load_manifest_file(path: &Path) -> Result<ManifestFile, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read `{}`: {e}", path.display()))?;
+    parse_manifest_file_iter(&raw)
+}
+
+pub fn load_core_formula(path: &Path) -> Result<CoreFormula, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("read `{}`: {e}", path.display()))?;
     let spec = parse_core_formula_spec_iter(&raw)
         .map_err(|e| format!("parse `{}`: {e}", path.display()))?;
     spec.to_core_formula()
 }
 
-fn load_core_trace(path: &Path) -> Result<IndexedTrace, String> {
+pub fn load_core_trace(path: &Path) -> Result<IndexedTrace, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("read `{}`: {e}", path.display()))?;
     parse_core_trace_str(&raw)
 }
 
+fn eval_z3_summary(
+    answers: &[bool],
+    queries: &[SmtQuery],
+    chunk_size: usize,
+) -> Result<Z3Summary, String> {
+    let mut summary = Z3Summary::default();
+    let step = chunk_size.max(1);
+    for (ans_chunk, q_chunk) in answers.chunks(step).zip(queries.chunks(step)) {
+        let statuses = run_z3_queries(q_chunk, 10_000)?;
+        for (&ans, &st) in ans_chunk.iter().zip(statuses.iter()) {
+            summary.record(ans, st);
+        }
+    }
+    Ok(summary)
+}
+
+fn m_guard_adom(inner: CoreFormula) -> CoreFormula {
+    CoreFormula::ExAdom(Box::new(CoreFormula::ExAdom(Box::new(CoreFormula::Conj(
+        Box::new(CoreFormula::Rel {
+            rel: "M".to_string(),
+            args: vec![1, 0],
+        }),
+        Box::new(inner),
+    )))))
+}
+
 fn run_random_core_z3_suite(seed: u64, count: usize) -> Result<Z3Summary, String> {
     let mut rng = SplitMix64(seed ^ 0xA5A5_5A5A_1234_5678);
-    let mut summary = Z3Summary::default();
     let mut queries = Vec::new();
     let mut rust_answers = Vec::new();
 
@@ -440,46 +494,29 @@ fn run_random_core_z3_suite(seed: u64, count: usize) -> Result<Z3Summary, String
     let diff_minus_c = Poly::var(0).sub(Poly::var(1)).sub(Poly::var(2));
     let calib_formula = CoreFormula::ExR(Box::new(CoreFormula::Neg(Box::new(CoreFormula::Once(
         Interval::closed(ExactRat::zero(), ExactRat::from_i64(5)),
-        Box::new(CoreFormula::ExAdom(Box::new(CoreFormula::ExAdom(Box::new(
-            CoreFormula::Conj(
-                Box::new(CoreFormula::Rel {
-                    rel: "M".to_string(),
-                    args: vec![1, 0],
-                }),
-                Box::new(CoreFormula::Neg(Box::new(CoreFormula::Conj(
-                    Box::new(CoreFormula::Atom(ArithAtom::new(
-                        CmpOp::Le,
-                        diff_minus_c.clone(),
-                        Poly::constant(ExactRat::new(1, 4)),
-                    ))),
-                    Box::new(CoreFormula::Atom(ArithAtom::new(
-                        CmpOp::Ge,
-                        diff_minus_c,
-                        Poly::constant(ExactRat::new(-1, 4)),
-                    ))),
-                )))),
-            ),
+        Box::new(m_guard_adom(CoreFormula::Neg(Box::new(CoreFormula::Conj(
+            Box::new(CoreFormula::Atom(ArithAtom::new(
+                CmpOp::Le,
+                diff_minus_c.clone(),
+                Poly::constant(ExactRat::new(1, 4)),
+            ))),
+            Box::new(CoreFormula::Atom(ArithAtom::new(
+                CmpOp::Ge,
+                diff_minus_c,
+                Poly::constant(ExactRat::new(-1, 4)),
+            ))),
         ))))),
     )))));
     let calib_plan = compile_lra(&calib_formula).map_err(|e| format!("compile calib: {e:?}"))?;
 
     // Negated quantifier formula: Neg(ExR(Once_[0,5](ExAdom(ExAdom(M(x,y) && z == y)))))
-    // Tests SMT-LIB2 non-hoisting of negated quantifiers + two-sided temporal + Tp.
     let neg_ex_formula = CoreFormula::Neg(Box::new(CoreFormula::ExR(Box::new(CoreFormula::Once(
         Interval::closed(ExactRat::zero(), ExactRat::from_i64(5)),
-        Box::new(CoreFormula::ExAdom(Box::new(CoreFormula::ExAdom(Box::new(
-            CoreFormula::Conj(
-                Box::new(CoreFormula::Rel {
-                    rel: "M".to_string(),
-                    args: vec![1, 0],
-                }),
-                Box::new(CoreFormula::Atom(ArithAtom::new(
-                    CmpOp::Eq,
-                    Poly::var(2),
-                    Poly::var(0),
-                ))),
-            ),
-        ))))),
+        Box::new(m_guard_adom(CoreFormula::Atom(ArithAtom::new(
+            CmpOp::Eq,
+            Poly::var(2),
+            Poly::var(0),
+        )))),
     )))));
     let neg_ex_plan = compile_lra(&neg_ex_formula).map_err(|e| format!("compile neg_ex: {e:?}"))?;
 
@@ -487,35 +524,19 @@ fn run_random_core_z3_suite(seed: u64, count: usize) -> Result<Z3Summary, String
     let two_sided_formula = CoreFormula::ExR(Box::new(CoreFormula::Conj(
         Box::new(CoreFormula::Once(
             Interval::closed(ExactRat::zero(), ExactRat::from_i64(3)),
-            Box::new(CoreFormula::ExAdom(Box::new(CoreFormula::ExAdom(Box::new(
-                CoreFormula::Conj(
-                    Box::new(CoreFormula::Rel {
-                        rel: "M".to_string(),
-                        args: vec![1, 0],
-                    }),
-                    Box::new(CoreFormula::Atom(ArithAtom::new(
-                        CmpOp::Ge,
-                        Poly::var(2),
-                        Poly::var(0),
-                    ))),
-                ),
-            ))))),
+            Box::new(m_guard_adom(CoreFormula::Atom(ArithAtom::new(
+                CmpOp::Ge,
+                Poly::var(2),
+                Poly::var(0),
+            )))),
         )),
         Box::new(CoreFormula::Eventually(
             Interval::closed(ExactRat::zero(), ExactRat::from_i64(3)),
-            Box::new(CoreFormula::ExAdom(Box::new(CoreFormula::ExAdom(Box::new(
-                CoreFormula::Conj(
-                    Box::new(CoreFormula::Rel {
-                        rel: "M".to_string(),
-                        args: vec![1, 0],
-                    }),
-                    Box::new(CoreFormula::Atom(ArithAtom::new(
-                        CmpOp::Le,
-                        Poly::var(2),
-                        Poly::var(0),
-                    ))),
-                ),
-            ))))),
+            Box::new(m_guard_adom(CoreFormula::Atom(ArithAtom::new(
+                CmpOp::Le,
+                Poly::var(2),
+                Poly::var(0),
+            )))),
         )),
     )));
     let two_sided_plan =
@@ -525,26 +546,18 @@ fn run_random_core_z3_suite(seed: u64, count: usize) -> Result<Z3Summary, String
     let nested_formula = CoreFormula::ExR(Box::new(CoreFormula::ExR(Box::new(CoreFormula::Conj(
         Box::new(CoreFormula::Once(
             Interval::closed(ExactRat::zero(), ExactRat::from_i64(4)),
-            Box::new(CoreFormula::ExAdom(Box::new(CoreFormula::ExAdom(Box::new(
-                CoreFormula::Conj(
-                    Box::new(CoreFormula::Rel {
-                        rel: "M".to_string(),
-                        args: vec![1, 0],
-                    }),
-                    Box::new(CoreFormula::Conj(
-                        Box::new(CoreFormula::Atom(ArithAtom::new(
-                            CmpOp::Eq,
-                            Poly::var(3),
-                            Poly::var(1),
-                        ))),
-                        Box::new(CoreFormula::Atom(ArithAtom::new(
-                            CmpOp::Eq,
-                            Poly::var(2),
-                            Poly::var(0).sub(Poly::var(3)),
-                        ))),
-                    )),
-                ),
-            ))))),
+            Box::new(m_guard_adom(CoreFormula::Conj(
+                Box::new(CoreFormula::Atom(ArithAtom::new(
+                    CmpOp::Eq,
+                    Poly::var(3),
+                    Poly::var(1),
+                ))),
+                Box::new(CoreFormula::Atom(ArithAtom::new(
+                    CmpOp::Eq,
+                    Poly::var(2),
+                    Poly::var(0).sub(Poly::var(3)),
+                ))),
+            ))),
         )),
         Box::new(CoreFormula::Atom(ArithAtom::new(
             CmpOp::Ge,
@@ -554,17 +567,17 @@ fn run_random_core_z3_suite(seed: u64, count: usize) -> Result<Z3Summary, String
     )))));
     let nested_plan = compile_lra(&nested_formula).map_err(|e| format!("compile nested: {e:?}"))?;
 
+    let suites = [
+        (&calib_formula, &calib_plan),
+        (&neg_ex_formula, &neg_ex_plan),
+        (&two_sided_formula, &two_sided_plan),
+        (&nested_formula, &nested_plan),
+    ];
     for case_idx in 0..count {
         let len = rng.gen_range_i64(2, 6) as usize;
         let sat_bias = rng.gen_bool(1, 2);
         let tr = gen_unseen_calibration_trace(rng.next_u64(), len, sat_bias);
-        let selector = case_idx % 4;
-        let (formula, plan) = match selector {
-            0 => (&calib_formula, &calib_plan),
-            1 => (&neg_ex_formula, &neg_ex_plan),
-            2 => (&two_sided_formula, &two_sided_plan),
-            _ => (&nested_formula, &nested_plan),
-        };
+        let (formula, plan) = suites[case_idx % suites.len()];
         let ans_vec = try_eval_plan_trace(plan, &tr, &[])
             .map_err(|e| format!("random core try_eval_plan_trace: {e:?}"))?;
         rust_answers.extend(ans_vec);
@@ -572,15 +585,7 @@ fn run_random_core_z3_suite(seed: u64, count: usize) -> Result<Z3Summary, String
     }
 
     // Batch Z3 checks in chunks of 100 to keep command pipes crisp.
-    for chunk_idx in (0..queries.len()).step_by(100) {
-        let end = (chunk_idx + 100).min(queries.len());
-        let statuses = run_z3_queries(&queries[chunk_idx..end], 10_000)?;
-        for (&ans, &st) in rust_answers[chunk_idx..end].iter().zip(statuses.iter()) {
-            summary.record(ans, st);
-        }
-    }
-
-    Ok(summary)
+    eval_z3_summary(&rust_answers, &queries, 100)
 }
 
 fn run_random_helly_z3_suite(seed: u64, count: usize) -> Result<Z3Summary, String> {
@@ -651,12 +656,7 @@ fn run_random_helly_z3_suite(seed: u64, count: usize) -> Result<Z3Summary, Strin
         }
     }
 
-    let z3_out = run_z3_queries(&smts, 10_000)?;
-    let mut summary = Z3Summary::default();
-    for (&ans, &st) in exact_ans.iter().zip(z3_out.iter()) {
-        summary.record(ans, st);
-    }
-    Ok(summary)
+    eval_z3_summary(&exact_ans, &smts, smts.len())
 }
 
 fn run_cli_cmd(crv_bin: &Path, args: &[&str]) -> Result<(i32, String, String, String), String> {
@@ -671,6 +671,374 @@ fn run_cli_cmd(crv_bin: &Path, args: &[&str]) -> Result<(i32, String, String, St
     Ok((code, stdout, stderr, cmd_str))
 }
 
+fn measure_fallible<R>(
+    warmup: usize,
+    timed: usize,
+    mut f: impl FnMut() -> Result<R, String>,
+) -> Result<(R, TimingStats), String> {
+    for _ in 0..warmup {
+        let _ = std::hint::black_box(f()?);
+    }
+    let mut samples_ns = Vec::with_capacity(timed);
+    let mut last = None;
+    for _ in 0..timed {
+        let t0 = Instant::now();
+        let res = f()?;
+        samples_ns.push(t0.elapsed().as_nanos());
+        last = Some(res);
+    }
+    let out = last.ok_or_else(|| "missing timed sample".to_string())?;
+    Ok((out, compute_timing_stats(warmup, &samples_ns)))
+}
+
+fn run_eval_temporal_since_json(
+    crv_bin: &Path,
+    tr_str: &str,
+    iv_str: &str,
+    mode: &str,
+) -> Result<(Option<Vec<bool>>, i32, String, String), String> {
+    let (code, stdout, stderr, cmd_str) = run_cli_cmd(
+        crv_bin,
+        &[
+            "eval-temporal",
+            "--trace",
+            tr_str,
+            "--op",
+            "since",
+            "--interval",
+            iv_str,
+            "--mode",
+            mode,
+            "--json",
+        ],
+    )?;
+    let parsed_v = if code == 0 {
+        IterJsonValue::parse_unique(&stdout, "eval-temporal")
+            .ok()
+            .and_then(|v| parse_bool_vec_iter(v.get("verdicts")?))
+    } else {
+        None
+    };
+    Ok((parsed_v, code, stderr, cmd_str))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_core_policy(
+    pol: &ManifestPolicy,
+    pol_path: &Path,
+    benchmarks_dir: &Path,
+    crv_bin: &Path,
+    seed: u64,
+    warmup_runs: usize,
+    timed_runs: usize,
+    cli_checks: &mut Vec<CliValidationRow>,
+    temporal_since_cli_checks: &mut usize,
+) -> Result<(Claim1PolicyRow, Z3Summary), String> {
+    let formula = load_core_formula(pol_path)?;
+    let past_only = formula.is_past_only();
+    let event_guarded_adom = formula.event_guarded_adom();
+
+    let (plan, compile_stats) = measure_fallible(warmup_runs, timed_runs, || {
+        compile_lra(&formula).map_err(format_compile_error)
+    })?;
+
+    let sc = IterJsonObj::new(&pol.expected_static_check, &pol.id);
+    let exp_past_only = sc.req_bool("past_only")?;
+    let exp_guarded = sc.req_bool("event_guarded_adom")?;
+    let exp_past_h = sc.req_str("past_horizon")?;
+    let exp_fut_h = sc.req_str("future_horizon")?;
+    if past_only != exp_past_only
+        || event_guarded_adom != exp_guarded
+        || plan.past().to_string() != exp_past_h
+        || plan.future().to_string() != exp_fut_h
+    {
+        return Err(format!(
+            "static check mismatch on {}: got past_only={past_only} guarded={event_guarded_adom} ({}, {})",
+            pol.id, plan.past(), plan.future()
+        ));
+    }
+
+    let mut loaded_traces: Vec<(String, IndexedTrace, Option<Vec<bool>>)> = Vec::new();
+    for mc in &pol.micro_traces {
+        let tr = load_core_trace(&benchmarks_dir.join(&mc.trace_path))?;
+        loaded_traces.push((mc.trace_path.clone(), tr, mc.expected_verdicts.clone()));
+    }
+    if pol.id == "P3.2a" {
+        for u_idx in 0..5usize {
+            let tr = gen_unseen_calibration_trace(
+                seed ^ (0x5150_0000 + u_idx as u64),
+                6,
+                u_idx % 2 == 0,
+            );
+            loaded_traces.push((format!("generated_unseen_calib_{u_idx}"), tr, None));
+        }
+    }
+
+    let ((total_pts, expected_mismatches, per_trace_verdicts), eval_stats) =
+        measure_fallible(warmup_runs, timed_runs, || {
+            let mut total_pts = 0usize;
+            let mut mismatches = 0usize;
+            let mut per_trace_verdicts = Vec::with_capacity(loaded_traces.len());
+            for (label, tr, exp_opt) in &loaded_traces {
+                let vs = try_eval_plan_trace(&plan, tr, &[])
+                    .map_err(|e| format!("claim1 try_eval_plan_trace `{}`: {e:?}", pol.id))?;
+                total_pts += vs.len();
+                if exp_opt.as_ref().is_some_and(|exp| &vs != exp) {
+                    mismatches += 1;
+                }
+                per_trace_verdicts.push((label.clone(), vs));
+            }
+            Ok((total_pts, mismatches, per_trace_verdicts))
+        })?;
+
+    let mut smts = Vec::new();
+    let mut rust_ans = Vec::new();
+    for ((_, tr, _), (_, vs)) in loaded_traces.iter().zip(per_trace_verdicts.iter()) {
+        rust_ans.extend_from_slice(vs);
+        smts.extend(core_formula_to_smt_queries_batch(&formula, tr, &[])?);
+    }
+    let pol_z3 = eval_z3_summary(&rust_ans, &smts, smts.len())?;
+
+    let pol_str = pol_path.to_str().unwrap();
+    let (code, stdout, stderr, cmd_str) =
+        run_cli_cmd(crv_bin, &["check-policy", "--policy", pol_str, "--json"])?;
+    let cli_ok = code == 0
+        && IterJsonValue::parse_unique(&stdout, "check-policy")
+            .map(|v| {
+                v.get("valid").and_then(IterJsonValue::as_bool) == Some(true)
+                    && v.get("past_horizon").and_then(IterJsonValue::as_str)
+                        == Some(exp_past_h.as_str())
+                    && v.get("future_horizon").and_then(IterJsonValue::as_str)
+                        == Some(exp_fut_h.as_str())
+            })
+            .unwrap_or(false);
+    cli_checks.push(CliValidationRow {
+        check_name: format!("check-policy:{}", pol.id),
+        command: cmd_str,
+        passed: cli_ok,
+        detail: if cli_ok {
+            format!("valid=true ({exp_past_h}, {exp_fut_h})")
+        } else {
+            format!("exit={code} stderr={stderr}")
+        },
+    });
+
+    if !pol.micro_traces.is_empty() {
+        let mut cli_args: Vec<String> = vec![
+            "eval-core".to_string(),
+            "--policy".to_string(),
+            pol_str.to_string(),
+        ];
+        for mc in &pol.micro_traces {
+            cli_args.push("--trace".to_string());
+            cli_args.push(benchmarks_dir.join(&mc.trace_path).display().to_string());
+        }
+        cli_args.push("--json".to_string());
+        let arg_refs: Vec<&str> = cli_args.iter().map(String::as_str).collect();
+        let (ec, eo, ee, ec_cmd) = run_cli_cmd(crv_bin, &arg_refs)?;
+        let eval_cli_ok = ec == 0
+            && IterJsonValue::parse_unique(&eo, "eval-core")
+                .map(|rep| {
+                    let manifest_expected: Vec<Option<&[bool]>> = pol
+                        .micro_traces
+                        .iter()
+                        .map(|mc| mc.expected_verdicts.as_deref())
+                        .collect();
+                    let ref_slices: Vec<&[bool]> = per_trace_verdicts
+                        .iter()
+                        .take(pol.micro_traces.len())
+                        .map(|(_, vs)| vs.as_slice())
+                        .collect();
+                    eval_core_report_matches_with_fallback(&rep, &manifest_expected, &ref_slices)
+                })
+                .unwrap_or(false);
+        cli_checks.push(CliValidationRow {
+            check_name: format!("eval-core:{}", pol.id),
+            command: ec_cmd,
+            passed: eval_cli_ok,
+            detail: if eval_cli_ok {
+                format!("{} micro trace(s) matched", pol.micro_traces.len())
+            } else {
+                format!("exit={ec} stderr={ee}")
+            },
+        });
+    }
+
+    if let (Some(iv_val), Some(t_rel)) = (&pol.temporal_interval, &pol.temporal_trace_path) {
+        let iv_str = serde_json::to_string(iv_val).map_err(|e| e.to_string())?;
+        let iv = iv_val.to_interval()?;
+        let tr_abs = benchmarks_dir.join(t_rel);
+        let tr_str = tr_abs.to_str().unwrap();
+        let raw_temporal_trace = fs::read_to_string(&tr_abs)
+            .map_err(|e| format!("read `{}`: {e}", tr_abs.display()))?;
+        let (t_ts, t_theta, t_eta) = parse_temporal_trace_str(&raw_temporal_trace)?;
+        let ref_verdicts = direct_since_ref(&t_ts, &t_theta, &t_eta, &iv);
+        let par_verdicts =
+            parallel_since_with_mode(&t_ts, &t_theta, &t_eta, &iv, ScanMode::MergeRank);
+        if ref_verdicts != par_verdicts {
+            return Err(format!(
+                "eval-temporal independent reference disagreement on `{}`",
+                pol.id
+            ));
+        }
+        let manifest_exp = pol
+            .micro_traces
+            .first()
+            .and_then(|m| m.expected_verdicts.as_deref());
+        let mut mode_outputs: Vec<(String, Vec<bool>)> = Vec::new();
+        for mode in ["merge", "bsearch", "since-queue", "cuda-sim-bsearch", "cuda-sim-merge"] {
+            let (parsed_v, tc, te, tcmd) =
+                run_eval_temporal_since_json(crv_bin, tr_str, &iv_str, mode)?;
+            let ok = eval_temporal_verdict_matches(parsed_v.as_deref(), &ref_verdicts, manifest_exp);
+            if let Some(v) = parsed_v {
+                mode_outputs.push((mode.to_string(), v));
+            }
+            cli_checks.push(CliValidationRow {
+                check_name: format!("eval-temporal:{}:{mode}", pol.id),
+                command: tcmd,
+                passed: ok,
+                detail: if ok {
+                    "parity ok".to_string()
+                } else {
+                    format!("exit={tc} err={te}")
+                },
+            });
+            *temporal_since_cli_checks += 1;
+        }
+        let (sc, _so, se, scmd) = run_cli_cmd(
+            crv_bin,
+            &[
+                "eval-temporal",
+                "--trace",
+                tr_str,
+                "--op",
+                "since",
+                "--interval",
+                &iv_str,
+                "--mode",
+                "single-anchor",
+            ],
+        )?;
+        let rej_ok = sc != 0 && se.contains("0 in interval");
+        cli_checks.push(CliValidationRow {
+            check_name: format!("eval-temporal:{}:single-anchor-reject", pol.id),
+            command: scmd,
+            passed: rej_ok,
+            detail: if rej_ok {
+                "rejected 0 not in I cleanly".to_string()
+            } else {
+                se
+            },
+        });
+        *temporal_since_cli_checks += 1;
+        let all_modes_matched_ref =
+            mode_outputs.len() == 5 && mode_outputs.iter().all(|(_, v)| v == &ref_verdicts);
+        cli_checks.push(CliValidationRow {
+            check_name: format!("eval-temporal:{}:all-modes-vs-ref", pol.id),
+            command: format!("direct_since_ref & parallel_since_with_mode ({})", pol.id),
+            passed: all_modes_matched_ref,
+            detail: if all_modes_matched_ref {
+                format!("all 5 modes matched {} reference verdicts", ref_verdicts.len())
+            } else {
+                format!("mode_outputs len={}", mode_outputs.len())
+            },
+        });
+        *temporal_since_cli_checks += 1;
+    }
+
+    let row = Claim1PolicyRow {
+        policy_id: pol.id.clone(),
+        family: pol.family.clone(),
+        compile_count: 1,
+        recompile_count: 0,
+        runtime_smt_calls: 0,
+        past_only,
+        event_guarded_adom,
+        past_horizon: plan.past().to_string(),
+        future_horizon: plan.future().to_string(),
+        compile_stats,
+        eval_traces_count: loaded_traces.len(),
+        eval_total_points: total_pts,
+        eval_stats,
+        expected_verdict_mismatches: expected_mismatches,
+        z3_summary: pol_z3.clone(),
+    };
+    Ok((row, pol_z3))
+}
+
+fn eval_dogwood_policy(
+    pol: &ManifestPolicy,
+    pol_path: &Path,
+    benchmarks_dir: &Path,
+    crv_bin: &Path,
+    cli_checks: &mut Vec<CliValidationRow>,
+) -> Result<bool, String> {
+    let pol_str = pol_path.to_str().unwrap();
+    for mc in &pol.micro_traces {
+        let tr_abs = benchmarks_dir.join(&mc.trace_path);
+        let tr_str = tr_abs.to_str().unwrap();
+        if let Some(exp_err) = &mc.expected_error {
+            let mut args = vec!["eval-dogwood", "--policy", pol_str, "--trace", tr_str];
+            if mc.partition {
+                args.push("--partition");
+            }
+            let (code, _out, err, cmd_str) = run_cli_cmd(crv_bin, &args)?;
+            let ok = code != 0 && err.contains(exp_err);
+            cli_checks.push(CliValidationRow {
+                check_name: format!("eval-dogwood-reject:{}", pol.id),
+                command: cmd_str,
+                passed: ok,
+                detail: if ok {
+                    format!("rejected with {exp_err}")
+                } else {
+                    format!("exit={code} stderr={err}")
+                },
+            });
+        } else {
+            let fallback_map;
+            let (exp_map, source_label) = match &mc.expected_leaf_verdicts {
+                Some(m) => (m, "manifest"),
+                None => {
+                    fallback_map =
+                        compute_dogwood_reference_verdicts(pol_path, &tr_abs, mc.partition)?;
+                    (&fallback_map, "ref_oracle")
+                }
+            };
+            for eval_mode in ["adapter", "bool", "rows"] {
+                let mut args = vec![
+                    "eval-dogwood",
+                    "--policy",
+                    pol_str,
+                    "--trace",
+                    tr_str,
+                    "--eval-mode",
+                    eval_mode,
+                    "--json",
+                ];
+                if mc.partition {
+                    args.push("--partition");
+                }
+                let (code, out, err, cmd_str) = run_cli_cmd(crv_bin, &args)?;
+                let ok = code == 0
+                    && IterJsonValue::parse_unique(&out, "eval-dogwood")
+                        .map(|v| eval_dogwood_report_matches_expected(&v, exp_map))
+                        .unwrap_or(false);
+                cli_checks.push(CliValidationRow {
+                    check_name: format!("eval-dogwood:{}:{}:{eval_mode}", pol.id, mc.trace_path),
+                    command: cmd_str,
+                    passed: ok,
+                    detail: if ok {
+                        format!("matched {} leaves ({source_label})", exp_map.len())
+                    } else {
+                        format!("exit={code} out={out} err={err}")
+                    },
+                });
+            }
+        }
+    }
+    Ok(!pol.micro_traces.is_empty())
+}
+
 pub fn run_claim12(
     _repo_root: &Path,
     benchmarks_dir: &Path,
@@ -680,10 +1048,7 @@ pub fn run_claim12(
     seed: u64,
 ) -> Result<Claim12Report, String> {
     crate::provenance::validate_profile(&provenance.profile)?;
-    let manifest_path = benchmarks_dir.join("policies/manifest.json");
-    let manifest_raw = fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("read `{}`: {e}", manifest_path.display()))?;
-    let manifest: ManifestFile = parse_manifest_file_iter(&manifest_raw)?;
+    let manifest = load_manifest_file(&benchmarks_dir.join("policies/manifest.json"))?;
     if manifest.negative_trace_rejections.is_empty() {
         return Err("claim1-2 manifest must define non-empty `negative_trace_rejections`".to_string());
     }
@@ -704,330 +1069,24 @@ pub fn run_claim12(
         let pol_path = benchmarks_dir.join(&pol.policy_path);
         match pol.engine.as_str() {
             "core" => {
-                let formula = load_core_formula(&pol_path)?;
-                let past_only = formula.is_past_only();
-                let event_guarded_adom = formula.event_guarded_adom();
-
-                // Warmup + timed compile_lra runs
-                for _ in 0..warmup_runs {
-                    let _ = compile_lra(&formula).map_err(format_compile_error)?;
-                }
-                let mut compile_samples_ns = Vec::with_capacity(timed_runs);
-                let mut plan_opt = None;
-                for _ in 0..timed_runs {
-                    let t0 = Instant::now();
-                    let plan = compile_lra(&formula).map_err(format_compile_error)?;
-                    compile_samples_ns.push(t0.elapsed().as_nanos());
-                    plan_opt = Some(plan);
-                }
-                let plan = plan_opt.unwrap();
-                let compile_stats = compute_timing_stats(warmup_runs, &compile_samples_ns);
-
-                // Verify static metadata against manifest
-                let exp_past_only = pol
-                    .expected_static_check
-                    .get("past_only")
-                    .and_then(IterJsonValue::as_bool)
-                    .ok_or_else(|| format!("missing bool `past_only` on {}", pol.id))?;
-                let exp_guarded = pol
-                    .expected_static_check
-                    .get("event_guarded_adom")
-                    .and_then(IterJsonValue::as_bool)
-                    .ok_or_else(|| format!("missing bool `event_guarded_adom` on {}", pol.id))?;
-                let exp_past_h = pol
-                    .expected_static_check
-                    .get("past_horizon")
-                    .and_then(IterJsonValue::as_str)
-                    .ok_or_else(|| format!("missing string `past_horizon` on {}", pol.id))?;
-                let exp_fut_h = pol
-                    .expected_static_check
-                    .get("future_horizon")
-                    .and_then(IterJsonValue::as_str)
-                    .ok_or_else(|| format!("missing string `future_horizon` on {}", pol.id))?;
-                if past_only != exp_past_only
-                    || event_guarded_adom != exp_guarded
-                    || plan.past().to_string() != exp_past_h
-                    || plan.future().to_string() != exp_fut_h
-                {
-                    return Err(format!(
-                        "static check mismatch on {}: got past_only={past_only} guarded={event_guarded_adom} ({}, {})",
-                        pol.id, plan.past(), plan.future()
-                    ));
-                }
-
-                // Collect traces for compile-once reuse: manifest micro_traces + unseen generated traces for P3.2a/P3.1a
-                let mut loaded_traces: Vec<(String, IndexedTrace, Option<Vec<bool>>)> = Vec::new();
-                for mc in &pol.micro_traces {
-                    let tr_path = benchmarks_dir.join(&mc.trace_path);
-                    let tr = load_core_trace(&tr_path)?;
-                    loaded_traces.push((mc.trace_path.clone(), tr, mc.expected_verdicts.clone()));
-                }
-                if pol.id == "P3.2a" {
-                    for u_idx in 0..5usize {
-                        let sat = u_idx % 2 == 0;
-                        let tr = gen_unseen_calibration_trace(
-                            seed ^ (0x5150_0000 + u_idx as u64),
-                            6,
-                            sat,
-                        );
-                        loaded_traces.push((format!("generated_unseen_calib_{u_idx}"), tr, None));
-                    }
-                }
-
-                // Warmup + timed evaluation using the SINGLE compiled CTRAPlan (zero recompilation, zero runtime SMT)
-                let eval_single_pass = || -> Result<(usize, usize, Vec<(String, Vec<bool>)>), String> {
-                    let mut total_pts = 0usize;
-                    let mut mismatches = 0usize;
-                    let mut per_trace_verdicts = Vec::with_capacity(loaded_traces.len());
-                    for (label, tr, exp_opt) in &loaded_traces {
-                        let vs = try_eval_plan_trace(&plan, tr, &[])
-                            .map_err(|e| format!("claim1 try_eval_plan_trace `{}`: {e:?}", pol.id))?;
-                        total_pts += vs.len();
-                        if let Some(exp) = exp_opt {
-                            if &vs != exp {
-                                mismatches += 1;
-                            }
-                        }
-                        per_trace_verdicts.push((label.clone(), vs));
-                    }
-                    Ok((total_pts, mismatches, per_trace_verdicts))
-                };
-
-                for _ in 0..warmup_runs {
-                    let _ = eval_single_pass()?;
-                }
-                let mut eval_samples_ns = Vec::with_capacity(timed_runs);
-                let mut final_eval = None;
-                for _ in 0..timed_runs {
-                    let t0 = Instant::now();
-                    let res = eval_single_pass()?;
-                    eval_samples_ns.push(t0.elapsed().as_nanos());
-                    final_eval = Some(res);
-                }
-                let (total_pts, expected_mismatches, per_trace_verdicts) = final_eval.unwrap();
-                let eval_stats = compute_timing_stats(warmup_runs, &eval_samples_ns);
-
-                // Independent Z3 validation on every trace & every timepoint of this policy
-                let mut smts = Vec::new();
-                let mut rust_ans = Vec::new();
-                for ((_, tr, _), (_, vs)) in loaded_traces.iter().zip(per_trace_verdicts.iter()) {
-                    rust_ans.extend_from_slice(vs);
-                    smts.extend(core_formula_to_smt_queries_batch(&formula, tr, &[])?);
-                }
-                let statuses = run_z3_queries(&smts, 10_000)?;
-                let mut pol_z3 = Z3Summary::default();
-                for (&ans, &st) in rust_ans.iter().zip(statuses.iter()) {
-                    pol_z3.record(ans, st);
-                }
+                let (row, pol_z3) = eval_core_policy(
+                    pol,
+                    &pol_path,
+                    benchmarks_dir,
+                    crv_bin,
+                    seed,
+                    warmup_runs,
+                    timed_runs,
+                    &mut cli_checks,
+                    &mut temporal_since_cli_checks,
+                )?;
                 claim2_micro_z3.merge(&pol_z3);
-
-                // CLI check-policy verification
-                let pol_str = pol_path.to_str().unwrap();
-                let (code, stdout, stderr, cmd_str) =
-                    run_cli_cmd(crv_bin, &["check-policy", "--policy", pol_str, "--json"])?;
-                let cli_ok = if code == 0 {
-                    IterJsonValue::parse_unique(&stdout, "check-policy")
-                        .map(|v| {
-                            v.get("valid").and_then(IterJsonValue::as_bool) == Some(true)
-                                && v.get("past_horizon").and_then(IterJsonValue::as_str)
-                                    == Some(exp_past_h)
-                                && v.get("future_horizon").and_then(IterJsonValue::as_str)
-                                    == Some(exp_fut_h)
-                        })
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-                cli_checks.push(CliValidationRow {
-                    check_name: format!("check-policy:{}", pol.id),
-                    command: cmd_str,
-                    passed: cli_ok,
-                    detail: if cli_ok {
-                        format!("valid=true ({exp_past_h}, {exp_fut_h})")
-                    } else {
-                        format!("exit={code} stderr={stderr}")
-                    },
-                });
-
-                // CLI eval-core verification across all micro_traces in a single compile-once CLI call
-                if !pol.micro_traces.is_empty() {
-                    let mut cli_args: Vec<String> = vec![
-                        "eval-core".to_string(),
-                        "--policy".to_string(),
-                        pol_str.to_string(),
-                    ];
-                    for mc in &pol.micro_traces {
-                        cli_args.push("--trace".to_string());
-                        cli_args.push(benchmarks_dir.join(&mc.trace_path).display().to_string());
-                    }
-                    cli_args.push("--json".to_string());
-                    let arg_refs: Vec<&str> = cli_args.iter().map(String::as_str).collect();
-                    let (ec, eo, ee, ec_cmd) = run_cli_cmd(crv_bin, &arg_refs)?;
-                    let eval_cli_ok = if ec == 0 {
-                        IterJsonValue::parse_unique(&eo, "eval-core")
-                            .map(|rep| {
-                                let manifest_expected: Vec<Option<&[bool]>> = pol
-                                    .micro_traces
-                                    .iter()
-                                    .map(|mc| mc.expected_verdicts.as_deref())
-                                    .collect();
-                                let ref_slices: Vec<&[bool]> = per_trace_verdicts
-                                    .iter()
-                                    .take(pol.micro_traces.len())
-                                    .map(|(_, vs)| vs.as_slice())
-                                    .collect();
-                                eval_core_report_matches_with_fallback(
-                                    &rep,
-                                    &manifest_expected,
-                                    &ref_slices,
-                                )
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    cli_checks.push(CliValidationRow {
-                        check_name: format!("eval-core:{}", pol.id),
-                        command: ec_cmd,
-                        passed: eval_cli_ok,
-                        detail: if eval_cli_ok {
-                            format!("{} micro trace(s) matched", pol.micro_traces.len())
-                        } else {
-                            format!("exit={ec} stderr={ee}")
-                        },
-                    });
-                }
-
-                // If temporal_interval + temporal_trace_path are present (e.g. P2.2), check `crv eval-temporal` parity!
-                if let (Some(iv_val), Some(t_rel)) = (&pol.temporal_interval, &pol.temporal_trace_path) {
-                    let iv_str = serde_json::to_string(iv_val).map_err(|e| e.to_string())?;
-                    let iv = iv_val.to_interval()?;
-                    let tr_abs = benchmarks_dir.join(t_rel);
-                    let tr_str = tr_abs.to_str().unwrap();
-                    let raw_temporal_trace = fs::read_to_string(&tr_abs)
-                        .map_err(|e| format!("read `{}`: {e}", tr_abs.display()))?;
-                    let (t_ts, t_theta, t_eta) = parse_temporal_trace_str(&raw_temporal_trace)?;
-                    let ref_verdicts = direct_since_ref(&t_ts, &t_theta, &t_eta, &iv);
-                    let par_verdicts = parallel_since_with_mode(
-                        &t_ts,
-                        &t_theta,
-                        &t_eta,
-                        &iv,
-                        ScanMode::MergeRank,
-                    );
-                    if ref_verdicts != par_verdicts {
-                        return Err(format!(
-                            "eval-temporal independent reference disagreement on `{}`",
-                            pol.id
-                        ));
-                    }
-                    let manifest_exp = pol
-                        .micro_traces
-                        .first()
-                        .and_then(|m| m.expected_verdicts.as_deref());
-                    let mut mode_outputs: Vec<(String, Vec<bool>)> = Vec::new();
-                    for mode in ["merge", "bsearch", "since-queue", "cuda-sim-bsearch", "cuda-sim-merge"] {
-                        let (tc, to, te, tcmd) = run_cli_cmd(
-                            crv_bin,
-                            &[
-                                "eval-temporal",
-                                "--trace",
-                                tr_str,
-                                "--op",
-                                "since",
-                                "--interval",
-                                &iv_str,
-                                "--mode",
-                                mode,
-                                "--json",
-                            ],
-                        )?;
-                        let parsed_v = if tc == 0 {
-                            IterJsonValue::parse_unique(&to, "eval-temporal")
-                                .ok()
-                                .and_then(|v| parse_bool_vec_iter(v.get("verdicts")?))
-                        } else {
-                            None
-                        };
-                        let ok = eval_temporal_verdict_matches(
-                            parsed_v.as_deref(),
-                            &ref_verdicts,
-                            manifest_exp,
-                        );
-                        if let Some(v) = parsed_v {
-                            mode_outputs.push((mode.to_string(), v));
-                        }
-                        cli_checks.push(CliValidationRow {
-                            check_name: format!("eval-temporal:{}:{mode}", pol.id),
-                            command: tcmd,
-                            passed: ok,
-                            detail: if ok { "parity ok".to_string() } else { format!("exit={tc} err={te}") },
-                        });
-                        temporal_since_cli_checks += 1;
-                    }
-                    // Verify single-anchor cleanly rejects 0 not in interval
-                    let (sc, _so, se, scmd) = run_cli_cmd(
-                        crv_bin,
-                        &[
-                            "eval-temporal",
-                            "--trace",
-                            tr_str,
-                            "--op",
-                            "since",
-                            "--interval",
-                            &iv_str,
-                            "--mode",
-                            "single-anchor",
-                        ],
-                    )?;
-                    let rej_ok = sc != 0 && se.contains("0 in interval");
-                    cli_checks.push(CliValidationRow {
-                        check_name: format!("eval-temporal:{}:single-anchor-reject", pol.id),
-                        command: scmd,
-                        passed: rej_ok,
-                        detail: if rej_ok { "rejected 0 not in I cleanly".to_string() } else { se },
-                    });
-                    temporal_since_cli_checks += 1;
-                    let all_modes_matched_ref = mode_outputs.len() == 5
-                        && mode_outputs.iter().all(|(_, v)| v == &ref_verdicts);
-                    cli_checks.push(CliValidationRow {
-                        check_name: format!("eval-temporal:{}:all-modes-vs-ref", pol.id),
-                        command: format!("direct_since_ref & parallel_since_with_mode ({})", pol.id),
-                        passed: all_modes_matched_ref,
-                        detail: if all_modes_matched_ref {
-                            format!("all 5 modes matched {} reference verdicts", ref_verdicts.len())
-                        } else {
-                            format!("mode_outputs len={}", mode_outputs.len())
-                        },
-                    });
-                    temporal_since_cli_checks += 1;
-                }
-
-                claim1_rows.push(Claim1PolicyRow {
-                    policy_id: pol.id.clone(),
-                    family: pol.family.clone(),
-                    compile_count: 1,
-                    recompile_count: 0,
-                    runtime_smt_calls: 0,
-                    past_only,
-                    event_guarded_adom,
-                    past_horizon: plan.past().to_string(),
-                    future_horizon: plan.future().to_string(),
-                    compile_stats,
-                    eval_traces_count: loaded_traces.len(),
-                    eval_total_points: total_pts,
-                    eval_stats,
-                    expected_verdict_mismatches: expected_mismatches,
-                    z3_summary: pol_z3,
-                });
+                claim1_rows.push(row);
             }
             "core_error" => {
                 let pol_str = pol_path.to_str().unwrap();
-                let exp_err = pol
-                    .expected_static_check
-                    .get("error_kind")
-                    .and_then(IterJsonValue::as_str)
-                    .ok_or("missing error_kind")?;
+                let exp_err = IterJsonObj::new(&pol.expected_static_check, &pol.id)
+                    .req_str("error_kind")?;
                 let (code, stdout, stderr, cmd_str) =
                     run_cli_cmd(crv_bin, &["check-policy", "--policy", pol_str, "--json"])?;
                 let ok = code == 2
@@ -1036,7 +1095,7 @@ pub fn run_claim12(
                             v.get("valid").and_then(IterJsonValue::as_bool) == Some(false)
                                 && v.get("error")
                                     .and_then(IterJsonValue::as_str)
-                                    .is_some_and(|e| e.contains(exp_err))
+                                    .is_some_and(|e| e.contains(exp_err.as_str()))
                         })
                         .unwrap_or(false);
                 cli_checks.push(CliValidationRow {
@@ -1052,84 +1111,14 @@ pub fn run_claim12(
                 policy_error_rejection_checks += 1;
             }
             "dogwood" => {
-                let pol_str = pol_path.to_str().unwrap();
-                if !pol.micro_traces.is_empty() {
+                if eval_dogwood_policy(pol, &pol_path, benchmarks_dir, crv_bin, &mut cli_checks)? {
                     dogwood_policies += 1;
-                }
-                for mc in &pol.micro_traces {
-                    let tr_abs = benchmarks_dir.join(&mc.trace_path);
-                    let tr_str = tr_abs.to_str().unwrap();
-                    if let Some(exp_err) = &mc.expected_error {
-                        let mut args = vec!["eval-dogwood", "--policy", pol_str, "--trace", tr_str];
-                        if mc.partition {
-                            args.push("--partition");
-                        }
-                        let (code, _out, err, cmd_str) = run_cli_cmd(crv_bin, &args)?;
-                        let ok = code != 0 && err.contains(exp_err);
-                        cli_checks.push(CliValidationRow {
-                            check_name: format!("eval-dogwood-reject:{}", pol.id),
-                            command: cmd_str,
-                            passed: ok,
-                            detail: if ok {
-                                format!("rejected with {exp_err}")
-                            } else {
-                                format!("exit={code} stderr={err}")
-                            },
-                        });
-                    } else {
-                        let fallback_map;
-                        let (exp_map, source_label) = match &mc.expected_leaf_verdicts {
-                            Some(m) => (m, "manifest"),
-                            None => {
-                                fallback_map = compute_dogwood_reference_verdicts(
-                                    &pol_path,
-                                    &tr_abs,
-                                    mc.partition,
-                                )?;
-                                (&fallback_map, "ref_oracle")
-                            }
-                        };
-                        for eval_mode in ["adapter", "bool", "rows"] {
-                            let mut args = vec![
-                                "eval-dogwood",
-                                "--policy",
-                                pol_str,
-                                "--trace",
-                                tr_str,
-                                "--eval-mode",
-                                eval_mode,
-                                "--json",
-                            ];
-                            if mc.partition {
-                                args.push("--partition");
-                            }
-                            let (code, out, err, cmd_str) = run_cli_cmd(crv_bin, &args)?;
-                            let ok = if code == 0 {
-                                IterJsonValue::parse_unique(&out, "eval-dogwood")
-                                    .map(|v| eval_dogwood_report_matches_expected(&v, exp_map))
-                                    .unwrap_or(false)
-                            } else {
-                                false
-                            };
-                            cli_checks.push(CliValidationRow {
-                                check_name: format!("eval-dogwood:{}:{}:{eval_mode}", pol.id, mc.trace_path),
-                                command: cmd_str,
-                                passed: ok,
-                                detail: if ok {
-                                    format!("matched {} leaves ({source_label})", exp_map.len())
-                                } else {
-                                    format!("exit={code} out={out} err={err}")
-                                },
-                            });
-                        }
-                    }
                 }
             }
             other => return Err(format!("unknown engine `{other}` in manifest")),
         }
     }
 
-    // Negative empty-trace checks
     for neg in &manifest.negative_trace_rejections {
         let tr_abs = benchmarks_dir.join(&neg.trace_path);
         let tr_str = tr_abs.to_str().unwrap();
@@ -1181,28 +1170,8 @@ pub fn run_claim12(
         let iv_str = "{\"left\":0,\"right\":1}";
         let mut since_verdicts = None;
         for mode in ["merge", "bsearch", "since-queue", "single-anchor", "cuda-sim-bsearch", "cuda-sim-merge"] {
-            let (c, o, e, cmd_str) = run_cli_cmd(
-                crv_bin,
-                &[
-                    "eval-temporal",
-                    "--trace",
-                    ties_str,
-                    "--op",
-                    "since",
-                    "--interval",
-                    iv_str,
-                    "--mode",
-                    mode,
-                    "--json",
-                ],
-            )?;
-            let got = if c == 0 {
-                IterJsonValue::parse_unique(&o, "eval-temporal")
-                    .ok()
-                    .and_then(|v| parse_bool_vec_iter(v.get("verdicts")?))
-            } else {
-                None
-            };
+            let (got, c, e, cmd_str) =
+                run_eval_temporal_since_json(crv_bin, ties_str, iv_str, mode)?;
             let ok = match (&since_verdicts, &got) {
                 (None, Some(v)) => {
                     since_verdicts = Some(v.clone());
@@ -1215,7 +1184,11 @@ pub fn run_claim12(
                 check_name: format!("eval-temporal:ties-since:{mode}"),
                 command: cmd_str,
                 passed: ok,
-                detail: if ok { "all 6 modes agree".to_string() } else { format!("exit={c} err={e}") },
+                detail: if ok {
+                    "all 6 modes agree".to_string()
+                } else {
+                    format!("exit={c} err={e}")
+                },
             });
             temporal_since_cli_checks += 1;
         }
