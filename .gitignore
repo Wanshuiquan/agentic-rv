@@ -32,3 +32,6 @@
 *.swp
 *.swo
 *~
+
+# Local Lean to Rust experiment toolchain and intermediate output
+/.tmp/lean-peregrine/
