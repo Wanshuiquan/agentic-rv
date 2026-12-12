@@ -11,9 +11,9 @@ import sys
 import tempfile
 
 import binding
-from baseline import ORIGINAL_EXTERNAL, ORIGINAL_OPAQUE
+from baseline import EXTERNAL_562408C, ORIGINAL_EXTERNAL, ORIGINAL_OPAQUE
 from lean_build import HERE, build_imports
-from test_source import check_model_change
+from test_source import check_model_change, check_order_change
 
 ROOT = HERE.parents[1]
 SRC = ROOT / "crv-rust/crates/crv-core/src"
@@ -26,7 +26,7 @@ ENTRIES = [
     "LraStructure", "LraSubstitution", "LraViews", "LraCandidates", "LraSeparation",
     "LraAffine", "LraRuntime", "LraCollapseIndices", "LraTemplates", "LraVirtual",
     "Snapshot", "Trace", "TraceWindows", "TraceMembership", "Plans",
-    "Big", "NraPrimitives", "NraPlan", "Presburger", "PresburgerEnv", "PresburgerEval", "LiaAdmission",
+    "Big", "Rational", "NraPrimitives", "NraPlan", "Presburger", "PresburgerEnv", "PresburgerEval", "LiaAdmission",
     "RealAst", "RealEval", "RealEnv", "RealExpr",
 ]
 REPORT = HERE / "COVERAGE.md"
@@ -76,7 +76,28 @@ def source_group(source):
     return "Lean 库声明"
 
 
-def report(modules, inventory, records):
+def trust_report(inventory, records, baseline=EXTERNAL_562408C):
+    """Count actual external functions, including private implementation adapters."""
+    trusted = {k for k, d in inventory.items() if category(d) == "external"}
+    private = {k for k in trusted if inventory[k]["private"]}
+    checked = {k for k in baseline if k in inventory and category(inventory[k]) == "exec"
+               and not inventory[k]["bodyless"] and (k in records or inventory[k]["private"])}
+    missing = baseline - trusted - checked
+    added = trusted - baseline
+    rows = ["## 外部函数变动", "",
+            f"以 `562408c` 的 {len(baseline)} 个外部函数为基准，"
+            f"{len(checked)} 个同名实现已纳入 Verus 检查，新增 {len(added)} 个外部函数。"
+            f"当前共 {len(trusted)} 个，其中公开或受限公开 {len(trusted - private)} 个，"
+            f"私有 {len(private)} 个。外部类型规格另见 [TRUSTED.md](../../crv-rust/TRUSTED.md)。",
+            "", "| 状态 | 函数 |", "|---|---|"]
+    for label, keys in [("转为检查实现", checked), ("新增外部", added),
+                        ("未确认去向", missing), ("保留私有外部", private - added)]:
+        rows.extend(f"| {label} | `{k}` |" for k in sorted(keys))
+    return rows
+
+
+def report(modules, all_entries, records):
+    inventory = {k: d for k, d in all_entries.items() if not d["private"]}
     groups = ["spec", "exec", "proof", "external", "uninterp", "Rust"]
     rows = [
         "# crv-core 规格编译覆盖清单",
@@ -98,6 +119,7 @@ def report(modules, inventory, records):
         covered = Counter(c for k, c in subset if k in records)
         cells = [f"{covered[c]}/{counts[c]}" if counts[c] else "—" for c in groups]
         rows.append(f"| {mod or '**总计**'} | " + " | ".join(cells) + " |")
+    rows.extend(["", *trust_report(all_entries, records)])
     verified = migration(inventory, records)
     rows.extend(["", "## 与 2fc1065 的对照", "",
                  f"原有 {len(ORIGINAL_OPAQUE)} 个公开无解释规格均保留同名定义并接入生成器。"
@@ -222,10 +244,11 @@ def main():
         return
     binary = build_index()
     with tempfile.TemporaryDirectory(dir=WORK) as stage:
-        changes, inventory = binding.plan(binary, SRC, Path(stage), records)
+        changes, entries = binding.plan(binary, SRC, Path(stage), records)
+    inventory = {k: d for k, d in entries.items() if not d["private"]}
     save_inventory(inventory, records)
     require_defined(inventory)
-    content = report(sorted(p.stem for p in SRC.rglob("*.rs")), inventory, records)
+    content = report(sorted(p.stem for p in SRC.rglob("*.rs")), entries, records)
     old = REPORT.read_bytes() if REPORT.exists() else b""
     if old != content:
         changes[REPORT] = old, content
@@ -234,6 +257,7 @@ def main():
     if args.action in ("test", "verify"):
         require_complete(inventory, records)
         check_model_change(records, WORK)
+        check_order_change(records, WORK)
         subprocess.run(["cargo", "test", "--locked", "--manifest-path", INDEX], check=True)
         subprocess.run([sys.executable, "-B", HERE / "test_binding.py"], check=True)
     if args.action == "verify":

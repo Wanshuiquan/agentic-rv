@@ -2,7 +2,7 @@
 
 编译器读取 Lean 检查过的定义和定理类型，按登记的 Rust 类型、方法和借用规则生成 Verus 声明。它能生成完整的 `spec fn` 和带有合约的 `exec`、`proof fn` 接口。Rust 实现、Verus 证明体和循环不变量留在 [crv-core](../../crv-rust/crates/crv-core/src) 中。Cargo 和 Verus 共用同一份可执行代码。规格翻译只用本地规则，不调用 LLM 或外部服务。
 
-[覆盖清单](COVERAGE.md) 给出每个已接入符号的 Lean 来源，以及逐模块的分母。普通 Rust 函数、已有 `external_body` 和无解释规格单独计数。清单不涵盖私有函数、隐式 trait 方法或宏展开后才出现的函数。
+[覆盖清单](COVERAGE.md) 给出每个已接入符号的 Lean 来源，以及逐模块的分母。普通 Rust 函数、已有 `external_body` 和无解释规格单独计数。主表只统计公开与受限公开声明。外部函数变动表另计私有执行函数。索引器不展开其他宏，不会给私有函数生成替换槽。
 
 目前覆盖所有已索引、非外部且有定义的公开 Verus 规格、执行函数合约和证明函数合约。登记的直接来源分为原工程、工具内的 Lean 模型与定理、Lean 库声明。工具内的模型负责表示约定、错误优先级等工程语义。每一类都可能用到手写的翻译规则。
 
@@ -10,7 +10,18 @@
 
 [baseline.py](baseline.py) 固定了 `2fc1065` 时的 31 个公开无解释规格及 55 个公开外部函数。检查要求这 31 个符号逐一保留、具有定义并关联 Lean 生成入口。Rust 索引器也会拒绝在所解析的生产 `verus!` 块中引入私有无解释规格。删除函数、移到普通 Rust 或只生成外部合约都不会计为已验证实现。
 
-这轮有 14 个原有外部函数改由 Verus 检查实现。整数比较、符号和转换占 7 个，有理数符号占 2 个，快照及轨迹检查占 3 个，实数公式和 NRA 公式的迭代遍历各占 1 个。公开外部函数剩 41 个，另有 4 个私有外部函数。外部类型规格从 11 个降为 2 个。完整的私有函数和外部类型边界见 [TRUSTED.md](../../crv-rust/TRUSTED.md)。
+截至 `562408c`，已有 14 个原有外部函数转由 Verus 检查实现，剩余 41 个公开和 4 个私有外部函数。外部类型规格从 11 个降为 2 个。
+
+## 数值层的验证范围
+
+[覆盖清单](COVERAGE.md#外部函数变动) 对照 `562408c` 时的 45 个外部函数，分别列出同名实现、新增外部函数和无法确认去向的符号。16 个公开数值实现已通过检查。加入两个私有转换函数后，`crv-core` 还剩 25 个公开和 6 个私有外部函数。[TRUSTED.md](../../crv-rust/TRUSTED.md) 记录每项假设和外部类型规格。
+
+- [整数实现](../../crv-rust/crates/crv-core/src/int_num.rs) 保留 `i128` 快路径。大数使用带符号、小端的 32 位数位。Verus 检查进位、借位、逐行乘法和长除法。正除数时，负被除数也满足 `a = d * q + r` 和 `0 ≤ r < d`。除数能转成 `usize` 时按字做除余，多字除数先跳过短于除数的高位前缀。
+- [有理数实现](../../crv-rust/crates/crv-core/src/num.rs) 保留同分母捷径。构造和四则运算使用欧几里得算法约分。内部证明检查正分母、交叉乘积等式和互素性。[Rational.lean](Rational.lean) 也覆盖原始分母非法时的比较规则。四则运算的合约只适用于合法输入。
+- [数位模型](Big.lean) 给出数位的整数值、转换和乘积比较合约。[NumericLower.lean](NumericLower.lean) 只接受 `Ordering` 的三个构造器均有方程的比较定义。两类大数通过 `Arc` 共享不可变存储，克隆保留完整表示。
+- 原生 `BigInt`、`BigRational` 用于兼容借用、格式化和转换。私有 `native_from_digits` 与 `native_ratio` 构造冗余的原生值。它们没有关系后置条件，数学结果只依赖 Verus 检查的数位。原生输入转数位和冗余值与数位保持一致仍依赖第三方库和普通 Rust 代码。[整数与比较测试](../../crv-rust/crates/crv-core/tests/numeric_refinement.rs) 和 [有理数运算测试](../../crv-rust/crates/crv-core/tests/rational_arithmetic.rs) 对照原生值及结果的实际表示。
+
+大数逐行乘法对长度为 m 和 n 的非空数位数组进行 m × n 次乘加。相比第三方库，较大输入的成本可能变化。这些数学正确性证明没有给出 Rust 的完整复杂度或性能保证。
 
 以下表示选择会影响接入代码。
 
@@ -29,7 +40,7 @@
 | `./tools/lean-verus/run.sh check` | 生成、解析并比较生产声明及覆盖清单。出现差异时输出 diff 并返回非零。 |
 | `./tools/lean-verus/run.sh write` | 通过签名和范围检查后，原位更新受管理的声明和清单。保留执行体与证明体。 |
 | `./tools/lean-verus/run.sh test` | 运行 check、覆盖完整性检查、Lean 输入变更测试、Rust 解析测试和 Python 绑定测试。 |
-| `./tools/lean-verus/run.sh verify` | 运行 test、`cargo verus verify -p crv-core`、四个错误实现的反例测试和 `cargo test -p crv-core`。 |
+| `./tools/lean-verus/run.sh verify` | 运行 test、`cargo verus verify -p crv-core`、六个错误实现的反例测试和 `cargo test -p crv-core`。 |
 
 Linux 环境需要 Bash、Python 3.10+、Elan、[项目指定的 Lean](../../formalization/crv-lean/lean-toolchain)、Rust 2024 工具链、Cargo 和仓库的共享 Mathlib 构建缓存。先按根目录 [AGENTS.md](../../AGENTS.md) 准备 `formalization/.lake/packages`。Rust 索引器有独立的 [Cargo.lock](index/Cargo.lock)，首次构建可能需要下载依赖。已有缓存时可以设 `CARGO_NET_OFFLINE=true`。验证还需仓库 [Rust 环境](../../crv-rust/README.md) 的 Verus、Z3 和路径依赖。脚本优先使用 `dependency/verus-0.2026.09.20-x86-linux`。
 
@@ -47,9 +58,9 @@ ensures
 
 系数为零时，常量判定必须与比较结果一致。非零时，比较方向取决于系数的符号，阈值必须等于 B/A。规格通过整数交叉乘积表示等式，允许同一有理数使用不同分母。[NumericSignSplitModel.lean](NumericSignSplitModel.lean) 在正分母前提下证明了该关系的 Lean 模型等价于原函数，并复用了原有实数语义定理。这个证明没有覆盖生成的 Rust 文本或 `BigRat` 的实际内存表示。
 
-[test_source.py](test_source.py) 在隔离副本中把 Lean 模型 `Interval.wf` 中左右边界判定的 `∧` 改为 `∨`，重新编译这个模块，并要求生成的 Verus 表达式从 `&&` 变成 `||`。各 Lean 入口还在编译时检查不支持的实例、缺少的构造器、布尔优先级等情况。
+[test_source.py](test_source.py) 在隔离副本中把 Lean 模型 `Interval.wf` 中左右边界判定的 `∧` 改为 `∨`，重新编译这个模块，并要求生成的 Verus 表达式从 `&&` 变成 `||`。另一项测试在 Lean 中把有理数比较的“小于”分支改写为交换左右参数的“大于”，并检查生成合约中对应分支的运算符及投影下标。各 Lean 入口还在编译时检查不支持的实例、缺少的构造器、布尔优先级等情况。
 
-[verify.sh](verify.sh) 在临时工作区中分别删掉负系数时的比较翻转、让 `horizon_max` 总取左值、让快照检查接受非法值、颠倒整数小于比较。每个变体必须改变源文件并在指定的生成后置条件处被 Verus 拒绝。编译失败或任意其他错误不能代替该检查。日志保存在 `verify.log`、`mutant-*.log` 和 `tests.log`。
+[verify.sh](verify.sh) 在临时工作区中分别删掉负系数时的比较翻转、让 `horizon_max` 总取左值、让快照检查接受非法值、颠倒整数小于比较、把整数加法的大数路径改成减法、把有理数乘法的大数路径改为返回相反数。每个变体必须改变源文件并在指定的生成后置条件处被 Verus 拒绝。编译失败或任意其他错误不能代替该检查。日志保存在 `verify.log`、`mutant-*.log` 和 `tests.log`。
 
 ## 接入新声明
 
@@ -70,7 +81,7 @@ ensures
 | [LiaSamples](LiaSamples.lean)、[LiaHellyContracts](LiaHellyContracts.lean)、[RqcExtras](RqcExtras.lean) | 样本数量、有序性、原始根的覆盖及是否进入排除表扫描路径。这些结论不提供整个 Rust 程序的工作量、并行跨度或墙钟时间保证。 |
 | [LraTemplates](LraTemplates.lean)、[LraVirtual](LraVirtual.lean)、[LraCollapseIndices](LraCollapseIndices.lean) | 模板变量重编号、消去目标变量后的投影、候选下标范围等。依赖合法非负下标、机器范围和公式编码。 |
 | [LraRuntimeModel](LraRuntimeModel.lean) | 区分输入错误、执行错误和求值语义。将原始折叠与编译定理用于满足视图对应条件的输入。公式与仿射查询的视图已有定义。编译、求值和部分判定仍依赖外部合约。 |
-| [Big](Big.lean)、[Snapshot](Snapshot.lean) | 数位的数学值、嵌套关系、合法性和快照成员谓词。第三方大数与数位的一致性依赖构造和克隆代码，第三方算术实现仍受信任。 |
+| [Big](Big.lean)、[Snapshot](Snapshot.lean) | 数位的数学值、嵌套关系、合法性和快照成员谓词。原生大数与数位的一致性依赖转换代码。 |
 | [RealAst](RealAst.lean)、[RealEnv](RealEnv.lean)、[RealEval](RealEval.lean)、[RealExpr](RealExpr.lean) | 实数表达式、公式和计划视图、环境需求、窗口内求值与时间索引。外部入口尚未证明其实现满足这些定义。 |
 | [PresburgerEvalModel](PresburgerEvalModel.lean)、[PresburgerEnv](PresburgerEnv.lean)、[LiaAdmission](LiaAdmission.lean) | Lean 模型中的整数公式与计划求值、重定基址、编译正确性和查询结构。私有 Verus 辅助定义描述准入策略，集合折叠与 Rust 有序映射的对应、形状预算和实现的一致性仍需证明。 |
 | [NraPrimitives](NraPrimitives.lean)、[NraPlan](NraPlan.lean) | 布尔公式良定义、无穷远符号、实数存在量词语义和计划求值。Sturm 实根隔离及精确判定程序仍受信任。 |

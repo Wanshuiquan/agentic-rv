@@ -62,7 +62,7 @@ class Patch:
 
 def replacement(src, decl, record):
     k = key(decl)
-    if (not decl["verus"] or decl["bodyless"] or decl["uninterp"]
+    if (decl["private"] or not decl["verus"] or decl["bodyless"] or decl["uninterp"]
             or decl["restricted"] != record["code"].startswith("pub(crate) ")
             or decl["module_path"] or decl["trait_impl"]
             or decl["kind"] != record["kind"]):
@@ -129,7 +129,7 @@ def plan(binary: Path, src: Path, stage: Path, records):
 
     parsed = index(binary, candidate)
     if set(parsed) != {k for k, d in current.items() if d["module"] in edits}:
-        raise BindingError("generated output changed the set of declarations")
+        raise BindingError("generated output crossed a declaration boundary and changed the set of declarations")
     errors = []
     for k, (start, end) in expected.items():
         before, after = current[k], parsed[k]

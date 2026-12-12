@@ -23,7 +23,7 @@ sed '/^members = /,/^]/c members = ["crates/crv-core"]' crv-rust/Cargo.toml |
     sed '/^\[patch.crates-io\]/,$d' > "$mutant/Cargo.toml"
 
 expect_rejection() {
-    local module=$1 expected=$2 log="$work/mutant-$1.log"
+    local module=$1 expected=$2 log="$work/mutant-${3:-$1}.log"
     if cmp -s "crv-rust/crates/crv-core/src/$module.rs" "$mutant/crates/crv-core/src/$module.rs"; then
         echo "$module mutation did not apply" >&2
         exit 1
@@ -36,7 +36,7 @@ expect_rejection() {
         tail -n 60 "$log" >&2
         exit 1
     fi
-    echo "$module mutant rejected at the generated postcondition"
+    echo "${3:-$module} mutant rejected at the generated postcondition"
 }
 
 rqc="$mutant/crates/crv-core/src/rqc.rs"
@@ -62,6 +62,16 @@ integer="$mutant/crates/crv-core/src/int_num.rs"
 grep -Fq 'matches!(self.compare_verified(rhs), Ordering::Less)' "$integer"
 sed -i 's/matches!(self.compare_verified(rhs), Ordering::Less)/matches!(self.compare_verified(rhs), Ordering::Greater)/' "$integer"
 expect_rejection int_num 'b <==> (self.view_int() < rhs.view_int())'
+
+# Exercise overflow paths even on machines where the small cases dominate.
+cp crv-rust/crates/crv-core/src/int_num.rs "$integer"
+sed -i 's/self.add_or_sub_large(rhs, false)/self.add_or_sub_large(rhs, true)/' "$integer"
+expect_rejection int_num 'res.view_int() == self.view_int() + rhs.view_int()' int-add
+cp crv-rust/crates/crv-core/src/int_num.rs "$integer"
+
+rational="$mutant/crates/crv-core/src/num.rs"
+sed -i '/^    pub fn mul(/,/^    }/s/Self::from_pair_verified(num, den)/Self::from_pair_verified(num.neg(), den)/' "$rational"
+expect_rejection num 'rat_eq(res.view_rat(), rat_mul(' rat-mul
 
 (
     cd crv-rust

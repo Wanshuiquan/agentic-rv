@@ -1,23 +1,23 @@
 //! Exact rational arithmetic (`ExactRat`): normalized `i128` fast path with
-//! overflow-safe promotion to arbitrary-precision `num_rational::BigRational`.
+//! overflow-safe promotion to signed arbitrary-precision limbs.
 //!
 //! Corresponds to `ℚ` in `crv-lean/` and Section 4 of `algorithm/02-parallel-and-online-algorithms.md`.
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::sync::Arc;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{Signed, ToPrimitive, Zero};
+use num_traits::{Signed, ToPrimitive};
 use vstd::prelude::*;
 
-use crate::int_num::SignedLimbs;
+use crate::int_num::{ExactInt, SignedLimbs, compare_products};
 
-/// The immutable num-rational backend. Its arithmetic remains at the
-/// existing trusted boundary; the Verus view uses actual signed limbs.
-
-/// Construct a big value via the original tuple-style call syntax. Preserve
-/// raw numerator and denominator values, including malformed denominators.
+/// Import native numerator and denominator digits without reducing the pair.
+/// Preserve even invalid raw denominators for validation and total ordering.
+/// Verified arithmetic uses the limbs, and the borrowed native payload is
+/// kept in sync by the conversion boundary.
 #[allow(non_snake_case)]
 pub fn BigRat(value: BigRational) -> BigRat {
     fn digits(value: &BigInt) -> SignedLimbs {
@@ -27,7 +27,7 @@ pub fn BigRat(value: BigRational) -> BigRat {
     let numerator = digits(value.numer());
     let denominator = digits(value.denom());
     BigRat {
-        inner: Box::new(BigRatData { raw: (value,), numerator, denominator }),
+        inner: Arc::new(BigRatData { raw: (value,), numerator, denominator }),
     }
 }
 
@@ -41,13 +41,7 @@ impl std::ops::Deref for BigRat {
 
 impl Clone for BigRat {
     fn clone(&self) -> Self {
-        Self {
-            inner: Box::new(BigRatData {
-                raw: (self.0.clone(),),
-                numerator: self.inner.numerator.clone(),
-                denominator: self.inner.denominator.clone(),
-            }),
-        }
+        self.clone_verified()
     }
 }
 
@@ -104,50 +98,6 @@ impl BigRat {
     }
 }
 
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
-fn normalize_i128(num: i128, den: i128) -> ExactRat {
-    assert!(den != 0, "ExactRat denominator cannot be zero");
-    if num == 0 {
-        return ExactRat::Small { num: 0, den: 1 };
-    }
-    let sign_neg = (num < 0) ^ (den < 0);
-    let abs_n = num.unsigned_abs();
-    let abs_d = den.unsigned_abs();
-    let g = gcd_u128(abs_n, abs_d);
-    let rn = abs_n / g;
-    let rd = abs_d / g;
-    if rd <= i128::MAX as u128 {
-        let signed_n = if sign_neg {
-            if rn == (i128::MAX as u128) + 1 {
-                Some(i128::MIN)
-            } else if rn <= i128::MAX as u128 {
-                Some(-(rn as i128))
-            } else {
-                None
-            }
-        } else if rn <= i128::MAX as u128 {
-            Some(rn as i128)
-        } else {
-            None
-        };
-        if let Some(sn) = signed_n {
-            return ExactRat::Small {
-                num: sn,
-                den: rd as i128,
-            };
-        }
-    }
-    ExactRat::Big(BigRat(BigRational::new(BigInt::from(num), BigInt::from(den))))
-}
-
 verus! {
 
 #[allow(dead_code)]
@@ -163,7 +113,7 @@ struct BigRatData {
 }
 
 pub struct BigRat {
-    inner: Box<BigRatData>,
+    inner: Arc<BigRatData>,
 }
 
 pub open spec fn big_rat_view(b: BigRat) -> (int, int) {
@@ -171,6 +121,13 @@ pub open spec fn big_rat_view(b: BigRat) -> (int, int) {
 }
 
 impl BigRat {
+    fn clone_verified(&self) -> (res: Self)
+        ensures
+            res == *self,
+    {
+        Self { inner: self.inner.clone() }
+    }
+
     pub closed spec fn value_spec(&self) -> (int, int) {
         (self.inner.numerator.value(), self.inner.denominator.value())
     }
@@ -213,6 +170,61 @@ pub open spec fn rat_le(a: (int, int), b: (int, int)) -> bool {
     a.0 * b.1 <= b.0 * a.1
 }
 
+pub open spec fn rat_cmp_keys(a: (int, int), b: (int, int)) -> (int, int) {
+    if rat_wf(a) && rat_wf(b) {
+        (a.0 * b.1, b.0 * a.1)
+    } else if rat_wf(a) || rat_wf(b) || a.1 != b.1 {
+        (a.1, b.1)
+    } else {
+        (a.0, b.0)
+    }
+}
+
+spec fn compare_rat_order(o: Ordering, a: int, b: int) -> bool {
+    match o {
+        Ordering::Less => a < b,
+        Ordering::Equal => a == b,
+        Ordering::Greater => a > b,
+    }
+}
+
+fn compare_rat_small(a: i128, b: i128) -> (o: Ordering)
+    ensures
+        compare_rat_order(o, a as int, b as int),
+{
+    if a < b {
+        Ordering::Less
+    } else if a > b {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+enum ComparisonLimb<'a> {
+    Borrowed(&'a SignedLimbs),
+    Owned(SignedLimbs),
+}
+
+impl<'a> ComparisonLimb<'a> {
+    spec fn value(&self) -> int {
+        match self {
+            Self::Borrowed(limbs) => limbs.value(),
+            Self::Owned(limbs) => limbs.value(),
+        }
+    }
+
+    fn as_limbs(&self) -> (limbs: &SignedLimbs)
+        ensures
+            limbs.value() == self.value(),
+    {
+        match self {
+            Self::Borrowed(limbs) => *limbs,
+            Self::Owned(limbs) => limbs,
+        }
+    }
+}
+
 pub open spec fn rat_add(a: (int, int), b: (int, int)) -> (int, int) {
     (a.0 * b.1 + b.0 * a.1, a.1 * b.1)
 }
@@ -237,11 +249,499 @@ pub open spec fn rat_zero() -> (int, int) {
     (0, 1)
 }
 
+spec fn rat_common_divisor(n: int, d: int, factor: int) -> bool {
+    n % factor == 0 && d % factor == 0
+}
+
+spec fn rat_reduced(n: int, d: int) -> bool {
+    forall|factor: int| factor > 0 && #[trigger] rat_common_divisor(n, d, factor) ==> factor == 1
+}
+
+proof fn lemma_rat_gcd_step(a: int, b: int, q: int, r: int, factor: int)
+    requires
+        factor > 0,
+        a == b * q + r,
+    ensures
+        rat_common_divisor(a, b, factor) == rat_common_divisor(b, r, factor),
+{
+    use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_mod_multiples_vanish};
+    if b % factor == 0 {
+        lemma_fundamental_div_mod(b, factor);
+        let quotient = b / factor;
+        let multiple = quotient * q;
+        assert(a == factor * multiple + r) by (nonlinear_arith)
+            requires a == b * q + r, b == factor * quotient, multiple == quotient * q;
+        lemma_mod_multiples_vanish(multiple, r, factor);
+    }
+}
+
+fn rat_gcd_verified(n: &ExactInt, d: &ExactInt) -> (gcd: ExactInt)
+    requires
+        n.view_int() >= 0,
+        d.view_int() > 0,
+    ensures
+        gcd.view_int() > 0,
+        forall|k: int| k > 0 ==> #[trigger] rat_common_divisor(n.view_int(), d.view_int(), k)
+            == (gcd.view_int() % k == 0),
+{
+    let mut a = n.clone_int();
+    let mut b = d.clone_int();
+    while !b.is_zero()
+        invariant
+            a.view_int() >= 0,
+            b.view_int() >= 0,
+            a.view_int() > 0 || b.view_int() > 0,
+            forall|k: int| k > 0 ==> #[trigger] rat_common_divisor(a.view_int(), b.view_int(), k)
+                == rat_common_divisor(n.view_int(), d.view_int(), k),
+        decreases b.view_int(),
+    {
+        let (_q, r) = a.div_rem_euclid_pos(&b);
+        proof {
+            assert forall|k: int| k > 0 implies #[trigger] rat_common_divisor(b.view_int(), r.view_int(), k)
+                == rat_common_divisor(n.view_int(), d.view_int(), k) by {
+                lemma_rat_gcd_step(a.view_int(), b.view_int(), _q.view_int(), r.view_int(), k);
+            };
+        }
+        a = b;
+        b = r;
+    }
+    proof {
+        assert forall|k: int| k > 0 implies #[trigger] rat_common_divisor(n.view_int(), d.view_int(), k)
+            == (a.view_int() % k == 0) by {
+            vstd::arithmetic::div_mod::lemma_mod_multiples_basic(0, k);
+            assert(rat_common_divisor(a.view_int(), b.view_int(), k)
+                == rat_common_divisor(n.view_int(), d.view_int(), k));
+        };
+    }
+    a
+}
+
+proof fn lemma_rat_divisor_le(n: int, factor: int)
+    requires
+        n > 0,
+        factor > 0,
+        n % factor == 0,
+    ensures
+        factor <= n,
+{
+    if n < factor {
+        vstd::arithmetic::div_mod::lemma_small_mod(n as nat, factor as nat);
+    }
+}
+
+proof fn lemma_rat_cancel_factor(n: int, factor: int, common: int)
+    requires
+        factor > 0,
+        common > 0,
+        n % common == 0,
+    ensures
+        (n * factor) % (common * factor) == 0,
+{
+    use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_mod_multiples_basic};
+    lemma_fundamental_div_mod(n, common);
+    assert(common * factor > 0) by (nonlinear_arith)
+        requires common > 0, factor > 0;
+    assert(n * factor == (n / common) * (common * factor)) by (nonlinear_arith)
+        requires n == common * (n / common);
+    lemma_mod_multiples_basic(n / common, common * factor);
+}
+
+proof fn lemma_rat_reduced_pair(n: int, d: int, reduced_n: int, reduced_d: int, gcd: int)
+    requires
+        gcd > 0,
+        n == gcd * reduced_n,
+        d == gcd * reduced_d,
+        forall|k: int| k > 0 ==> #[trigger] rat_common_divisor(n, d, k) == (gcd % k == 0),
+    ensures
+        rat_reduced(reduced_n, reduced_d),
+        rat_reduced(-reduced_n, reduced_d),
+{
+    use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_mod_multiples_basic};
+    assert forall|k: int| k > 0 && #[trigger] rat_common_divisor(reduced_n, reduced_d, k)
+        implies k == 1 by {
+        lemma_rat_cancel_factor(reduced_n, gcd, k);
+        lemma_rat_cancel_factor(reduced_d, gcd, k);
+        let f = k * gcd;
+        vstd::arithmetic::mul::lemma_mul_strictly_positive(k, gcd);
+        vstd::arithmetic::mul::lemma_mul_is_commutative(gcd, reduced_n);
+        vstd::arithmetic::mul::lemma_mul_is_commutative(gcd, reduced_d);
+        assert(rat_common_divisor(n, d, f));
+        lemma_rat_divisor_le(gcd, f);
+        assert(k <= 1) by (nonlinear_arith)
+            requires f <= gcd, f == k * gcd, gcd > 0;
+    };
+    assert forall|k: int| k > 0 && #[trigger] rat_common_divisor(-reduced_n, reduced_d, k)
+        implies k == 1 by {
+        lemma_fundamental_div_mod(-reduced_n, k);
+        let q = -((-reduced_n) / k);
+        assert(reduced_n == q * k) by (nonlinear_arith)
+            requires -reduced_n == k * ((-reduced_n) / k), q == -((-reduced_n) / k);
+        lemma_mod_multiples_basic(q, k);
+        assert(rat_common_divisor(reduced_n, reduced_d, k));
+    };
+}
+
+fn rat_gcd_small(n: i128, d: i128) -> (gcd: i128)
+    requires
+        n >= 0,
+        d > 0,
+    ensures
+        gcd > 0,
+        forall|k: int| k > 0 ==> #[trigger] rat_common_divisor(n as int, d as int, k)
+            == (gcd as int % k == 0),
+{
+    let mut a = n;
+    let mut b = d;
+    while b != 0
+        invariant
+            a >= 0,
+            b >= 0,
+            a > 0 || b > 0,
+            forall|k: int| k > 0 ==> #[trigger] rat_common_divisor(a as int, b as int, k)
+                == rat_common_divisor(n as int, d as int, k),
+        decreases b,
+    {
+        let r = a % b;
+        proof {
+            let quotient = a as int / b as int;
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod(a as int, b as int);
+            assert forall|k: int| k > 0 implies #[trigger] rat_common_divisor(b as int, r as int, k)
+                == rat_common_divisor(n as int, d as int, k) by {
+                lemma_rat_gcd_step(a as int, b as int, quotient, r as int, k);
+            };
+        }
+        a = b;
+        b = r;
+    }
+    proof {
+        assert forall|k: int| k > 0 implies #[trigger] rat_common_divisor(n as int, d as int, k)
+            == (a as int % k == 0) by {
+            vstd::arithmetic::div_mod::lemma_mod_multiples_basic(0, k);
+            assert(rat_common_divisor(a as int, b as int, k)
+                == rat_common_divisor(n as int, d as int, k));
+        };
+    }
+    a
+}
+
+proof fn lemma_rat_unit_reduced(n: int)
+    ensures
+        rat_reduced(n, 1),
+{
+    assert forall|k: int| k > 0 && #[trigger] rat_common_divisor(n, 1, k)
+        implies k == 1 by {
+            lemma_rat_divisor_le(1, k);
+        };
+}
+
+fn reduce_small(num: i128, den: i128) -> (r: ExactRat)
+    requires
+        den != 0,
+        den != i128::MIN,
+        num != i128::MIN,
+    ensures
+        r.wf(),
+        r.view_rat().0 * (den as int) == (num as int) * r.view_rat().1,
+        rat_reduced(r.view_rat().0, r.view_rat().1),
+{
+    if num == 0 {
+        proof { lemma_rat_unit_reduced(0); }
+        return ExactRat::Small { num: 0, den: 1 };
+    }
+    if den == 1 || den == -1 {
+        let rn = if den > 0 { num } else { -num };
+        proof { lemma_rat_unit_reduced(rn as int); }
+        return ExactRat::Small { num: rn, den: 1 };
+    }
+
+    let nn = if num >= 0 { num } else { -num };
+    let dd = if den > 0 { den } else { -den };
+    let gcd = rat_gcd_small(nn, dd);
+    let quotient = nn / gcd;
+    let rd = dd / gcd;
+    let rn = if (num < 0) != (den < 0) { -quotient } else { quotient };
+    proof {
+        use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_mod_self_0};
+        let g = gcd as int;
+        let n = nn as int;
+        let d = dd as int;
+        let q = quotient as int;
+        let s = rd as int;
+        let p = rn as int;
+        let source_n = num as int;
+        let source_d = den as int;
+
+        lemma_mod_self_0(g);
+        assert(rat_common_divisor(n, d, g));
+        lemma_fundamental_div_mod(n, g);
+        lemma_fundamental_div_mod(d, g);
+        lemma_rat_reduced_pair(n, d, q, s, g);
+        assert(s > 0) by (nonlinear_arith)
+            requires d > 0, g > 0, d == g * s;
+        assert(p * source_d == source_n * s) by (nonlinear_arith)
+            requires
+                (if source_d < 0 { -source_d } else { source_d }) == g * s,
+                (if source_n < 0 { -source_n } else { source_n }) == g * q,
+                p == if (source_n < 0) != (source_d < 0) { -q } else { q };
+        assert(rat_reduced(p, s));
+    }
+    ExactRat::Small { num: rn, den: rd }
+}
+
 #[derive(Debug, Clone)]
 #[verifier::allow(autoderive_clone_without_spec)]
 pub enum ExactRat {
     Small { num: i128, den: i128 },
     Big(BigRat),
+}
+
+// Preserve the native borrowed API. No fact about this payload is used to
+// establish the arithmetic postconditions, which are checked on signed limbs.
+#[verifier::external_body]
+fn native_ratio(n: &ExactInt, d: &ExactInt) -> BigRational {
+    BigRational::new_raw(n.to_bigint(), d.to_bigint())
+}
+
+impl ExactRat {
+    fn exact_parts(&self) -> (p: (ExactInt, ExactInt))
+        ensures
+            p.0.view_int() == self.view_rat().0,
+            p.1.view_int() == self.view_rat().1,
+    {
+        match self {
+            Self::Small { num, den } => (ExactInt::Small(*num), ExactInt::Small(*den)),
+            Self::Big(b) => (b.inner.numerator.to_exact_int(), b.inner.denominator.to_exact_int()),
+        }
+    }
+
+    fn pack_big_pair(n: ExactInt, d: ExactInt) -> (r: Self)
+        ensures
+            r.view_rat() == (n.view_int(), d.view_int()),
+    {
+        let raw = native_ratio(&n, &d);
+        let numerator = n.to_signed_limbs();
+        let denominator = d.to_signed_limbs();
+        Self::Big(BigRat {
+            inner: Arc::new(BigRatData { raw: (raw,), numerator, denominator }),
+        })
+    }
+
+    fn pack_pair(n: ExactInt, d: ExactInt) -> (r: Self)
+        ensures
+            r.view_rat() == (n.view_int(), d.view_int()),
+    {
+        match (&n, &d) {
+            (ExactInt::Small(num), ExactInt::Small(den)) => Self::Small { num: *num, den: *den },
+            _ => Self::pack_big_pair(n, d),
+        }
+    }
+}
+
+proof fn lemma_rat_eq_scaled_pair(
+    r: (int, int), n: int, d: int, scale: int,
+)
+    requires
+        rat_eq(r, (n, d)),
+    ensures
+        rat_eq(r, (n * scale, d * scale)),
+{
+    let (a, b) = r;
+    assert(a * (d * scale) == (a * d) * scale) by (nonlinear_arith);
+    assert((n * scale) * b == (n * b) * scale) by (nonlinear_arith);
+}
+
+proof fn lemma_rat_eq_same_den_add(r: (int, int), a: int, b: int, d: int)
+    requires
+        rat_eq(r, (a + b, d)),
+    ensures
+        rat_eq(r, rat_add((a, d), (b, d))),
+{
+    vstd::arithmetic::mul::lemma_mul_is_distributive_add_other_way(d, a, b);
+    lemma_rat_eq_scaled_pair(r, a + b, d, d);
+}
+
+proof fn lemma_rat_eq_same_den_sub(r: (int, int), a: int, b: int, d: int)
+    requires
+        rat_eq(r, (a - b, d)),
+    ensures
+        rat_eq(r, rat_sub((a, d), (b, d))),
+{
+    vstd::arithmetic::mul::lemma_mul_is_distributive_sub_other_way(d, a, b);
+    lemma_rat_eq_scaled_pair(r, a - b, d, d);
+}
+
+proof fn lemma_rat_div_cross_product(a: (int, int), b: (int, int), q: (int, int))
+    requires
+        rat_eq(q, (a.0 * b.1, a.1 * b.0)),
+    ensures
+        q.0 * b.0 * a.1 == a.0 * b.1 * q.1,
+{
+    let den_left = a.1;
+    let num_right = b.0;
+    let num_q = q.0;
+    assert(num_q * num_right * den_left == num_q * (den_left * num_right))
+        by (nonlinear_arith);
+}
+
+impl ExactRat {
+    pub fn add(&self, rhs: &Self) -> (res: Self)
+        requires
+            self.wf(),
+            rhs.wf(),
+        ensures
+            res.wf(),
+            rat_eq(res.view_rat(), rat_add(self.view_rat(), rhs.view_rat())),
+    {
+        if let (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) = (self, rhs) {
+            if *d1 == *d2 {
+                if let Some(num) = n1.checked_add(*n2) {
+                    let r = Self::new(num, *d1);
+                    proof { lemma_rat_eq_same_den_add(r.view_rat(), *n1 as int, *n2 as int, *d1 as int); }
+                    return r;
+                }
+            }
+            if let (Some(a), Some(b), Some(den)) = (n1.checked_mul(*d2), n2.checked_mul(*d1), d1.checked_mul(*d2)) {
+                if let Some(num) = a.checked_add(b) {
+                    assert(den > 0) by (nonlinear_arith)
+                        requires *d1 > 0, *d2 > 0, den as int == (*d1 as int) * (*d2 as int);
+                    return Self::new(num, den);
+                }
+            }
+        }
+
+        let (n1, d1) = self.exact_parts();
+        let (n2, d2) = rhs.exact_parts();
+        if d1.eq_int(&d2) {
+            let ghost common_den = d1.view_int();
+            let r = Self::from_pair_verified(n1.add(&n2), d1);
+            proof { lemma_rat_eq_same_den_add(r.view_rat(), n1.view_int(), n2.view_int(), common_den); }
+            return r;
+        }
+        let num = n1.mul(&d2).add(&n2.mul(&d1));
+        let den = d1.mul(&d2);
+        assert(den.view_int() > 0) by (nonlinear_arith)
+            requires d1.view_int() > 0, d2.view_int() > 0,
+                den.view_int() == d1.view_int() * d2.view_int();
+        Self::from_pair_verified(num, den)
+    }
+
+    pub fn sub(&self, rhs: &Self) -> (res: Self)
+        requires
+            self.wf(),
+            rhs.wf(),
+        ensures
+            res.wf(),
+            rat_eq(res.view_rat(), rat_sub(self.view_rat(), rhs.view_rat())),
+    {
+        if let (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) = (self, rhs) {
+            if *d1 == *d2 {
+                if let Some(num) = n1.checked_sub(*n2) {
+                    let r = Self::new(num, *d1);
+                    proof { lemma_rat_eq_same_den_sub(r.view_rat(), *n1 as int, *n2 as int, *d1 as int); }
+                    return r;
+                }
+            }
+            if let (Some(a), Some(b), Some(den)) = (n1.checked_mul(*d2), n2.checked_mul(*d1), d1.checked_mul(*d2)) {
+                if let Some(num) = a.checked_sub(b) {
+                    assert(den > 0) by (nonlinear_arith)
+                        requires *d1 > 0, *d2 > 0, den as int == (*d1 as int) * (*d2 as int);
+                    return Self::new(num, den);
+                }
+            }
+        }
+
+        let (n1, d1) = self.exact_parts();
+        let (n2, d2) = rhs.exact_parts();
+        if d1.eq_int(&d2) {
+            let ghost common_den = d1.view_int();
+            let r = Self::from_pair_verified(n1.sub(&n2), d1);
+            proof { lemma_rat_eq_same_den_sub(r.view_rat(), n1.view_int(), n2.view_int(), common_den); }
+            return r;
+        }
+        let num = n1.mul(&d2).sub(&n2.mul(&d1));
+        let den = d1.mul(&d2);
+        assert(den.view_int() > 0) by (nonlinear_arith)
+            requires d1.view_int() > 0, d2.view_int() > 0,
+                den.view_int() == d1.view_int() * d2.view_int();
+        Self::from_pair_verified(num, den)
+    }
+
+    pub fn mul(&self, rhs: &Self) -> (res: Self)
+        requires
+            self.wf(),
+            rhs.wf(),
+        ensures
+            res.wf(),
+            rat_eq(res.view_rat(), rat_mul(self.view_rat(), rhs.view_rat())),
+    {
+        if let (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) = (self, rhs) {
+            if let (Some(num), Some(den)) = (n1.checked_mul(*n2), d1.checked_mul(*d2)) {
+                assert(den > 0) by (nonlinear_arith)
+                    requires *d1 > 0, *d2 > 0, den as int == (*d1 as int) * (*d2 as int);
+                return Self::new(num, den);
+            }
+        }
+
+        let (n1, d1) = self.exact_parts();
+        let (n2, d2) = rhs.exact_parts();
+        let num = n1.mul(&n2);
+        let den = d1.mul(&d2);
+        assert(den.view_int() > 0) by (nonlinear_arith)
+            requires d1.view_int() > 0, d2.view_int() > 0,
+                den.view_int() == d1.view_int() * d2.view_int();
+        Self::from_pair_verified(num, den)
+    }
+
+    pub fn div_checked(&self, rhs: &Self) -> (res: Option<Self>)
+        requires
+            self.wf(),
+            rhs.wf(),
+        ensures
+            res.is_some() <==> !rat_eq(rhs.view_rat(), rat_zero()),
+            match res {
+                Some(q) => q.wf() && q.view_rat().0 * rhs.view_rat().0 * self.view_rat().1 == self.view_rat().0 * rhs.view_rat().1 * q.view_rat().1,
+                None => true,
+            },
+    {
+        if rhs.is_zero() {
+            return None;
+        }
+        proof { vstd::arithmetic::mul::lemma_mul_basics(rhs.view_rat().0); }
+        if let (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) = (self, rhs) {
+            if let (Some(num), Some(den)) = (n1.checked_mul(*d2), d1.checked_mul(*n2)) {
+                assert(den != 0) by (nonlinear_arith)
+                    requires *d1 > 0, *n2 != 0, den as int == (*d1 as int) * (*n2 as int);
+                let q = Self::new(num, den);
+                proof {
+                    if den < 0 {
+                        // The constructor compares against the pair with both signs flipped.
+                        lemma_rat_eq_scaled_pair(q.view_rat(), -(num as int), -(den as int), -1);
+                        let n = num as int;
+                        let d = den as int;
+                        assert(((-n) * (-1int), (-d) * (-1int)) == (n, d)) by (nonlinear_arith);
+                    }
+                    lemma_rat_div_cross_product(self.view_rat(), rhs.view_rat(), q.view_rat());
+                }
+                return Some(q);
+            }
+        }
+
+        // A raw Small denominator of zero was rejected by the former
+        // conversion to a reduced rational when the checked fast path failed.
+        if let Self::Small { den: 0, .. } = rhs {
+            panic!("denominator == 0");
+        }
+        let (n1, d1) = self.exact_parts();
+        let (n2, d2) = rhs.exact_parts();
+        let num = n1.mul(&d2);
+        let den = d1.mul(&n2);
+        assert(den.view_int() != 0) by (nonlinear_arith)
+            requires d1.view_int() > 0, n2.view_int() != 0,
+                den.view_int() == d1.view_int() * n2.view_int();
+        let q = Self::from_pair_verified(num, den);
+        proof { lemma_rat_div_cross_product(self.view_rat(), rhs.view_rat(), q.view_rat()); }
+        Some(q)
+    }
 }
 
 impl ExactRat {
@@ -259,12 +759,14 @@ impl ExactRat {
         }
     }
 
-    #[verifier::external_body]
     pub fn clone_rat(&self) -> (res: Self)
         ensures
             res == *self,
     {
-        self.clone()
+        match self {
+            ExactRat::Small { num, den } => ExactRat::Small { num: *num, den: *den },
+            ExactRat::Big(r) => ExactRat::Big(r.clone_verified()),
+        }
     }
 
     pub fn from_i64(n: i64) -> (res: Self)
@@ -285,7 +787,67 @@ impl ExactRat {
         ExactRat::Small { num: n, den: 1 }
     }
 
-    #[verifier::external_body]
+    fn from_pair_verified(n: ExactInt, d: ExactInt) -> (r: Self)
+        requires
+            d.view_int() != 0,
+        ensures
+            r.wf(),
+            r.view_rat().0 * d.view_int() == n.view_int() * r.view_rat().1,
+            rat_reduced(r.view_rat().0, r.view_rat().1),
+    {
+        // A raw Rust caller can violate the arithmetic preconditions.
+        // Never construct a rational result with a zero denominator.
+        if d.is_zero() {
+            panic!("ExactRat denominator cannot be zero");
+        }
+        if n.is_zero() {
+            proof {
+                assert forall|k: int| k > 0 && #[trigger] rat_common_divisor(0, 1, k)
+                    implies k == 1 by {
+                    lemma_rat_divisor_le(1, k);
+                };
+            }
+            return Self::zero();
+        }
+        let negative = n.is_negative() != d.is_negative();
+        let abs_n = n.abs_int();
+        let abs_d = d.abs_int();
+        let gcd = rat_gcd_verified(&abs_n, &abs_d);
+        let (q, _re_n) = abs_n.div_rem_euclid_pos(&gcd);
+        let (rd, _re_d) = abs_d.div_rem_euclid_pos(&gcd);
+        proof {
+            let g = gcd.view_int();
+            let nn = abs_n.view_int();
+            let dd = abs_d.view_int();
+            vstd::arithmetic::div_mod::lemma_mod_self_0(g);
+            assert(rat_common_divisor(nn, dd, g));
+            assert(_re_n.view_int() == 0);
+            assert(_re_d.view_int() == 0);
+            lemma_rat_reduced_pair(nn, dd, q.view_int(), rd.view_int(), g);
+            assert(rd.view_int() > 0) by (nonlinear_arith)
+                requires dd > 0, g > 0, dd == g * rd.view_int();
+        }
+        let rn = if negative { q.neg() } else { q.clone_int() };
+        proof {
+            let nn = n.view_int();
+            let dd = d.view_int();
+            let p = rn.view_int();
+            let s = rd.view_int();
+            let g = gcd.view_int();
+            assert(p * dd == nn * s) by (nonlinear_arith)
+                requires
+                    (if dd < 0 { -dd } else { dd }) == g * s,
+                    (if nn < 0 { -nn } else { nn }) == g * q.view_int(),
+                    p == if (nn < 0) != (dd < 0) { -q.view_int() } else { q.view_int() };
+            assert(rat_reduced(p, s));
+        }
+        let r = Self::pack_pair(rn, rd);
+        proof {
+            match r { ExactRat::Small { .. } => {}, ExactRat::Big(_) => {} }
+        }
+        r
+    }
+
     pub fn new(num: i128, den: i128) -> (res: Self)
         requires
             den != 0,
@@ -294,7 +856,22 @@ impl ExactRat {
             den > 0 ==> rat_eq(res.view_rat(), (num as int, den as int)),
             den < 0 ==> rat_eq(res.view_rat(), (-(num as int), -(den as int))),
     {
-        normalize_i128(num, den)
+        if den == 0 {
+            panic!("ExactRat denominator cannot be zero");
+        }
+        let r = if num != i128::MIN && den != i128::MIN {
+            reduce_small(num, den)
+        } else {
+            Self::from_pair_verified(ExactInt::from_i128(num), ExactInt::from_i128(den))
+        };
+        proof {
+            if den < 0 {
+                assert(r.view_rat().0 * (-(den as int)) == (-(num as int)) * r.view_rat().1)
+                    by (nonlinear_arith)
+                    requires r.view_rat().0 * (den as int) == (num as int) * r.view_rat().1;
+            }
+        }
+        r
     }
 
     pub fn zero() -> (res: Self)
@@ -339,7 +916,6 @@ impl ExactRat {
         }
     }
 
-    #[verifier::external_body]
     pub fn neg(&self) -> (res: Self)
         requires
             self.wf(),
@@ -348,127 +924,113 @@ impl ExactRat {
             rat_eq(res.view_rat(), rat_neg(self.view_rat())),
     {
         match self {
-            ExactRat::Small { num, den } => {
-                if let Some(nn) = num.checked_neg() {
-                    ExactRat::Small { num: nn, den: *den }
+            Self::Small { num, den } => {
+                if *num != i128::MIN {
+                    Self::Small { num: -*num, den: *den }
+                } else if *den == 0 {
+                    panic!("denominator == 0");
+                } else if *den == i128::MIN {
+                    // This raw invalid pair normalizes to 1 before negation.
+                    Self::pack_big_pair(ExactInt::from_i128(-1), ExactInt::from_i128(1))
                 } else {
-                    ExactRat::Big(BigRat(-self.to_big_rational()))
+                    // The overflow path always returns Big, even if reduction
+                    // leaves a numerator and denominator that fit in i128.
+                    let reduced = Self::new(*num, -*den);
+                    let (n, d) = reduced.exact_parts();
+                    Self::pack_big_pair(n, d)
                 }
             }
-            ExactRat::Big(r) => {
-                let negated = BigRat(-r.0.clone());
-                if let Some((n, d)) = negated.to_small_if_fits() {
-                    ExactRat::Small { num: n, den: d }
-                } else {
-                    ExactRat::Big(negated)
-                }
+            Self::Big(_) => {
+                let (n, d) = self.exact_parts();
+                let neg = n.neg();
+                if d.is_positive() { Self::pack_pair(neg, d) }
+                else { Self::pack_big_pair(neg, d) }
             }
         }
     }
 
-    #[verifier::external_body]
-    pub fn add(&self, rhs: &Self) -> (res: Self)
-        requires
-            self.wf(),
-            rhs.wf(),
+    fn comparison_parts(&self) -> (parts: (ComparisonLimb<'_>, ComparisonLimb<'_>))
         ensures
-            res.wf(),
-            rat_eq(res.view_rat(), rat_add(self.view_rat(), rhs.view_rat())),
+            parts.0.value() == self.view_rat().0,
+            parts.1.value() == self.view_rat().1,
     {
-        match (self, rhs) {
-            (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) => {
-                if *d1 == *d2 {
-                    if let Some(sum) = n1.checked_add(*n2) {
-                        return normalize_i128(sum, *d1);
-                    }
-                }
-                if let (Some(a), Some(b), Some(den)) = (n1.checked_mul(*d2), n2.checked_mul(*d1), d1.checked_mul(*d2)) {
-                    if let Some(num) = a.checked_add(b) {
-                        return normalize_i128(num, den);
-                    }
-                }
-                Self::from_big_rational(self.to_big_rational() + rhs.to_big_rational())
-            }
-            _ => Self::from_big_rational(self.to_big_rational() + rhs.to_big_rational()),
+        match self {
+            Self::Small { num, den } => (
+                ComparisonLimb::Owned(SignedLimbs::from_i128(*num)),
+                ComparisonLimb::Owned(SignedLimbs::from_i128(*den)),
+            ),
+            Self::Big(r) => (
+                ComparisonLimb::Borrowed(&r.inner.numerator),
+                ComparisonLimb::Borrowed(&r.inner.denominator),
+            ),
         }
     }
 
-    #[verifier::external_body]
-    pub fn sub(&self, rhs: &Self) -> (res: Self)
-        requires
-            self.wf(),
-            rhs.wf(),
+    pub fn cmp_rat(&self, other: &Self) -> (o: Ordering)
         ensures
-            res.wf(),
-            rat_eq(res.view_rat(), rat_sub(self.view_rat(), rhs.view_rat())),
-    {
-        match (self, rhs) {
-            (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) => {
-                if *d1 == *d2 {
-                    if let Some(diff) = n1.checked_sub(*n2) {
-                        return normalize_i128(diff, *d1);
-                    }
-                }
-                if let (Some(a), Some(b), Some(den)) = (n1.checked_mul(*d2), n2.checked_mul(*d1), d1.checked_mul(*d2)) {
-                    if let Some(num) = a.checked_sub(b) {
-                        return normalize_i128(num, den);
-                    }
-                }
-                Self::from_big_rational(self.to_big_rational() - rhs.to_big_rational())
-            }
-            _ => Self::from_big_rational(self.to_big_rational() - rhs.to_big_rational()),
-        }
-    }
-
-    #[verifier::external_body]
-    pub fn mul(&self, rhs: &Self) -> (res: Self)
-        requires
-            self.wf(),
-            rhs.wf(),
-        ensures
-            res.wf(),
-            rat_eq(res.view_rat(), rat_mul(self.view_rat(), rhs.view_rat())),
-    {
-        match (self, rhs) {
-            (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) => {
-                if let (Some(num), Some(den)) = (n1.checked_mul(*n2), d1.checked_mul(*d2)) {
-                    return normalize_i128(num, den);
-                }
-                Self::from_big_rational(self.to_big_rational() * rhs.to_big_rational())
-            }
-            _ => Self::from_big_rational(self.to_big_rational() * rhs.to_big_rational()),
-        }
-    }
-
-    #[verifier::external_body]
-    pub fn div_checked(&self, rhs: &Self) -> (res: Option<Self>)
-        requires
-            self.wf(),
-            rhs.wf(),
-        ensures
-            res.is_some() <==> !rat_eq(rhs.view_rat(), rat_zero()),
-            match res {
-                Some(q) => q.wf() && q.view_rat().0 * rhs.view_rat().0 * self.view_rat().1 == self.view_rat().0 * rhs.view_rat().1 * q.view_rat().1,
-                None => true,
+            match o {
+                Ordering::Less => rat_cmp_keys(self.view_rat(), other.view_rat()).0 < rat_cmp_keys(self.view_rat(), other.view_rat()).1,
+                Ordering::Equal => rat_cmp_keys(self.view_rat(), other.view_rat()).0 == rat_cmp_keys(self.view_rat(), other.view_rat()).1,
+                Ordering::Greater => rat_cmp_keys(self.view_rat(), other.view_rat()).0 > rat_cmp_keys(self.view_rat(), other.view_rat()).1,
             },
     {
-        if rhs.is_zero() {
-            return None;
+        let awf = match self {
+            Self::Small { den, .. } => *den > 0,
+            Self::Big(r) => r.den_is_positive(),
+        };
+        let bwf = match other {
+            Self::Small { den, .. } => *den > 0,
+            Self::Big(r) => r.den_is_positive(),
+        };
+        if awf && !bwf {
+            return Ordering::Greater;
         }
-        match (self, rhs) {
-            (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) => {
-                if let (Some(num), Some(den)) = (n1.checked_mul(*d2), d1.checked_mul(*n2)) {
-                    if den != 0 {
-                        return Some(normalize_i128(num, den));
+        if !awf && bwf {
+            return Ordering::Less;
+        }
+        if let (Self::Small { num: n1, den: d1 }, Self::Small { num: n2, den: d2 }) = (self, other) {
+            if !awf {
+                return if *d1 == *d2 {
+                    compare_rat_small(*n1, *n2)
+                } else {
+                    compare_rat_small(*d1, *d2)
+                };
+            }
+            if *d1 == *d2 {
+                let order = compare_rat_small(*n1, *n2);
+                proof {
+                    let den = *d1 as int;
+                    match order {
+                        Ordering::Less => vstd::arithmetic::mul::lemma_mul_strict_inequality(
+                            *n1 as int, *n2 as int, den,
+                        ),
+                        Ordering::Greater => vstd::arithmetic::mul::lemma_mul_strict_inequality(
+                            *n2 as int, *n1 as int, den,
+                        ),
+                        Ordering::Equal => {},
                     }
                 }
-                Some(Self::from_big_rational(self.to_big_rational() / rhs.to_big_rational()))
+                return order;
             }
-            _ => Some(Self::from_big_rational(self.to_big_rational() / rhs.to_big_rational())),
+            if let (Some(lhs), Some(rhs)) = (n1.checked_mul(*d2), n2.checked_mul(*d1)) {
+                return compare_rat_small(lhs, rhs);
+            }
+        }
+        let (an, ad) = self.comparison_parts();
+        let (bn, bd) = other.comparison_parts();
+        if awf {
+            compare_products(an.as_limbs(), bd.as_limbs(), bn.as_limbs(), ad.as_limbs())
+        } else {
+            let one = SignedLimbs::from_i128(1);
+            let order = compare_products(ad.as_limbs(), &one, bd.as_limbs(), &one);
+            if let Ordering::Equal = order {
+                compare_products(an.as_limbs(), &one, bn.as_limbs(), &one)
+            } else {
+                order
+            }
         }
     }
 
-    #[verifier::external_body]
     pub fn lt_rat(&self, rhs: &Self) -> (b: bool)
         requires
             self.wf(),
@@ -476,10 +1038,9 @@ impl ExactRat {
         ensures
             b == rat_lt(self.view_rat(), rhs.view_rat()),
     {
-        self.cmp_rat(rhs) == Ordering::Less
+        matches!(self.cmp_rat(rhs), Ordering::Less)
     }
 
-    #[verifier::external_body]
     pub fn le_rat(&self, rhs: &Self) -> (b: bool)
         requires
             self.wf(),
@@ -487,10 +1048,9 @@ impl ExactRat {
         ensures
             b == rat_le(self.view_rat(), rhs.view_rat()),
     {
-        self.cmp_rat(rhs) != Ordering::Greater
+        !matches!(self.cmp_rat(rhs), Ordering::Greater)
     }
 
-    #[verifier::external_body]
     pub fn eq_rat(&self, rhs: &Self) -> (b: bool)
         requires
             self.wf(),
@@ -498,7 +1058,7 @@ impl ExactRat {
         ensures
             b == rat_eq(self.view_rat(), rhs.view_rat()),
     {
-        self.cmp_rat(rhs) == Ordering::Equal
+        matches!(self.cmp_rat(rhs), Ordering::Equal)
     }
 
     /// Overflow-safe midpoint `(a + b) / 2` computed via `a + (b - a) / 2` with BigRational fallback.
@@ -812,43 +1372,6 @@ impl ExactRat {
         }
     }
 
-    pub fn cmp_rat(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (ExactRat::Small { num: n1, den: d1 }, ExactRat::Small { num: n2, den: d2 }) => {
-                let wf1 = *d1 > 0;
-                let wf2 = *d2 > 0;
-                if !wf1 || !wf2 {
-                    return match wf1.cmp(&wf2) {
-                        Ordering::Equal => (*d1, *n1).cmp(&(*d2, *n2)),
-                        ord => ord,
-                    };
-                }
-                if d1 == d2 {
-                    return n1.cmp(n2);
-                }
-                if let (Some(lhs), Some(rhs)) = (n1.checked_mul(*d2), n2.checked_mul(*d1)) {
-                    return lhs.cmp(&rhs);
-                }
-                let lhs = BigInt::from(*n1) * BigInt::from(*d2);
-                let rhs = BigInt::from(*n2) * BigInt::from(*d1);
-                lhs.cmp(&rhs)
-            }
-            _ => {
-                let (wf1, n1, d1) = self.raw_parts();
-                let (wf2, n2, d2) = other.raw_parts();
-                match wf1.cmp(&wf2) {
-                    Ordering::Equal => {}
-                    ord => return ord,
-                }
-                if wf1 {
-                    (n1 * d2).cmp(&(n2 * d1))
-                } else {
-                    (d1, n1).cmp(&(d2, n2))
-                }
-            }
-        }
-    }
-
     pub fn scale_to_i128(&self, common_den: i128) -> Option<i128> {
         let br = self.to_big_rational();
         let scaled = br * BigInt::from(common_den);
@@ -925,6 +1448,7 @@ impl fmt::Display for ExactRat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use num_traits::Zero;
 
     #[test]
     fn raw_big_rat_limbs_preserve_noncanonical_denominators() {

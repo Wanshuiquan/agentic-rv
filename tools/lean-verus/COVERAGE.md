@@ -9,7 +9,7 @@
 | ast_macros | — | — | — | — | — | 0/2 |
 | compiler | 32/32 | 3/3 | — | 0/4 | — | 0/67 |
 | formula | 2/2 | 3/3 | — | — | — | 0/42 |
-| int_num | 6/6 | 17/17 | — | 5/6 | — | 0/9 |
+| int_num | 6/6 | 27/27 | — | — | — | 0/9 |
 | interval | 6/6 | 8/8 | 2/2 | — | — | — |
 | iter_json | — | — | — | — | — | 0/23 |
 | lia_compiler | 44/44 | 11/11 | — | 0/4 | — | 0/99 |
@@ -20,27 +20,56 @@
 | nra_compiler | 10/10 | 3/3 | — | 0/3 | — | 0/72 |
 | nra_interval_filter | 11/11 | 5/5 | 7/7 | 0/2 | — | — |
 | nra_rqc | 10/10 | 8/8 | 9/9 | 0/1 | — | 0/66 |
-| num | 14/14 | 8/8 | 12/12 | 9/10 | — | 0/10 |
+| num | 15/15 | 19/19 | 12/12 | — | — | 0/9 |
 | online_classifier | — | — | — | — | — | 0/28 |
 | rqc | 19/19 | 17/17 | 2/2 | — | — | 0/5 |
 | trace | 15/15 | 12/12 | 2/2 | — | — | 0/11 |
-| **总计** | 293/293 | 120/120 | 58/58 | 14/41 | — | 0/452 |
+| **总计** | 294/294 | 141/141 | 58/58 | 0/25 | — | 0/451 |
+
+## 外部函数变动
+
+以 `562408c` 的 45 个外部函数为基准，16 个同名实现已纳入 Verus 检查，新增 2 个外部函数。当前共 31 个，其中公开或受限公开 25 个，私有 6 个。外部类型规格另见 [TRUSTED.md](../../crv-rust/TRUSTED.md)。
+
+| 状态 | 函数 |
+|---|---|
+| 转为检查实现 | `int_num::ExactInt::add` |
+| 转为检查实现 | `int_num::ExactInt::clone_int` |
+| 转为检查实现 | `int_num::ExactInt::div_rem_euclid_pos` |
+| 转为检查实现 | `int_num::ExactInt::mul` |
+| 转为检查实现 | `int_num::ExactInt::neg` |
+| 转为检查实现 | `int_num::ExactInt::sub` |
+| 转为检查实现 | `num::ExactRat::add` |
+| 转为检查实现 | `num::ExactRat::clone_rat` |
+| 转为检查实现 | `num::ExactRat::div_checked` |
+| 转为检查实现 | `num::ExactRat::eq_rat` |
+| 转为检查实现 | `num::ExactRat::le_rat` |
+| 转为检查实现 | `num::ExactRat::lt_rat` |
+| 转为检查实现 | `num::ExactRat::mul` |
+| 转为检查实现 | `num::ExactRat::neg` |
+| 转为检查实现 | `num::ExactRat::new` |
+| 转为检查实现 | `num::ExactRat::sub` |
+| 新增外部 | `int_num::native_from_digits` |
+| 新增外部 | `num::native_ratio` |
+| 保留私有外部 | `lia_compiler::clone_int_snapshot` |
+| 保留私有外部 | `lia_rqc::sort_and_dedup_ints` |
+| 保留私有外部 | `rqc::sort_and_dedup_roots` |
+| 保留私有外部 | `trace::clone_snapshot` |
 
 ## 与 2fc1065 的对照
 
-原有 31 个公开无解释规格均保留同名定义并接入生成器。原有 55 个公开外部函数中，14 个已转为由 Verus 检查实现的执行函数。删除、移出 Verus 或缺少生成来源的函数均不计入。下列数字按原始声明计算，新增规格与辅助函数不进入分子。
+原有 31 个公开无解释规格均保留同名定义并接入生成器。原有 55 个公开外部函数中，30 个已转为由 Verus 检查实现的执行函数。删除、移出 Verus 或缺少生成来源的函数均不计入。下列数字按原始声明计算，新增规格与辅助函数不进入分子。
 
 | 模块 | 已定义原无解释规格 | 原外部函数已验证 / 原总数 |
 |---|---:|---:|
 | compiler | 6 | 0/4 |
-| int_num | 1 | 7/13 |
+| int_num | 1 | 13/13 |
 | lia_compiler | 5 | 0/4 |
 | lia_rqc_philly | 7 | 0/6 |
 | lra_rqc_philly | 2 | 1/6 |
 | nra_compiler | 4 | 0/3 |
 | nra_interval_filter | 1 | 0/2 |
 | nra_rqc | 2 | 1/2 |
-| num | 1 | 2/12 |
+| num | 1 | 12/12 |
 | trace | 2 | 3/3 |
 
 ## 直接来源
@@ -51,7 +80,7 @@
 |---|---:|---:|---:|---:|
 | Lean 库声明 | 8 | 2 | 0 | 0 |
 | 原工程声明 | 113 | 41 | 7 | 0 |
-| 工具内的 Lean 模型或定理 | 172 | 77 | 51 | 14 |
+| 工具内的 Lean 模型或定理 | 173 | 98 | 51 | 0 |
 
 ## 已生成的声明
 
@@ -101,8 +130,9 @@
 | `formula::interval_upper_span` | exec | `CRV.upperSpan` | [Horizon.lean](Horizon.lean) |  |
 | `int_num::BigIntVal::value_spec` | spec | `LeanVerus.Big.BigIntRep.valueSpec` | [Big.lean](Big.lean) |  |
 | `int_num::ExactInt::abs_int` | exec | `LeanVerus.Numeric.int_abs` | [Numeric.lean](Numeric.lean) |  |
-| `int_num::ExactInt::add` | external | `LeanVerus.Numeric.int_add` | [Numeric.lean](Numeric.lean) |  |
-| `int_num::ExactInt::div_rem_euclid_pos` | external | `LeanVerus.Numeric.int_euclid_ok_iff` | [Numeric.lean](Numeric.lean) |  |
+| `int_num::ExactInt::add` | exec | `LeanVerus.Numeric.int_add` | [Numeric.lean](Numeric.lean) | external |
+| `int_num::ExactInt::clone_int` | exec | `LeanVerus.Big.cloneRep_view` | [Big.lean](Big.lean) | external |
+| `int_num::ExactInt::div_rem_euclid_pos` | exec | `LeanVerus.Numeric.int_euclid_ok_iff` | [Numeric.lean](Numeric.lean) | external |
 | `int_num::ExactInt::eq_int` | exec | `LeanVerus.Numeric.int_eq` | [Numeric.lean](Numeric.lean) | external |
 | `int_num::ExactInt::from_i128` | exec | `LeanVerus.Numeric.int_of_int` | [Numeric.lean](Numeric.lean) |  |
 | `int_num::ExactInt::from_i64` | exec | `LeanVerus.Numeric.int_of_int` | [Numeric.lean](Numeric.lean) |  |
@@ -112,19 +142,23 @@
 | `int_num::ExactInt::is_zero` | exec | `LeanVerus.Numeric.int_is_zero` | [Numeric.lean](Numeric.lean) | external |
 | `int_num::ExactInt::le_int` | exec | `LeanVerus.Numeric.int_le` | [Numeric.lean](Numeric.lean) | external |
 | `int_num::ExactInt::lt_int` | exec | `LeanVerus.Numeric.int_lt` | [Numeric.lean](Numeric.lean) | external |
-| `int_num::ExactInt::mul` | external | `LeanVerus.Numeric.int_mul` | [Numeric.lean](Numeric.lean) |  |
-| `int_num::ExactInt::neg` | external | `LeanVerus.Numeric.int_neg` | [Numeric.lean](Numeric.lean) |  |
+| `int_num::ExactInt::mul` | exec | `LeanVerus.Numeric.int_mul` | [Numeric.lean](Numeric.lean) | external |
+| `int_num::ExactInt::neg` | exec | `LeanVerus.Numeric.int_neg` | [Numeric.lean](Numeric.lean) | external |
 | `int_num::ExactInt::one` | exec | `LeanVerus.Numeric.int_one` | [Numeric.lean](Numeric.lean) |  |
-| `int_num::ExactInt::sub` | external | `LeanVerus.Numeric.int_sub` | [Numeric.lean](Numeric.lean) |  |
+| `int_num::ExactInt::sub` | exec | `LeanVerus.Numeric.int_sub` | [Numeric.lean](Numeric.lean) | external |
+| `int_num::ExactInt::to_signed_limbs` | exec | `LeanVerus.Big.fromInt` | [Big.lean](Big.lean) |  |
 | `int_num::ExactInt::try_to_usize` | exec | `LeanVerus.Numeric.int_usize_reject_iff` | [Numeric.lean](Numeric.lean) | external |
 | `int_num::ExactInt::view_int` | spec | `LeanVerus.CoreRepresentation.ExactInt.viewInt` | [Representation.lean](Representation.lean) |  |
 | `int_num::ExactInt::zero` | exec | `LeanVerus.Numeric.int_zero` | [Numeric.lean](Numeric.lean) |  |
 | `int_num::SignedLimbs::from_digits` | exec | `LeanVerus.Big.SignedLimbs.fromDigitsSpec` | [Big.lean](Big.lean) |  |
+| `int_num::SignedLimbs::from_i128` | exec | `LeanVerus.Big.fromInt` | [Big.lean](Big.lean) |  |
 | `int_num::SignedLimbs::is_negative` | exec | `LeanVerus.Big.SignedLimbs.isNegative` | [Big.lean](Big.lean) |  |
 | `int_num::SignedLimbs::is_positive` | exec | `LeanVerus.Big.SignedLimbs.isPositive` | [Big.lean](Big.lean) |  |
 | `int_num::SignedLimbs::is_zero` | exec | `LeanVerus.Big.SignedLimbs.isZero` | [Big.lean](Big.lean) |  |
+| `int_num::SignedLimbs::to_exact_int` | exec | `LeanVerus.Big.fromInt` | [Big.lean](Big.lean) |  |
 | `int_num::SignedLimbs::value` | spec | `LeanVerus.Big.SignedLimbs.value` | [Big.lean](Big.lean) |  |
 | `int_num::big_int_view` | spec | `LeanVerus.Big.bigIntView` | [Big.lean](Big.lean) | uninterp |
+| `int_num::compare_products` | exec | `LeanVerus.Big.productOrder` | [Big.lean](Big.lean) |  |
 | `int_num::limb_magnitude` | spec | `LeanVerus.Big.limbMagnitude` | [Big.lean](Big.lean) |  |
 | `int_num::signed_limb_value` | spec | `LeanVerus.Big.signedLimbValue` | [Big.lean](Big.lean) |  |
 | `interval::Interval::clone_interval` | exec | `LeanVerus.Interval.cloneQ` | [Interval.lean](Interval.lean) |  |
@@ -436,14 +470,16 @@
 | `nra_rqc::sign_of_rat_spec` | spec | `CRV.Sign3.ofRat` | [Finite.lean](Finite.lean) |  |
 | `num::BigRat::den_is_positive` | exec | `LeanVerus.Big.denominatorPositive` | [Big.lean](Big.lean) |  |
 | `num::BigRat::value_spec` | spec | `LeanVerus.Big.BigRatRep.valueSpec` | [Big.lean](Big.lean) |  |
-| `num::ExactRat::add` | external | `LeanVerus.Numeric.rat_add` | [Numeric.lean](Numeric.lean) |  |
-| `num::ExactRat::div_checked` | external | `LeanVerus.Numeric.rat_div_ok_iff` | [Numeric.lean](Numeric.lean) |  |
-| `num::ExactRat::eq_rat` | external | `LeanVerus.Numeric.rat_eq` | [Numeric.lean](Numeric.lean) |  |
+| `num::ExactRat::add` | exec | `LeanVerus.Numeric.rat_add` | [Numeric.lean](Numeric.lean) | external |
+| `num::ExactRat::clone_rat` | exec | `LeanVerus.Big.cloneRep_view` | [Big.lean](Big.lean) | external |
+| `num::ExactRat::cmp_rat` | exec | `LeanVerus.Rational.compareRat` | [Rational.lean](Rational.lean) |  |
+| `num::ExactRat::div_checked` | exec | `LeanVerus.Numeric.rat_div_ok_iff` | [Numeric.lean](Numeric.lean) | external |
+| `num::ExactRat::eq_rat` | exec | `LeanVerus.Numeric.rat_eq` | [Numeric.lean](Numeric.lean) | external |
 | `num::ExactRat::from_i128` | exec | `LeanVerus.Numeric.rat_of_int` | [Numeric.lean](Numeric.lean) |  |
 | `num::ExactRat::from_i64` | exec | `LeanVerus.Numeric.rat_of_int` | [Numeric.lean](Numeric.lean) |  |
 | `num::ExactRat::is_positive` | exec | `LeanVerus.Numeric.rat_is_positive` | [Numeric.lean](Numeric.lean) | external |
 | `num::ExactRat::is_zero` | exec | `LeanVerus.Numeric.rat_is_zero` | [Numeric.lean](Numeric.lean) | external |
-| `num::ExactRat::le_rat` | external | `LeanVerus.Numeric.rat_le` | [Numeric.lean](Numeric.lean) |  |
+| `num::ExactRat::le_rat` | exec | `LeanVerus.Numeric.rat_le` | [Numeric.lean](Numeric.lean) | external |
 | `num::ExactRat::lemma_rat_add_congr` | proof | `LeanVerus.Numeric.lemma_rat_add_congr` | [Numeric.lean](Numeric.lean) |  |
 | `num::ExactRat::lemma_rat_eq_trans` | proof | `LeanVerus.Numeric.lemma_rat_eq_trans` | [Numeric.lean](Numeric.lean) |  |
 | `num::ExactRat::lemma_rat_le_lt_trans` | proof | `LeanVerus.Numeric.lemma_rat_le_lt_trans` | [Numeric.lean](Numeric.lean) |  |
@@ -456,18 +492,19 @@
 | `num::ExactRat::lemma_rat_mul_congr` | proof | `LeanVerus.Numeric.lemma_rat_mul_congr` | [Numeric.lean](Numeric.lean) |  |
 | `num::ExactRat::lemma_rat_order_total` | proof | `LeanVerus.Numeric.lemma_rat_order_total` | [Numeric.lean](Numeric.lean) |  |
 | `num::ExactRat::lemma_rat_sub_one_lt` | proof | `LeanVerus.Numeric.lemma_rat_sub_one_lt` | [Numeric.lean](Numeric.lean) |  |
-| `num::ExactRat::lt_rat` | external | `LeanVerus.Numeric.rat_lt` | [Numeric.lean](Numeric.lean) |  |
+| `num::ExactRat::lt_rat` | exec | `LeanVerus.Numeric.rat_lt` | [Numeric.lean](Numeric.lean) | external |
 | `num::ExactRat::midpoint` | exec | `LeanVerus.Numeric.rat_mid` | [Numeric.lean](Numeric.lean) |  |
-| `num::ExactRat::mul` | external | `LeanVerus.Numeric.rat_mul` | [Numeric.lean](Numeric.lean) |  |
-| `num::ExactRat::neg` | external | `LeanVerus.Numeric.rat_neg` | [Numeric.lean](Numeric.lean) |  |
-| `num::ExactRat::new` | external | `LeanVerus.Numeric.rat_new_pos_iff` | [Numeric.lean](Numeric.lean) |  |
+| `num::ExactRat::mul` | exec | `LeanVerus.Numeric.rat_mul` | [Numeric.lean](Numeric.lean) | external |
+| `num::ExactRat::neg` | exec | `LeanVerus.Numeric.rat_neg` | [Numeric.lean](Numeric.lean) | external |
+| `num::ExactRat::new` | exec | `LeanVerus.Numeric.rat_new_pos_iff` | [Numeric.lean](Numeric.lean) | external |
 | `num::ExactRat::one` | exec | `LeanVerus.Numeric.rat_one` | [Numeric.lean](Numeric.lean) |  |
-| `num::ExactRat::sub` | external | `LeanVerus.Numeric.rat_sub` | [Numeric.lean](Numeric.lean) |  |
+| `num::ExactRat::sub` | exec | `LeanVerus.Numeric.rat_sub` | [Numeric.lean](Numeric.lean) | external |
 | `num::ExactRat::view_rat` | spec | `LeanVerus.CoreRepresentation.ExactRat.viewRat` | [Representation.lean](Representation.lean) |  |
 | `num::ExactRat::wf` | spec | `LeanVerus.CoreRepresentation.ExactRat.wf` | [Representation.lean](Representation.lean) |  |
 | `num::ExactRat::zero` | exec | `LeanVerus.Numeric.rat_zero` | [Numeric.lean](Numeric.lean) |  |
 | `num::big_rat_view` | spec | `LeanVerus.Big.bigRatView` | [Big.lean](Big.lean) | uninterp |
 | `num::rat_add` | spec | `LeanVerus.Numeric.rat_add` | [Numeric.lean](Numeric.lean) |  |
+| `num::rat_cmp_keys` | spec | `LeanVerus.Rational.rat_cmp_keys` | [Rational.lean](Rational.lean) |  |
 | `num::rat_eq` | spec | `LeanVerus.Numeric.rat_eq` | [Numeric.lean](Numeric.lean) |  |
 | `num::rat_le` | spec | `LeanVerus.Numeric.rat_le` | [Numeric.lean](Numeric.lean) |  |
 | `num::rat_lt` | spec | `LeanVerus.Numeric.rat_lt` | [Numeric.lean](Numeric.lean) |  |

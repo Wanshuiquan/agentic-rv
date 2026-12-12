@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import binding
-from driver import WORK, build_index, migration, require_complete, require_defined
+from driver import WORK, build_index, migration, require_complete, require_defined, trust_report
 
 SOURCE = """// 中文 and fake braces in comments should not shift the edits.
 verus! {
@@ -95,6 +95,17 @@ class BindingTests(unittest.TestCase):
         with self.assertRaisesRegex(binding.BindingError, "missing former opaque"):
             migration(inventory, generated, {"test::A::bit"}, prior)
         self.assertEqual(migration(inventory, {"test::A::bit"}, {"test::A::bit"}, prior), set())
+
+    def test_private_external_bridge_counts_against_net_reduction(self):
+        self.file.write_text(SOURCE.replace("pub fn trusted", "fn trusted"))
+        inventory = binding.index(self.binary, self.src)
+        rows = trust_report(inventory, {"test::A::run"}, {"test::A::run", "test::removed"})
+        self.assertIn("| 转为检查实现 | `test::A::run` |", rows)
+        self.assertIn("| 未确认去向 | `test::removed` |", rows)
+        self.assertIn("| 新增外部 | `test::trusted` |", rows)
+        self.assertIn("当前共 1 个，其中公开或受限公开 0 个，私有 1 个", rows[2])
+        with self.assertRaisesRegex(binding.BindingError, "unsupported target"):
+            self.plan(record("trusted", "pub fn trusted(x: bool) -> (b: bool)", ""))
 
     def test_round_trip(self):
         spec = record("bit", "pub open spec fn bit(x: bool) -> bool { x }", kind="spec")

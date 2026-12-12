@@ -1,4 +1,4 @@
-"""Change only a Lean representation predicate and check its Rust translation."""
+"""Check that changes in Lean inputs reach the generated Verus code."""
 import os
 from pathlib import Path
 import subprocess
@@ -33,3 +33,24 @@ def check_model_change(records, work):
     if expected == original or actual[key]["code"] != expected:
         raise binding.BindingError("the Lean interval predicate change did not reach the Verus spec")
     print("Lean interval predicate change propagated to Verus")
+
+
+def check_order_change(records, work):
+    # Reverse both operands and the relation. This preserves the Lean theorem
+    # and exercises the selected match arm as well as both pair projections.
+    source = HERE / "Rational.lean"
+    changed = source.read_text().replace(
+        "| .lt => (rat_cmp_keys a b).1 < (rat_cmp_keys a b).2",
+        "| .lt => (rat_cmp_keys a b).2 > (rat_cmp_keys a b).1",
+    )
+    with tempfile.TemporaryDirectory(dir=work) as folder:
+        (Path(folder) / source.name).write_text(changed)
+        text = subprocess.check_output(["lean", source.name], cwd=folder, text=True)
+    actual = binding.unique(binding.read_output(text, "modified Rational.lean"))
+    key = "num::ExactRat::cmp_rat"
+    original = records[key]["code"]
+    keys = "rat_cmp_keys(self.view_rat(), other.view_rat())"
+    expected = original.replace(f"{keys}.0 < {keys}.1", f"{keys}.1 > {keys}.0")
+    if expected == original or actual[key]["code"] != expected:
+        raise binding.BindingError("the Lean comparison change did not reach the Verus contract")
+    print("Lean ordering equation change propagated to Verus")

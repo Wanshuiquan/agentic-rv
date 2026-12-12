@@ -31,6 +31,28 @@ def SignedLimbs.isNegative (b : SignedLimbs) : Prop := b.value < 0
 def SignedLimbs.fromDigitsSpec (negative : Bool) (source : List UInt32) (out : SignedLimbs) : Prop :=
   out.value = signedLimbValue negative source
 
+/-- The native payload can be shared on clone. The contract still preserves
+the complete representation, even for an unreduced or invalid rational. -/
+def cloneRep {α : Type} (x : α) : α := x
+
+theorem cloneRep_view {α β : Type} (f : α → β) (x : α) :
+    cloneRep x = x ∧ f (cloneRep x) = f x := ⟨rfl, rfl⟩
+
+def fromInt (v result : Int) : Prop := result = v
+
+def productOrder (a b c d : Int) : Ordering → Prop
+  | .lt => a * b < c * d
+  | .eq => a * b = c * d
+  | .gt => a * b > c * d
+
+/-- Order cross-products with positive denominators by inspecting the same
+integer relations as the rational predicates in NumericModel. -/
+theorem productOrder_rat (a b : Pair) :
+    (productOrder a.1 b.2 b.1 a.2 .lt ↔ rat_lt a b) ∧
+    (productOrder a.1 b.2 b.1 a.2 .eq ↔ rat_eq a b) ∧
+    (productOrder a.1 b.2 b.1 a.2 .gt ↔ ¬rat_le a b) := by
+  simp [productOrder, rat_lt, rat_eq, rat_le]
+
 structure BigIntRep where
   magnitude : SignedLimbs
 
@@ -225,6 +247,32 @@ private def emitSignedStructure : MetaM Unit := do
     LeanVerus.emit "int_num" "SignedLimbs" name "exec" source.toString
       ("pub(crate) fn " ++ name ++ "(&self) -> (b: bool)" ++ contract "ensures" #["b <==> (" ++ term ++ ")"])
 
+private def emitArithmetic : MetaM Unit := do
+  let some val := (← getConstInfo ``cloneRep).value? | failure
+  lambdaTelescope val fun params body => do
+    unless params.size == 2 && body == params[1]! do
+      throwError "clone must preserve the complete representation"
+  for (mod, owner, name, extra) in [
+      ("int_num", "ExactInt", "clone_int", #["res.view_int() == self.view_int()"]),
+      ("num", "ExactRat", "clone_rat", #[])] do
+    LeanVerus.emit mod owner name "exec" (``cloneRep_view).toString
+      ("pub fn " ++ name ++ "(&self) -> (res: Self)" ++
+        contract "ensures" (#["res == *self"] ++ extra))
+  let fromTerm ← withBody ``fromInt ["v as int", "s.value()"] translate
+  LeanVerus.emit "int_num" "SignedLimbs" "from_i128" "exec" (``fromInt).toString
+    ("pub(crate) fn from_i128(v: i128) -> (s: Self)" ++ contract "ensures" #[fromTerm.code])
+  for (owner, name, ty, input, output) in [
+      ("SignedLimbs", "to_exact_int", "ExactInt", "self.value()", "res.view_int()"),
+      ("ExactInt", "to_signed_limbs", "SignedLimbs", "self.view_int()", "res.value()")] do
+    let eq ← withBody ``fromInt [input, output] translate
+    LeanVerus.emit "int_num" owner name "exec" (``fromInt).toString
+      ("pub(crate) fn " ++ name ++ "(&self) -> (res: " ++ ty ++ ")" ++ contract "ensures" #[eq.code])
+  let vars := ["a", "b", "c", "d"]
+  let post ← orderingContract ``productOrder (mkConst ``Int) (vars.map (· ++ ".value()")) translate
+  let args := String.intercalate ", " (vars.map (· ++ ": &SignedLimbs"))
+  LeanVerus.emit "int_num" "" "compare_products" "exec" (``productOrder).toString
+    ("pub(crate) fn compare_products(" ++ args ++ ") -> (o: Ordering)" ++ post)
+
 private def emitViews : MetaM Unit := do
   let intView ← withBody ``bigIntView ["b"] renderFieldValue
   LeanVerus.emit "int_num" "" "big_int_view" "spec" (``bigIntView).toString
@@ -244,13 +292,14 @@ private def emitViews : MetaM Unit := do
 
 run_meta do
   let allowed := [``propext, ``Classical.choice, ``Quot.sound]
-  for decl in [``magnitude_pos_of_last, ``magnitude_drop_last_zero, ``signed_value_zero_of_normalized,
+  for decl in [``cloneRep_view, ``productOrder_rat, ``magnitude_pos_of_last, ``magnitude_drop_last_zero, ``signed_value_zero_of_normalized,
       ``signed_value_positive_of_normalized, ``signed_value_negative_of_normalized] do
     let assumps := (← Lean.collectAxioms decl).filter fun ax => !allowed.contains ax
     unless assumps.isEmpty do throwError "unexpected axioms in {decl}: {assumps}"
   emitMagnitude
   emitSigned
   emitSignedStructure
+  emitArithmetic
   emitViews
 
 end LeanVerus.Big

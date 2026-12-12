@@ -30,6 +30,7 @@ struct Declaration {
     uninterp: bool,
     bodyless: bool,
     restricted: bool,
+    private: bool,
     line: usize,
     sig_tokens: String,
     start: usize,
@@ -164,7 +165,8 @@ impl Index<'_> {
         if only_in_tests(fun.attrs) {
             return Ok(());
         }
-        if matches!(fun.vis, Visibility::Inherited) {
+        let private = matches!(fun.vis, Visibility::Inherited);
+        if private {
             // A private opaque bridge could otherwise evade the public census.
             if context.verus
                 && matches!(fun.sig.mode, FnMode::Spec(_) | FnMode::SpecChecked(_))
@@ -178,7 +180,11 @@ impl Index<'_> {
                     "private specification must have a checked body",
                 ));
             }
-            return Ok(());
+            // Include private executable helpers in the trust census. These
+            // declarations must never become public replacement slots.
+            if !context.verus || !matches!(fun.sig.mode, FnMode::Exec(_) | FnMode::Default) {
+                return Ok(());
+            }
         }
         let sig_end_span = if let Some(where_clause) = &fun.sig.generics.where_clause {
             where_clause.span()
@@ -189,7 +195,12 @@ impl Index<'_> {
                 ReturnType::Default => fun.sig.paren_token.span.close(),
             }
         };
-        let start = fun.vis.span().byte_range().start + self.prefix_bytes;
+        let start_span = if private {
+            fun.sig.span()
+        } else {
+            fun.vis.span()
+        };
+        let start = start_span.byte_range().start + self.prefix_bytes;
         let (body, end) = match fun.semi {
             Some(semi) => {
                 let range = semi.span.byte_range();
@@ -228,6 +239,7 @@ impl Index<'_> {
             uninterp: matches!(fun.sig.publish, Publish::Uninterp(_)),
             bodyless: fun.semi.is_some(),
             restricted: matches!(fun.vis, Visibility::Restricted(_)),
+            private,
             line: self.line_starts.partition_point(|&offset| offset <= start),
             sig_tokens,
             start,
@@ -375,6 +387,25 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_exec_items_are_visible_to_the_trust_audit() {
+        let rust = "fn unused() {} verus! {
+            #[verifier::external_body]
+            fn raw() -> u32 { 0 }
+            fn checked() {}
+            spec fn helper() -> bool { true }
+            #[cfg(test)] fn fixture() {}
+        }";
+        let entries = index_file(rust, "model").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].private && entries[0].external);
+        assert!(entries[1].private && !entries[1].external);
+        assert_eq!(
+            &rust[entries[0].start..entries[0].sig_end],
+            "fn raw() -> u32"
+        );
+    }
 
     #[test]
     fn rejects_private_opaque_bridges() {

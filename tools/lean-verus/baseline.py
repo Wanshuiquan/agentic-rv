@@ -1,7 +1,8 @@
-"""Public Verus trust boundaries in crv-core at 2fc1065.
+"""Verus trust boundaries in crv-core at 2fc1065 and 562408c.
 
 Store the names here so shallow checkouts do not need a Git history.
-Both sets exclude private functions and external type declarations.
+ORIGINAL_* cover public functions. EXTERNAL_562408C includes private ones.
+External type specifications are counted separately in TRUSTED.md.
 """
 
 ORIGINAL_OPAQUE = frozenset({
@@ -95,3 +96,27 @@ ORIGINAL_EXTERNAL = frozenset({
     "trace::exact_rat_is_wf",
     "trace::snapshot_is_wf",
 })
+
+# Count the original 45 by name. Moving a contract to a new private wrapper
+# does not reduce the reported net trust boundary.
+EXTERNAL_562408C = (ORIGINAL_EXTERNAL - {
+    "int_num::ExactInt::eq_int",
+    "int_num::ExactInt::is_negative",
+    "int_num::ExactInt::is_positive",
+    "int_num::ExactInt::is_zero",
+    "int_num::ExactInt::le_int",
+    "int_num::ExactInt::lt_int",
+    "int_num::ExactInt::try_to_usize",
+    "lra_rqc_philly::is_no_ex_r",
+    "nra_rqc::bool_nra_is_wf",
+    "num::ExactRat::is_positive",
+    "num::ExactRat::is_zero",
+    "trace::IndexedTrace::active_domain_values",
+    "trace::exact_rat_is_wf",
+    "trace::snapshot_is_wf",
+}) | {
+    "lia_compiler::clone_int_snapshot",
+    "lia_rqc::sort_and_dedup_ints",
+    "rqc::sort_and_dedup_roots",
+    "trace::clone_snapshot",
+}

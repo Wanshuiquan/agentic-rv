@@ -132,6 +132,31 @@ def contract (label : String) (conjuncts : Array String) : String :=
   if conjuncts.isEmpty then "" else
     ("\n    " ++ label) ++ String.join (conjuncts.toList.map fun a => "\n        " ++ a ++ ",")
 
+/-- Compile a three-way comparator from exhaustive equations. The last
+argument is the result ordering. Earlier arguments use one numeric view. -/
+def orderingContract (source : Name) (ty : Expr) (inputs : List String)
+    (render : Scope → Expr → MetaM Term) : MetaM String := do
+  let some eqs ← getEqnsFor? source | throwError "expected ordering equations for {source}"
+  let cases ← eqs.toList.mapM fun name => do
+    forallTelescope (← getConstInfo name).type fun xs e => do
+      unless xs.size == inputs.length && e.isAppOfArity ``Eq 3 do
+        throwError "expected ordering equation: {e}"
+      for x in xs do requireType x ty
+      let lhs := e.getAppArgs[1]!
+      unless lhs.isAppOfArity source (xs.size + 1) && lhs.getAppArgs.extract 0 xs.size == xs do
+        throwError "unexpected comparator arguments: {e}"
+      let some tag := lhs.getAppArgs.back!.constName? | throwError "expected Ordering constructor"
+      let rhs := e.getAppArgs[2]!
+      requireType rhs (mkSort .zero)
+      let scope := (xs.toList.map Expr.fvarId!).zip inputs
+      return (tag, (← render scope rhs).code)
+  let branches ← [(``Ordering.lt, "Less"), (``Ordering.eq, "Equal"),
+      (``Ordering.gt, "Greater")].mapM fun (tag, variant) => do
+    let some rhs := cases.lookup tag | throwError "missing order case: {tag}"
+    return "            Ordering::" ++ variant ++ " => " ++ rhs ++ ",\n"
+  unless cases.length == branches.length do throwError "unexpected comparison order cases"
+  return contract "ensures" #["match o {\n" ++ String.join branches ++ "        }"]
+
 def withBody (decl : Name) (inputs : List String) (k : Scope → Expr → MetaM α) : MetaM α := do
   let some val := (← getConstInfo decl).value? | throwError "expected numeric definition: {decl}"
   lambdaTelescope val fun params body => do
