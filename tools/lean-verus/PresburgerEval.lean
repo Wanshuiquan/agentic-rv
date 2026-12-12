@@ -390,9 +390,171 @@ private def emitEntries : MetaM Unit := do
      "                env.map_values(|value: ExactInt| value.view_int())))
 }")
 
+private def emitEvalContract : MetaM Unit := do
+  let admission ← do
+    let fields := ["plan.wf()", "int_trace_wf_spec(*trace)",
+      "(anchor as nat) < int_trace_len_spec(*trace)",
+      "(env@.len() as nat) >= lia_query_min_env_spec(plan.body_spec())"]
+    let .defnInfo decl ← getConstInfo ``planEvalAdmission
+      | throwError "expected evaluator admission definition"
+    lambdaTelescope decl.value fun xs body => do
+      unless xs.size == 6 do throwError "unexpected evaluator admission parameters"
+      let bounded ← mkAppM ``LT.lt #[xs[2]!, xs[3]!]
+      let enough ← mkAppM ``LE.le #[xs[5]!, xs[4]!]
+      let expected := mkApp2 (mkConst ``And) xs[0]!
+        (mkApp2 (mkConst ``And) xs[1]! (mkApp2 (mkConst ``And) bounded enough))
+      unless ← isDefEq body expected do throwError "evaluator admission changed: {body}"
+      pure (String.intercalate ",\n        " fields)
+  modelBody ``planEvalResult fun xs body => do
+    unless xs.size == 7 do throwError "unexpected evaluator result parameters"
+    let answerTrue ← mkEq xs[6]! (mkConst ``Bool.true)
+    let meaning ← mkAppM ``planSat #[xs[2]!, xs[3]!, xs[4]!, xs[5]!]
+    unless ← isDefEq body (mkApp2 (mkConst ``Iff) answerTrue meaning) do
+      throwError "evaluator result must reflect the plan semantics: {body}"
+    LeanVerus.emit "lia_compiler" "" "eval_lia_plan" "exec" (``planEvalResult).toString
+      ("pub fn eval_lia_plan(\n    plan: &LiaCTRAPlan,\n    trace: &IntIndexedTrace,\n" ++
+       "    anchor: usize,\n    env: &[ExactInt],\n) -> (ans: bool)\n    requires\n        " ++
+       admission ++ ",\n    ensures\n        ans == eval_lia_plan_spec(*plan, *trace, anchor, env@),")
+
+private def emitCompileContract : MetaM Unit := do
+  modelBody ``compiledEvalCorrect fun xs body => do
+    unless xs.size == 7 do throwError "unexpected compile semantic parameters"
+    forallTelescope body fun ys iff => do
+      unless ys.size == 5 do throwError "unexpected compile semantic binders"
+      let traceValid := mkApp xs[4]! ys[0]!
+      let suppliedEnough ← mkAppM ``LE.le #[xs[6]!, mkApp xs[5]! ys[2]!]
+      unless (← isDefEq (← inferType ys[3]!) traceValid)
+          && (← isDefEq (← inferType ys[4]!) suppliedEnough) do
+        throwError "compile semantics lost its trace or environment guard"
+      let lhs ← mkAppM ``planSat #[xs[3]!, ys[0]!, ys[1]!, ys[2]!]
+      let rhs ← mkAppM ``CRV.IntFormula.sat #[ys[0]!, ys[1]!, ys[2]!, xs[2]!]
+      unless ← isDefEq iff (mkApp2 (mkConst ``Iff) lhs rhs) do
+        throwError "compile semantics must relate the plan to the source"
+  modelBody ``compileResult fun xs body => do
+    unless xs.size == 7 do throwError "unexpected compiler result parameters"
+    withLocalDeclD `p xs[0]! fun p => withLocalDeclD `err xs[1]! fun err => do
+      let ok ← mkAppOptM ``Except.ok #[some xs[1]!, some xs[0]!, some p]
+      let fail ← mkAppOptM ``Except.error #[some xs[1]!, some xs[0]!, some err]
+      let success := body.replaceFVar xs[6]! ok
+      let failure := body.replaceFVar xs[6]! fail
+      let arity ← mkEq (mkApp xs[3]! p) xs[4]!
+      let expected := mkApp2 (mkConst ``And) (mkApp xs[2]! p)
+        (mkApp2 (mkConst ``And) arity (mkApp xs[5]! p))
+      unless (← isDefEq success expected) && (← isDefEq failure (mkConst ``True)) do
+        throwError "compiler result must carry admission, arity and semantic refinement"
+    LeanVerus.emit "lia_compiler" "" "compile_lia" "exec" (``compileResult).toString
+      ("pub fn compile_lia(f: &IntFormula) -> (res: Result<LiaCTRAPlan, LiaCompileError>)\n" ++
+       "    ensures\n        match res {\n            Ok(plan) => plan.wf()\n" ++
+       "                && lia_query_min_env_spec(plan.body_spec()) == int_formula_min_env_spec(*f)\n" ++
+       "                && (forall|t: IntIndexedTrace, i: usize, env: Seq<ExactInt>|\n" ++
+       "                    int_trace_wf_spec(t)\n" ++
+       "                        && (i as nat) < int_trace_len_spec(t)\n" ++
+       "                        && (env.len() as nat) >= int_formula_min_env_spec(*f)\n" ++
+       "                    ==> #[trigger] eval_lia_plan_spec(plan, t, i, env) == eval_lia_spec(*f, t, i, env)),\n" ++
+       "            Err(_) => true,\n        },")
+
+private def emitTryEvalContract : MetaM Unit := do
+  modelBody ``planTryEvalContract fun xs body => do
+    unless xs.size == 8 do throwError "unexpected fallible evaluator parameters"
+    let good := mkAppN (mkConst ``planEvalAdmission) (xs.extract 0 6)
+    let bounded ← mkAppM ``LT.lt #[xs[2]!, xs[3]!]
+    let short ← mkAppM ``LT.lt #[xs[4]!, xs[5]!]
+    let invalid := mkApp2 (mkConst ``And) xs[0]!
+      (mkApp2 (mkConst ``And) xs[1]! (mkApp2 (mkConst ``And) bounded short))
+    let typ := mkConst ``PlanEvalFault
+    let boolTy := mkConst ``Bool
+    let ok ← mkAppOptM ``Except.ok #[some typ, some boolTy, some xs[6]!]
+    let err ← mkAppOptM ``Except.error
+      #[some typ, some boolTy, some (mkConst ``PlanEvalFault.malformedEnv)]
+    let onSuccess := mkForall .anonymous .default good (← mkEq xs[7]! ok)
+    let onShort := mkForall .anonymous .default invalid (← mkEq xs[7]! err)
+    unless ← isDefEq body (mkApp2 (mkConst ``And) onSuccess onShort) do
+      throwError "fallible evaluator changed its success or short-environment branch: {body}"
+    -- Read-only comparison. The semantic model does not certify the Rust
+    -- allocation path or discharge the external body.
+    LeanVerus.emit "lia_compiler" "" "try_eval_lia_plan" "exec" (``planTryEvalContract).toString
+      ("pub fn try_eval_lia_plan(\n    plan: &LiaCTRAPlan,\n    trace: &IntIndexedTrace,\n" ++
+       "    anchor: usize,\n    env: &[ExactInt],\n) -> (res: Result<bool, LiaEvalError>)\n" ++
+       "    ensures\n        (plan.wf()\n            && int_trace_wf_spec(*trace)\n" ++
+       "            && (anchor as nat) < int_trace_len_spec(*trace)\n" ++
+       "            && (env@.len() as nat) >= lia_query_min_env_spec(plan.body_spec()))\n" ++
+       "            ==> res == Ok(eval_lia_plan_spec(*plan, *trace, anchor, env@)),\n" ++
+       "        (plan.wf()\n            && int_trace_wf_spec(*trace)\n" ++
+       "            && (anchor as nat) < int_trace_len_spec(*trace)\n" ++
+       "            && (env@.len() as nat) < lia_query_min_env_spec(plan.body_spec()))\n" ++
+       "            ==> res == Err(LiaEvalError::MalformedEnv),")
+
+private def emitUnitElimination : MetaM Unit := do
+  let src := ``unitTailAccepted_sound
+  -- The cap is a Rust constant. Match the accepted test and the product
+  -- witness for every valuation before specializing the two private slots.
+  forallTelescope (← getConstInfo src).type fun xs goal => do
+    unless xs.size == 6 do throwError "expected scale, cap, acceptance proof and valuation"
+    let guard ← mkAppM ``unitTailAccepted #[xs[1]!,xs[2]!,xs[3]!]
+    unless ← isDefEq (← inferType xs[4]!) (← mkEq guard (mkConst ``Bool.true)) do
+      throwError "expected bounded unit projection guard"
+    unless goal.isAppOfArity ``Exists 2 do throwError "expected an integer multiple"
+    lambdaTelescope goal.getAppArgs[1]! fun ks prop => do
+      unless ks.size == 1 do throwError "expected one multiplier"
+      let scale ← mkAppM ``Int.ofNat #[xs[2]!]
+      let z ← mkAppM ``HMul.hMul #[ks[0]!,scale]
+      let sat ← mkAppM ``CRV.QFIntFormula.UnitIntFormula.sat #[xs[5]!,z,xs[1]!]
+      unless ← isDefEq sat prop do throwError "unexpected unit witness {prop}"
+    LeanVerus.emit "lia_compiler" "" "unit_ray" "exec" (``unitTailUniform).toString
+      ("fn unit_ray(f: &UnitIntFormula, up: bool) -> (ok: bool)\n" ++
+       "    ensures ok == unit_one_sided(*f,up),")
+    LeanVerus.emit "lia_compiler" "" "unit_has_unbounded_solution" "exec" src.toString
+      ("fn unit_has_unbounded_solution(f: &UnitIntFormula, scale: usize) -> (ok: bool)\n" ++
+       "    ensures ok ==> forall|env: Seq<int>| #[trigger] unit_has_multiple(*f,env,scale as int),")
+
+private def emitSliceContracts : MetaM Unit := do
+  let split := ``CRV.ConstIntAffineExpr.split_reconstruct
+  forallTelescope (← getConstInfo split).type fun xs goal => do
+    unless xs.size == 4 do throwError "expected affine expression, axis and environment"
+    let ext ← mkAppM ``CRV.intExtend #[xs[3]!, xs[2]!]
+    let lhs ← mkAppM ``CRV.ConstIntAffineExpr.eval #[ext, xs[1]!]
+    let pair ← mkAppM ``CRV.ConstIntAffineExpr.split #[xs[1]!]
+    let slope ← mkAppM ``Prod.fst #[pair]
+    let offset ← mkAppM ``CRV.ConstIntAffineExpr.eval #[xs[3]!, ← mkAppM ``Prod.snd #[pair]]
+    let prod ← mkAppM ``HMul.hMul #[slope, xs[2]!]
+    unless ← isDefEq goal (← mkEq lhs (← mkAppM ``HAdd.hAdd #[prod, offset])) do
+      throwError "expected the affine reconstruction equation"
+    LeanVerus.emit "lia_compiler" "" "affine_axis" "exec" split.toString
+      ("fn affine_axis(e: &ConstIntAffineExpr, env: &[ExactInt]) -> (out: (ExactInt, ExactInt))\n" ++
+       "    ensures\n        forall|z: int| #[trigger] presburger_eval_affine(\n" ++
+       "            *e, seq![z] + axis_values(env@)\n" ++
+       "        ) == out.0.view_int() * z + out.1.view_int(),")
+  let slice := ``zeroSlice_sound
+  forallTelescope (← getConstInfo slice).type fun xs goal => do
+    unless xs.size == 7 do throwError "unexpected slice theorem parameters"
+    let inner ← mkAppM ``CRV.LiaQueryPlan.project #[xs[2]!]
+    let outer ← mkAppM ``CRV.LiaQueryPlan.project #[inner]
+    let sat ← mkAppM ``CRV.LiaQueryPlan.sat #[xs[4]!, xs[5]!, xs[3]!, outer]
+    unless ← isDefEq goal sat do throwError "expected a double projection"
+    let witness ← inferType xs[6]!
+    unless witness.isAppOfArity ``Exists 2 do throwError "missing slice witness"
+    lambdaTelescope witness.getAppArgs[1]! fun zs prop => do
+      unless zs.size == 1 do throwError "expected one free coordinate"
+      let zero ← mkAppM ``Int.ofNat #[mkNatLit 0]
+      let fixed ← mkAppM ``CRV.intExtend #[xs[3]!, zero]
+      let env ← mkAppM ``CRV.intExtend #[fixed, zs[0]!]
+      let point ← mkAppM ``CRV.LiaQueryPlan.sat #[xs[4]!, xs[5]!, env, xs[2]!]
+      unless ← isDefEq prop point do throwError "expected the zero slice"
+    LeanVerus.emit "lia_compiler" "" "project_on_zero_slice" "exec" slice.toString
+      ("fn project_on_zero_slice(f: &LiaQueryPlan, env: &[ExactInt]) -> (found: Option<bool>)\n" ++
+       "    ensures found.is_some() ==> forall|t: IntIndexedTrace, i: int, lo: int, hi: int|\n" ++
+       "        #[trigger] presburger_eval_affine_query(*f,t,i,lo,hi,axis_values(env@)),")
+
 run_meta do
   let accepted := [``propext, ``Classical.choice, ``Quot.sound]
-  for n in [``compiledBounds_rebase, ``compiledSat_iff, ``planSat_iff, ``planSat_sound] do
+  for n in [``compiledBounds_rebase, ``compiledSat_iff, ``planSat_iff, ``planSat_sound, ``planEvalResult_iff,
+      ``compiledEvalCorrect_of_compile, ``unitTailAccepted_sound, ``unitTail_multiple, ``scaled_unitTail_elim_true,
+      ``CRV.ConstIntAffineExpr.split_reconstruct, ``zeroSlice_sound,
+      ``liaStreamTwo_exists, ``liaStreamTwo_any, ``liaStreamTwo_cover,
+      ``liaStreamPoint_cover, ``liaStreamAlternating_samples, ``liaStreamLinearize_sound,
+      ``liaStreamLinearize_period_dvd, ``liaStreamAlternating_affine, ``liaStream_singleton_samples,
+      ``liaStreamAlternating_any, ``liaStreamTwo_decide, ``liaStreamCandidates_length,
+      ``liaStreamOuterSamples_length] do
     let axioms := (← Lean.collectAxioms n).filter fun a => !accepted.contains a
     unless axioms.isEmpty do throwError "unexpected axioms in {n}: {axioms}"
   slots.forM emitSemantics
@@ -402,5 +564,10 @@ run_meta do
   emitHolds
   emitDomain
   emitEntries
+  emitEvalContract
+  emitCompileContract
+  emitTryEvalContract
+  emitUnitElimination
+  emitSliceContracts
 
 end LeanVerus.Presburger

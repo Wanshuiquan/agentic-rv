@@ -425,6 +425,8 @@ private def emitLinearity : MetaM Unit := do
       throwError "unexpected initial real target: {body}"
   LeanVerus.emit "lra_rqc_philly" "" "has_linear_ex_r_targets_spec" "spec" wrapper.toString
     "pub open spec fn has_linear_ex_r_targets_spec(f: CoreFormula) -> bool {\n    lra_formula_linear_at(lra_formula_view(f), -1)\n}"
+  LeanVerus.emit "lra_rqc_philly" "" "has_linear_ex_r_targets" "exec" wrapper.toString
+    "pub fn has_linear_ex_r_targets(f: &CoreFormula) -> (result: bool)\n    ensures\n        result == has_linear_ex_r_targets_spec(*f),"
 
 theorem compileAffineAtom_mk {W : Type} (op : CRV.CmpOp) (l r : RV.Poly W) :
     CRV.compileAffineAtom (CRV.mkArithAtom op l r) = CRV.compileComparison op l r := by

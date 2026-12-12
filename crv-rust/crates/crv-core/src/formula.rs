@@ -9,6 +9,10 @@ use std::fmt;
 use vstd::prelude::*;
 
 use crate::interval::{Interval, RightBound};
+#[cfg(verus_keep_ghost)]
+use crate::lra_rqc_philly::{lra_poly_view, lra_poly_wf};
+#[cfg(verus_keep_ghost)]
+use crate::compiler::{lra_need_max, lra_poly_need, lra_var_need};
 use crate::num::ExactRat;
 #[cfg(verus_keep_ghost)]
 use crate::num::{rat_add, rat_eq, rat_le, rat_zero};
@@ -47,6 +51,184 @@ pub enum Poly {
     Mul(Box<Poly>, Box<Poly>),
 }
 
+spec fn poly_rats_wf_size(node: Poly) -> nat
+    decreases node,
+{
+    match node {
+        Poly::Add(p, q)
+        | Poly::Sub(p, q)
+        | Poly::Mul(p, q) => 1 + poly_rats_wf_size(*p) + poly_rats_wf_size(*q),
+        _ => 1,
+    }
+}
+
+spec fn poly_rats_wf_work_size(work: Seq<&Poly>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { poly_rats_wf_work_size(work.drop_last()) + poly_rats_wf_size(*work.last()) }
+}
+
+spec fn poly_rats_wf_pending(work: Seq<&Poly>) -> bool
+    decreases work.len(),
+{
+    if work.len() == 0 { true }
+    else { poly_rats_wf_pending(work.drop_last()) && lra_poly_wf(lra_poly_view(*work.last())) }
+}
+
+proof fn lemma_poly_rats_wf_push(work: Seq<&Poly>, node: &Poly)
+    ensures
+        poly_rats_wf_pending(work.push(node)) == (poly_rats_wf_pending(work) && lra_poly_wf(lra_poly_view(*node))),
+        poly_rats_wf_work_size(work.push(node)) == poly_rats_wf_work_size(work) + poly_rats_wf_size(*node),
+{
+    assert(work.push(node).drop_last() =~= work);
+    assert(work.push(node).last() == node);
+}
+
+impl Poly {
+    pub fn all_rats_wf(&self) -> (b: bool)
+        ensures
+            b == lra_poly_wf(lra_poly_view(*self)),
+    {
+        let mut work: Vec<&Poly> = Vec::new();
+        work.push(self);
+        proof { lemma_poly_rats_wf_push(Seq::empty(), self); }
+        while work.len() > 0
+            invariant poly_rats_wf_pending(work@) == lra_poly_wf(lra_poly_view(*self)),
+            decreases poly_rats_wf_work_size(work@),
+        {
+            let ghost before = work@;
+            let node = work.pop().unwrap();
+            let ghost remaining = work@;
+            proof {
+                assert(before =~= remaining.push(node));
+                lemma_poly_rats_wf_push(remaining, node);
+            }
+            match node {
+                Poly::Const(q) => {
+                    if !exact_rat_is_wf(q) { return false; }
+                }
+                Poly::Var(_) => {}
+                Poly::Add(p, q)
+                | Poly::Sub(p, q)
+                | Poly::Mul(p, q) => {
+                    let p = &**p;
+                    let q = &**q;
+                    work.push(q);
+                    work.push(p);
+                    proof {
+                        lemma_poly_rats_wf_push(remaining, q);
+                        lemma_poly_rats_wf_push(remaining.push(q), p);
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+impl ArithAtom {
+    pub fn all_rats_wf(&self) -> (b: bool)
+        ensures
+            b == (lra_poly_wf(lra_poly_view(self.lhs)) && lra_poly_wf(lra_poly_view(self.rhs))),
+    {
+        self.lhs.all_rats_wf() && self.rhs.all_rats_wf()
+    }
+
+    pub(crate) fn min_env_len_at_u128(&self, depth: u128) -> (need: usize)
+        ensures
+            need == lra_need_max(
+                lra_poly_need(lra_poly_view(self.lhs), depth as nat, usize::MAX as nat),
+                lra_poly_need(lra_poly_view(self.rhs), depth as nat, usize::MAX as nat),
+            ),
+    {
+        self.lhs
+            .min_env_len_at_u128(depth)
+            .max(self.rhs.min_env_len_at_u128(depth))
+    }
+}
+
+impl Poly {
+    pub(crate) fn min_env_len_at_u128(&self, depth: u128) -> (need: usize)
+        ensures
+            need == lra_poly_need(lra_poly_view(*self), depth as nat, usize::MAX as nat),
+    {
+        let mut req = 0usize;
+        let mut work: Vec<&Poly> = Vec::new();
+        work.push(self);
+        proof { lemma_poly_env_push(Seq::empty(), self, depth); }
+        while work.len() > 0
+            invariant
+                lra_need_max(req as nat, poly_env_pending(work@, depth)) == lra_poly_need(lra_poly_view(*self), depth as nat, usize::MAX as nat),
+            decreases poly_rats_wf_work_size(work@),
+        {
+            let ghost before = work@;
+            let node = work.pop().unwrap();
+            let ghost rest = work@;
+            proof {
+                assert(before =~= rest.push(node));
+                lemma_poly_env_push(rest, node, depth);
+            }
+            match node {
+                Poly::Const(_) => {}
+                Poly::Var(v) => {
+                    let need = var_req_at_depth(*v, depth);
+                    req = req.max(need);
+                }
+                Poly::Add(p, q) | Poly::Sub(p, q) | Poly::Mul(p, q) => {
+                    let p = &**p;
+                    let q = &**q;
+                    work.push(q);
+                    work.push(p);
+                    proof {
+                        lemma_poly_env_push(rest, q, depth);
+                        lemma_poly_env_push(rest.push(q), p, depth);
+                    }
+                }
+            }
+        }
+        req
+    }
+}
+
+#[inline]
+pub(crate) fn var_req_at_depth(v: VarId, depth: u128) -> (req: usize)
+    ensures
+        req == lra_var_need(v as int, depth as nat, usize::MAX as nat),
+{
+    let vu = v as u128;
+    proof { assert(usize::BITS <= 64); }
+    if vu >= depth {
+        ((vu - depth) + 1).min(usize::MAX as u128) as usize
+    } else {
+        0
+    }
+}
+
+spec fn poly_env_node_size(poly: &Poly) -> nat {
+    poly_rats_wf_size(*poly)
+}
+
+spec fn poly_env_pending(work: Seq<&Poly>, depth: u128) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 {
+        0
+    } else {
+        lra_need_max(poly_env_pending(work.drop_last(), depth), lra_poly_need(lra_poly_view(*work.last()), depth as nat, usize::MAX as nat))
+    }
+}
+
+proof fn lemma_poly_env_push(work: Seq<&Poly>, node: &Poly, depth: u128)
+    ensures
+        poly_env_pending(work.push(node), depth)
+            == lra_need_max(poly_env_pending(work, depth), lra_poly_need(lra_poly_view(*node), depth as nat, usize::MAX as nat)),
+        poly_rats_wf_work_size(work.push(node)) == poly_rats_wf_work_size(work) + poly_env_node_size(node),
+{
+    assert(work.push(node).drop_last() =~= work);
+    assert(work.push(node).last() == node);
+}
+
 } // verus!
 
 impl_iter_ast! {
@@ -59,16 +241,6 @@ impl_iter_ast! {
     unary_scalar: [],
     binary: [Add, Sub, Mul],
     binary_scalar: [],
-}
-
-#[inline]
-pub(crate) fn var_req_at_depth(v: VarId, depth: u128) -> usize {
-    let vu = v as u128;
-    if vu >= depth {
-        ((vu - depth) + 1).min(usize::MAX as u128) as usize
-    } else {
-        0
-    }
 }
 
 impl Poly {
@@ -100,24 +272,6 @@ impl Poly {
                 Poly::Const(_) => {}
                 Poly::Var(v) => {
                     req = req.max((*v as u128).saturating_add(1));
-                }
-                Poly::Add(a, b) | Poly::Sub(a, b) | Poly::Mul(a, b) => {
-                    stack.push(b);
-                    stack.push(a);
-                }
-            }
-        }
-        req
-    }
-
-    pub(crate) fn min_env_len_at_u128(&self, depth: u128) -> usize {
-        let mut req = 0usize;
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                Poly::Const(_) => {}
-                Poly::Var(v) => {
-                    req = req.max(var_req_at_depth(*v, depth));
                 }
                 Poly::Add(a, b) | Poly::Sub(a, b) | Poly::Mul(a, b) => {
                     stack.push(b);
@@ -194,25 +348,6 @@ impl Poly {
 
     pub fn eval_rat(&self, env: &[ExactRat]) -> Option<ExactRat> {
         self.try_eval_rat(env)
-    }
-
-    pub fn all_rats_wf(&self) -> bool {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                Poly::Const(q) => {
-                    if !exact_rat_is_wf(q) {
-                        return false;
-                    }
-                }
-                Poly::Var(_) => {}
-                Poly::Add(a, b) | Poly::Sub(a, b) | Poly::Mul(a, b) => {
-                    stack.push(b);
-                    stack.push(a);
-                }
-            }
-        }
-        true
     }
 
     pub(crate) fn try_rename_with(
@@ -414,12 +549,6 @@ impl ArithAtom {
         self.lhs.min_env_raw_u128().max(self.rhs.min_env_raw_u128())
     }
 
-    pub(crate) fn min_env_len_at_u128(&self, depth: u128) -> usize {
-        self.lhs
-            .min_env_len_at_u128(depth)
-            .max(self.rhs.min_env_len_at_u128(depth))
-    }
-
     pub fn min_env_len(&self) -> usize {
         self.min_env_len_at_u128(0)
     }
@@ -445,9 +574,6 @@ impl ArithAtom {
         self.try_eval_rat(env)
     }
 
-    pub fn all_rats_wf(&self) -> bool {
-        self.lhs.all_rats_wf() && self.rhs.all_rats_wf()
-    }
 
     pub(crate) fn try_rename_with(
         &self,

@@ -130,4 +130,35 @@ EXTERNAL_8D7D766 = frozenset(
 ) | {"int_num::native_from_digits", "num::native_ratio"}
 
 # Private Verus exec slots managed by Lean. Registration never changes visibility.
-PRIVATE_EXEC = _ORIGINAL_PRIVATE
+PRIVATE_EXEC = _ORIGINAL_PRIVATE | {
+    "lia_compiler::unit_ray",
+    "lia_compiler::unit_has_unbounded_solution",
+    "lia_compiler::affine_axis",
+    "lia_compiler::project_on_zero_slice",
+}
+
+# The previous release had two private conversions in addition to the public
+# trusted API. Their removal must not be reported as two verified functions.
+EXTERNAL_C3886FD = EXTERNAL_8D7D766 - _ORIGINAL_PRIVATE - {
+    "lia_rqc_philly::is_no_ex_z",
+    "lia_rqc_philly::has_no_bound_ex_z_tp",
+    "lra_rqc_philly::has_no_bound_real_lra_tp",
+}
+
+# These are the only remaining assumed function bodies. The compiler checks
+# each contract read-only. Shrinking this set does not require updating the
+# historical baselines. Moving a body out of Verus fails the migration gate.
+TRUSTED_EXEC = frozenset({
+    "compiler::compile_lra",
+    "compiler::try_eval_plan",
+    "lia_compiler::compile_lia",
+    "lia_compiler::lia_query_is_wf",
+    "lia_compiler::try_eval_lia_plan",
+    "lia_rqc_philly::compile_lia_philly_rqc",
+    "lia_rqc_philly::rqc_collapse_lia_philly",
+    "lra_rqc_philly::compile_lra_philly_rqc",
+    "lra_rqc_philly::rqc_collapse_lra_philly",
+    "nra_compiler::compile_nra",
+    "nra_compiler::eval_nra_plan",
+    "nra_rqc::nra_decide_1",
+})

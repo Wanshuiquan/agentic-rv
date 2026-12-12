@@ -8,13 +8,14 @@ use vstd::prelude::*;
 
 use crate::int_num::ExactInt;
 use crate::lia_compiler::{
-    ConstIntAffineExpr, ConstIntAtom, IntArithAtom, IntFormula, IntIndexedTrace, IntPoly,
+    ConstIntAffineExpr, ConstIntAtom, IntArithAtom, IntFormula, IntIndexedTrace, IntPoly, IntSnapshot,
     LiaCTRAPlan, LiaCompileError, LiaEvalError, LiaExecutableQuery, LiaQueryPlan,
 };
 #[cfg(verus_keep_ghost)]
 use crate::lia_compiler::{
-    IntSnapshot, eval_lia_plan_spec, eval_lia_spec, int_formula_min_env_spec, int_trace_len_spec,
-    int_trace_wf_spec, lia_query_min_env_spec,
+    eval_lia_plan_spec, eval_lia_spec, int_formula_min_env_spec, int_trace_len_spec,
+    int_trace_wf_spec, lia_query_min_env_spec, presburger_affine_env_len, presburger_env_max,
+    presburger_query_env_len, presburger_var_req,
 };
 #[cfg(verus_keep_ghost)]
 use crate::lia_rqc::cmp_eval_int_spec;
@@ -905,6 +906,100 @@ fn checked_lcm_philly_period(a: u128, b: u128) -> (res: Option<usize>)
     }
 }
 
+fn add_index(index: usize, delta: usize) -> (res: Result<usize, LiaPhillyRqcError>)
+    ensures
+        match res {
+            Ok(value) => value as int == index as int + delta as int,
+            Err(err) => err == LiaPhillyRqcError::BinderIndexOverflow
+                && index as int + delta as int > usize::MAX,
+        },
+{
+    match index.checked_add(delta) {
+        Some(value) => Ok(value),
+        None => Err(LiaPhillyRqcError::BinderIndexOverflow),
+    }
+}
+
+fn project_index(v: usize, target: usize, slots: usize) -> (res: Result<usize, LiaPhillyRqcError>)
+    ensures
+        match res {
+            Ok(value) => v != target && value as int ==
+                if v < target { v as int } else { v as int - 1 + slots as int },
+            Err(LiaPhillyRqcError::BinderIndexUnderflow) => v == target,
+            Err(LiaPhillyRqcError::BinderIndexOverflow) =>
+                v > target && v as int - 1 + slots as int > usize::MAX,
+            Err(_) => false,
+        },
+{
+    if v < target {
+        Ok(v)
+    } else if v > target {
+        add_index(v - 1, slots)
+    } else {
+        Err(LiaPhillyRqcError::BinderIndexUnderflow)
+    }
+}
+
+fn coefficient_abs(coeff: &ExactInt) -> (res: Result<usize, LiaPhillyRqcError>)
+    ensures
+        ({
+            let absolute = if coeff.view_int() < 0 { -coeff.view_int() } else { coeff.view_int() };
+            match res {
+                Ok(value) => value as int == absolute,
+                Err(err) => err == LiaPhillyRqcError::PeriodOverflow && absolute > usize::MAX,
+            }
+        }),
+{
+    match coeff.abs_int().try_to_usize() {
+        Some(value) => Ok(value),
+        None => Err(LiaPhillyRqcError::PeriodOverflow),
+    }
+}
+
+fn extend_period(period: usize, factor: u128) -> (res: Result<usize, LiaPhillyRqcError>)
+    ensures
+        match res {
+            Ok(value) => period_within_budget_spec(value)
+                && checked_lcm_u128_spec(period as int, factor as int, Some(value)),
+            Err(err) => err == LiaPhillyRqcError::PeriodOverflow && !(exists|candidate: usize|
+                period_within_budget_spec(candidate) && #[trigger]
+                checked_lcm_u128_spec(period as int, factor as int, Some(candidate))),
+        },
+{
+    let joined = checked_lcm_philly_period(period as u128, factor);
+    match joined {
+        Some(value) => {
+            if let Err(err) = check_lia_philly_period_budget(value) {
+                proof {
+                    let a = period as int;
+                    let b = factor as int;
+                    assert forall|candidate: usize| #[trigger]
+                        checked_lcm_u128_spec(a, b, Some(candidate))
+                        implies !period_within_budget_spec(candidate) by {
+                        assert(positive_common_multiple(value as int, a, b));
+                        assert(positive_common_multiple(candidate as int, a, b));
+                        assert(candidate == value);
+                    };
+                }
+                Err(err)
+            } else {
+                Ok(value)
+            }
+        },
+        None => {
+            proof {
+                let a = period as int;
+                let b = factor as int;
+                assert forall|candidate: usize| #[trigger]
+                    checked_lcm_u128_spec(a, b, Some(candidate)) implies false by {
+                    assert(positive_common_multiple(candidate as int, a, b));
+                };
+            }
+            Err(LiaPhillyRqcError::PeriodOverflow)
+        },
+    }
+}
+
 // Replacing a pending node with its children removes one node from the remaining count.
 spec fn lia_no_ex_z_formula_size(f: IntFormula) -> nat
     decreases f,
@@ -1009,64 +1104,326 @@ pub fn is_no_ex_z(f: &IntFormula) -> (res: bool)
     true
 }
 
-/// Check whether every `ExZ`-quantified variable occurs linearly in `f`.
-#[verifier::external_body] /* Lean: CRV::IntFormula.LinearInExZ */
-pub fn is_linear_in_ex_z(f: &IntFormula) -> (res: bool)
-    ensures res == is_linear_in_ex_z_spec(*f),
+struct PolyShape {
+    constant: bool,
+    target_free: bool,
+    linear: bool,
+}
+
+enum PolyShapeStep<'a> {
+    Visit(&'a IntPoly),
+    Join(bool),
+}
+
+spec fn lia_poly_shape(p: IntPoly, mask: Seq<bool>) -> PolyShape {
+    let v = presburger_poly_binder_view(p);
+    PolyShape {
+        constant: int_poly_is_constant(v),
+        target_free: int_poly_no_var_in(v, mask),
+        linear: int_poly_linear_in(v, mask),
+    }
+}
+
+spec fn lia_join_poly_shapes(multiply: bool, a: PolyShape, b: PolyShape) -> PolyShape {
+    let target_free = a.target_free && b.target_free;
+    PolyShape {
+        constant: a.constant && b.constant,
+        target_free,
+        linear: if multiply {
+            target_free || (a.constant && b.linear) || (b.constant && a.linear)
+        } else {
+            a.linear && b.linear
+        },
+    }
+}
+
+fn join_poly_shapes(multiply: bool, a: PolyShape, b: PolyShape) -> (res: PolyShape)
+    ensures
+        res == lia_join_poly_shapes(multiply, a, b),
 {
-    visit_formula_scopes(f, |node, mask| match node {
-        IntFormula::Atom(IntArithAtom::Cmp { lhs, rhs, .. }) => {
-            poly_linear_in(lhs, mask) && poly_linear_in(rhs, mask)
+    let target_free = a.target_free && b.target_free;
+    PolyShape {
+        constant: a.constant && b.constant,
+        target_free,
+        linear: if multiply {
+            target_free || (a.constant && b.linear) || (b.constant && a.linear)
+        } else {
+            a.linear && b.linear
+        },
+    }
+}
+
+// Abstract evaluator for the pending postorder operations. A Visit can be
+// replaced by visiting its children and joining the resulting summaries.
+spec fn lia_finish_poly_shape(
+    pending: Seq<PolyShapeStep>, values: Seq<PolyShape>, mask: Seq<bool>,
+) -> Option<Seq<PolyShape>>
+    decreases pending.len(),
+{
+    if pending.len() == 0 {
+        Some(values)
+    } else {
+        let rest = pending.drop_last();
+        match pending.last() {
+            PolyShapeStep::Visit(p) =>
+                lia_finish_poly_shape(rest, values.push(lia_poly_shape(*p, mask)), mask),
+            PolyShapeStep::Join(multiply) =>
+                if values.len() < 2 { None } else {
+                    let right = values.last();
+                    let left = values.drop_last().last();
+                    let prefix = values.drop_last().drop_last();
+                    lia_finish_poly_shape(rest,
+                        prefix.push(lia_join_poly_shapes(multiply, left, right)), mask)
+                },
         }
-        IntFormula::Atom(IntArithAtom::Congr { expr, .. }) => poly_linear_in(expr, mask),
-        _ => true,
-    })
+    }
 }
 
-type BoundTpFrame<'a> = (&'a IntFormula, usize);
-
-spec fn lia_no_bound_tp_at(frame: BoundTpFrame, mask: Seq<bool>) -> bool {
-    no_bound_ex_z_tp_view(int_formula_binder_view(*frame.0), mask.take(frame.1 as int).reverse())
+spec fn lia_poly_visit_cost(p: IntPoly) -> nat
+    decreases p,
+{
+    match p {
+        IntPoly::Add(a, b) | IntPoly::Sub(a, b) | IntPoly::Mul(a, b) =>
+            2 + lia_poly_visit_cost(*a) + lia_poly_visit_cost(*b),
+        _ => 1,
+    }
 }
 
-spec fn lia_no_bound_tp_pending(work: Seq<BoundTpFrame>, mask: Seq<bool>) -> bool {
-    forall|i: int| 0 <= i < work.len() ==> #[trigger] lia_no_bound_tp_at(work[i], mask)
+spec fn lia_poly_work_cost(work: Seq<PolyShapeStep>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 } else {
+        let cost = match work.last() {
+            PolyShapeStep::Visit(p) => lia_poly_visit_cost(*p),
+            PolyShapeStep::Join(_) => 1nat,
+        };
+        lia_poly_work_cost(work.drop_last()) + cost
+    }
+}
+
+proof fn lemma_lia_poly_shape_steps(
+    pending: Seq<PolyShapeStep>, values: Seq<PolyShape>, mask: Seq<bool>,
+    left: &IntPoly, right: &IntPoly, multiply: bool,
+)
+    ensures
+        lia_finish_poly_shape(pending.push(PolyShapeStep::Join(multiply))
+            .push(PolyShapeStep::Visit(right)).push(PolyShapeStep::Visit(left)), values, mask)
+        == lia_finish_poly_shape(pending, values.push(lia_join_poly_shapes(multiply,
+            lia_poly_shape(*left, mask), lia_poly_shape(*right, mask))), mask),
+        lia_poly_work_cost(pending.push(PolyShapeStep::Join(multiply))
+            .push(PolyShapeStep::Visit(right)).push(PolyShapeStep::Visit(left)))
+        == lia_poly_work_cost(pending) + 1 + lia_poly_visit_cost(*right) + lia_poly_visit_cost(*left),
+{
+    let join = pending.push(PolyShapeStep::Join(multiply));
+    let visit_right = join.push(PolyShapeStep::Visit(right));
+    let visit_left = visit_right.push(PolyShapeStep::Visit(left));
+    let a = lia_poly_shape(*left, mask);
+    let b = lia_poly_shape(*right, mask);
+    assert(visit_left.drop_last() =~= visit_right);
+    assert(visit_right.drop_last() =~= join);
+    assert(join.drop_last() =~= pending);
+    assert(lia_poly_work_cost(join) == lia_poly_work_cost(pending) + 1);
+    assert(lia_poly_work_cost(visit_right) == lia_poly_work_cost(join) + lia_poly_visit_cost(*right));
+    assert(lia_poly_work_cost(visit_left) == lia_poly_work_cost(visit_right) + lia_poly_visit_cost(*left));
+    assert(values.push(a).push(b).drop_last() =~= values.push(a));
+    assert(values.push(a).drop_last() =~= values);
+    assert(lia_finish_poly_shape(visit_left, values, mask)
+        == lia_finish_poly_shape(visit_right, values.push(a), mask));
+    assert(lia_finish_poly_shape(visit_right, values.push(a), mask)
+        == lia_finish_poly_shape(join, values.push(a).push(b), mask));
+}
+
+fn poly_linear_in(p: &IntPoly, mask: &[bool]) -> (res: bool)
+    ensures
+        res == int_poly_linear_in(presburger_poly_binder_view(*p), mask@.reverse()),
+{
+    let ghost binders = mask@.reverse();
+    let mut pending = Vec::new();
+    let mut values: Vec<PolyShape> = Vec::new();
+    pending.push(PolyShapeStep::Visit(p));
+    proof {
+        let empty = Seq::<PolyShapeStep>::empty();
+        assert(pending@.drop_last() =~= empty);
+        let expected = lia_poly_shape(*p, binders);
+        assert(values@.push(expected) =~= seq![expected]);
+        assert(lia_finish_poly_shape(pending@, values@, binders)
+            == lia_finish_poly_shape(empty, values@.push(expected), binders));
+    }
+
+    while pending.len() > 0
+        invariant
+            lia_finish_poly_shape(pending@, values@, binders) == Some(seq![lia_poly_shape(*p, binders)]),
+            binders == mask@.reverse(),
+        decreases lia_poly_work_cost(pending@),
+    {
+        let ghost before = pending@;
+        let ghost prior_values = values@;
+        let step = pending.pop().unwrap();
+        let ghost rest = pending@;
+        proof {
+            assert(before.drop_last() =~= rest);
+        }
+        match step {
+            PolyShapeStep::Visit(IntPoly::Const(_)) => {
+                values.push(PolyShape { constant: true, target_free: true, linear: true });
+            },
+            PolyShapeStep::Visit(IntPoly::Var(v)) => {
+                let bound = *v < mask.len() && mask[mask.len() - 1 - *v];
+                proof {
+                    if *v < mask@.len() {
+                        assert(binders[*v as int] == mask@[mask@.len() as int - 1 - *v as int]);
+                    }
+                }
+                values.push(PolyShape { constant: false, target_free: !bound, linear: true });
+            },
+            PolyShapeStep::Visit(node) => {
+                let (multiply, left, right) = match node {
+                    IntPoly::Add(a, b) | IntPoly::Sub(a, b) => (false, &**a, &**b),
+                    IntPoly::Mul(a, b) => (true, &**a, &**b),
+                    _ => unreachable!(),
+                };
+                pending.push(PolyShapeStep::Join(multiply));
+                pending.push(PolyShapeStep::Visit(right));
+                pending.push(PolyShapeStep::Visit(left));
+                proof {
+                    assert(lia_poly_shape(*node, binders) == lia_join_poly_shapes(
+                        multiply, lia_poly_shape(*left, binders), lia_poly_shape(*right, binders)));
+                    lemma_lia_poly_shape_steps(rest, prior_values, binders, left, right, multiply);
+                }
+            },
+            PolyShapeStep::Join(multiply) => {
+                assert(prior_values.len() >= 2);
+                let right = values.pop().unwrap();
+                let left = values.pop().unwrap();
+                values.push(join_poly_shapes(multiply, left, right));
+            },
+        }
+    }
+    values.pop().unwrap().linear
+}
+
+/// Check whether every `ExZ`-quantified variable occurs linearly in `f`.
+pub fn is_linear_in_ex_z(f: &IntFormula) -> (res: bool)
+    ensures
+        res == is_linear_in_ex_z_spec(*f),
+{
+    proof { reveal(lia_scope_property); }
+    check_lia_binders(f, LiaScopeCheck::Linearity)
+}
+
+/// Check whether no `Tp(v)` refers to an `ExZ`-bound variable in `f`.
+pub fn has_no_bound_ex_z_tp(f: &IntFormula) -> (res: bool)
+    ensures
+        res == has_no_bound_ex_z_tp_spec(*f),
+{
+    proof { reveal(lia_scope_property); }
+    check_lia_binders(f, LiaScopeCheck::Timepoint)
+}
+
+#[derive(Clone, Copy)]
+enum LiaScopeCheck {
+    Linearity,
+    Timepoint,
+}
+
+#[verifier::opaque]
+spec fn lia_scope_property(f: IntFormula, mask: Seq<bool>, check: LiaScopeCheck) -> bool {
+    let v = int_formula_binder_view(f);
+    match check {
+        LiaScopeCheck::Linearity => linear_in_ex_z_view(v, mask),
+        LiaScopeCheck::Timepoint => no_bound_ex_z_tp_view(v, mask),
+    }
+}
+
+proof fn lemma_lia_scope_decompose(f: IntFormula, mask: Seq<bool>, check: LiaScopeCheck)
+    ensures
+        match f {
+            IntFormula::ExAdom(p) =>
+                lia_scope_property(f, mask, check) == lia_scope_property(*p, seq![false] + mask, check),
+            IntFormula::ExZ(p) =>
+                lia_scope_property(f, mask, check) == lia_scope_property(*p, seq![true] + mask, check),
+            IntFormula::Neg(p) | IntFormula::Prev(_, p) | IntFormula::Once(_, p)
+            | IntFormula::Next(_, p) | IntFormula::Eventually(_, p) =>
+                lia_scope_property(f, mask, check) == lia_scope_property(*p, mask, check),
+            IntFormula::Conj(p, q) | IntFormula::Disj(p, q)
+            | IntFormula::Since(_, p, q) | IntFormula::Until(_, p, q) =>
+                lia_scope_property(f, mask, check)
+                    == (lia_scope_property(*p, mask, check) && lia_scope_property(*q, mask, check)),
+            _ => true,
+        },
+{
+    reveal(lia_scope_property);
+}
+
+fn check_lia_scope_leaf(node: &IntFormula, mask: &[bool], check: LiaScopeCheck) -> (res: bool)
+    requires
+        matches!(node, IntFormula::Tp(_) | IntFormula::Rel { .. } | IntFormula::Atom(_)),
+    ensures
+        res == lia_scope_property(*node, mask@.reverse(), check),
+{
+    proof { reveal(lia_scope_property); }
+    match node {
+        IntFormula::Tp(v) => {
+            if matches!(check, LiaScopeCheck::Timepoint) && *v < mask.len() {
+                !mask[mask.len() - 1 - *v]
+            } else {
+                true
+            }
+        },
+        IntFormula::Atom(IntArithAtom::Cmp { lhs, rhs, .. }) =>
+            !matches!(check, LiaScopeCheck::Linearity)
+                || (poly_linear_in(lhs, mask) && poly_linear_in(rhs, mask)),
+        IntFormula::Atom(IntArithAtom::Congr { expr, .. }) =>
+            !matches!(check, LiaScopeCheck::Linearity) || poly_linear_in(expr, mask),
+        IntFormula::Rel { .. } => true,
+        _ => unreachable!(),
+    }
+}
+
+type LiaScopeFrame<'a> = (&'a IntFormula, usize);
+
+spec fn lia_scope_frame_holds(frame: LiaScopeFrame, mask: Seq<bool>, check: LiaScopeCheck) -> bool {
+    lia_scope_property(*frame.0, mask.take(frame.1 as int).reverse(), check)
+}
+
+spec fn lia_scope_pending(work: Seq<LiaScopeFrame>, mask: Seq<bool>, check: LiaScopeCheck) -> bool {
+    forall|i: int| 0 <= i < work.len() ==> #[trigger] lia_scope_frame_holds(work[i], mask, check)
 }
 
 // The next frame is deepest, so restoring its depth keeps all older frames' masks.
-spec fn lia_bound_tp_depths(work: Seq<BoundTpFrame>, depth: int) -> bool {
+spec fn lia_scope_depths(work: Seq<LiaScopeFrame>, depth: int) -> bool {
     &&& forall|i: int| 0 <= i < work.len() ==> (#[trigger] work[i]).1 as int <= depth
     &&& forall|i: int, j: int| #![trigger work[i], work[j]]
         0 <= i < j < work.len() ==> work[i].1 <= work[j].1
 }
 
-spec fn lia_bound_tp_size(work: Seq<BoundTpFrame>) -> nat
+spec fn lia_scope_size(work: Seq<LiaScopeFrame>) -> nat
     decreases work.len(),
 {
     if work.len() == 0 { 0 }
-    else { lia_bound_tp_size(work.drop_last()) + lia_no_ex_z_formula_size(*work.last().0) }
+    else { lia_scope_size(work.drop_last()) + lia_no_ex_z_formula_size(*work.last().0) }
 }
 
-proof fn lemma_lia_bound_tp_push(
-    work: Seq<BoundTpFrame>, frame: BoundTpFrame, mask: Seq<bool>,
+proof fn lemma_lia_scope_push(
+    work: Seq<LiaScopeFrame>, frame: LiaScopeFrame, mask: Seq<bool>, check: LiaScopeCheck,
 )
     ensures
-        lia_no_bound_tp_pending(work.push(frame), mask)
-            == (lia_no_bound_tp_pending(work, mask) && lia_no_bound_tp_at(frame, mask)),
-        lia_bound_tp_depths(work.push(frame), mask.len() as int)
-            == (lia_bound_tp_depths(work, frame.1 as int) && frame.1 as int <= mask.len()),
-        lia_bound_tp_size(work.push(frame)) == lia_bound_tp_size(work) + lia_no_ex_z_formula_size(*frame.0),
+        lia_scope_pending(work.push(frame), mask, check)
+            == (lia_scope_pending(work, mask, check) && lia_scope_frame_holds(frame, mask, check)),
+        lia_scope_depths(work.push(frame), mask.len() as int)
+            == (lia_scope_depths(work, frame.1 as int) && frame.1 as int <= mask.len()),
+        lia_scope_size(work.push(frame)) == lia_scope_size(work) + lia_no_ex_z_formula_size(*frame.0),
 {
     let next = work.push(frame);
     assert(next.drop_last() =~= work);
-    if lia_no_bound_tp_pending(next, mask) {
-        assert(lia_no_bound_tp_at(next[work.len() as int], mask));
-        assert forall|i: int| 0 <= i < work.len() implies #[trigger] lia_no_bound_tp_at(work[i], mask) by {
+    if lia_scope_pending(next, mask, check) {
+        assert(lia_scope_frame_holds(next[work.len() as int], mask, check));
+        assert forall|i: int| 0 <= i < work.len() implies #[trigger] lia_scope_frame_holds(work[i], mask, check) by {
             assert(work[i] == next[i]);
-            assert(lia_no_bound_tp_at(next[i], mask));
+            assert(lia_scope_frame_holds(next[i], mask, check));
         }
     }
-    if lia_bound_tp_depths(next, mask.len() as int) {
+    if lia_scope_depths(next, mask.len() as int) {
         assert(frame.1 as int <= mask.len());
         assert forall|i: int| 0 <= i < work.len() implies (#[trigger] work[i]).1 as int <= frame.1 by {
             assert(next[i] == work[i]);
@@ -1075,22 +1432,22 @@ proof fn lemma_lia_bound_tp_push(
     }
 }
 
-proof fn lemma_lia_bound_tp_same_prefix(
-    work: Seq<BoundTpFrame>, a: Seq<bool>, b: Seq<bool>, depth: int,
+proof fn lemma_lia_scope_same_prefix(
+    work: Seq<LiaScopeFrame>, a: Seq<bool>, b: Seq<bool>, depth: int, check: LiaScopeCheck,
 )
     requires
         0 <= depth <= a.len(),
         depth <= b.len(),
         a.take(depth) == b.take(depth),
-        lia_bound_tp_depths(work, depth),
+        lia_scope_depths(work, depth),
     ensures
-        lia_no_bound_tp_pending(work, a) == lia_no_bound_tp_pending(work, b),
+        lia_scope_pending(work, a, check) == lia_scope_pending(work, b, check),
 {
     assert forall|i: int|
-        #![trigger lia_no_bound_tp_at(work[i], a)]
-        #![trigger lia_no_bound_tp_at(work[i], b)]
+        #![trigger lia_scope_frame_holds(work[i], a, check)]
+        #![trigger lia_scope_frame_holds(work[i], b, check)]
         0 <= i < work.len() implies
-        lia_no_bound_tp_at(work[i], a) == lia_no_bound_tp_at(work[i], b) by {
+        lia_scope_frame_holds(work[i], a, check) == lia_scope_frame_holds(work[i], b, check) by {
         let d = work[i].1 as int;
         assert(d <= depth);
         assert(a.take(d) =~= a.take(depth).take(d));
@@ -1098,30 +1455,29 @@ proof fn lemma_lia_bound_tp_same_prefix(
     }
 }
 
-proof fn lemma_lia_bound_tp_reverse_push(mask: Seq<bool>, b: bool)
+proof fn lemma_lia_scope_reverse_push(mask: Seq<bool>, b: bool)
     ensures
         mask.push(b).reverse() == seq![b] + mask.reverse(),
 {
     assert(mask.push(b).reverse() =~= seq![b] + mask.reverse());
 }
 
-/// Check whether no `Tp(v)` refers to an `ExZ`-bound variable in `f`.
-pub fn has_no_bound_ex_z_tp(f: &IntFormula) -> (res: bool)
+fn check_lia_binders(f: &IntFormula, check: LiaScopeCheck) -> (res: bool)
     ensures
-        res == has_no_bound_ex_z_tp_spec(*f),
+        res == lia_scope_property(*f, Seq::empty(), check),
 {
-    let mut work: Vec<BoundTpFrame> = Vec::new();
+    let mut work: Vec<LiaScopeFrame> = Vec::new();
     let mut mask: Vec<bool> = Vec::new();
     work.push((f, 0));
     proof {
-        lemma_lia_bound_tp_push(Seq::empty(), (f, 0usize), mask@);
+        lemma_lia_scope_push(Seq::empty(), (f, 0usize), mask@, check);
         assert(mask@.take(0).reverse() =~= Seq::<bool>::empty());
     }
     while work.len() > 0
         invariant
-            lia_bound_tp_depths(work@, mask@.len() as int),
-            lia_no_bound_tp_pending(work@, mask@) == has_no_bound_ex_z_tp_spec(*f),
-        decreases lia_bound_tp_size(work@),
+            lia_scope_depths(work@, mask@.len() as int),
+            lia_scope_pending(work@, mask@, check) == lia_scope_property(*f, Seq::empty(), check),
+        decreases lia_scope_size(work@),
     {
         let ghost before = work@;
         let ghost previous_mask = mask@;
@@ -1129,23 +1485,18 @@ pub fn has_no_bound_ex_z_tp(f: &IntFormula) -> (res: bool)
         let ghost remaining = work@;
         proof {
             assert(before =~= remaining.push((node, depth)));
-            lemma_lia_bound_tp_push(remaining, (node, depth), previous_mask);
+            lemma_lia_scope_push(remaining, (node, depth), previous_mask, check);
         }
         mask.truncate(depth);
         let ghost restored = mask@;
         proof {
             assert(restored == previous_mask.take(depth as int));
             assert(restored.take(depth as int) =~= restored);
-            lemma_lia_bound_tp_same_prefix(remaining, previous_mask, restored, depth as int);
+            lemma_lia_scope_same_prefix(remaining, previous_mask, restored, depth as int, check);
+            lemma_lia_scope_decompose(*node, restored.reverse(), check);
         }
 
         match node {
-            IntFormula::Tp(v) => {
-                if *v < depth && mask[depth - 1 - *v] {
-                    assert(restored.reverse()[*v as int]);
-                    return false;
-                }
-            },
             IntFormula::ExAdom(p) | IntFormula::ExZ(p) => {
                 let bound_z = matches!(node, IntFormula::ExZ(_));
                 mask.push(bound_z);
@@ -1154,10 +1505,10 @@ pub fn has_no_bound_ex_z_tp(f: &IntFormula) -> (res: bool)
                 work.push((child, child_depth));
                 proof {
                     assert(mask@.take(depth as int) =~= restored);
-                    lemma_lia_bound_tp_same_prefix(remaining, restored, mask@, depth as int);
-                    lemma_lia_bound_tp_reverse_push(restored, bound_z);
+                    lemma_lia_scope_same_prefix(remaining, restored, mask@, depth as int, check);
+                    lemma_lia_scope_reverse_push(restored, bound_z);
                     assert(mask@.take(child_depth as int) =~= mask@);
-                    lemma_lia_bound_tp_push(remaining, (child, child_depth), mask@);
+                    lemma_lia_scope_push(remaining, (child, child_depth), mask@, check);
                 }
             },
             IntFormula::Neg(p)
@@ -1168,7 +1519,7 @@ pub fn has_no_bound_ex_z_tp(f: &IntFormula) -> (res: bool)
                 let child = &**p;
                 work.push((child, depth));
                 proof {
-                    lemma_lia_bound_tp_push(remaining, (child, depth), restored);
+                    lemma_lia_scope_push(remaining, (child, depth), restored, check);
                 }
             },
             IntFormula::Conj(p, q)
@@ -1180,13 +1531,15 @@ pub fn has_no_bound_ex_z_tp(f: &IntFormula) -> (res: bool)
                 work.push((right, depth));
                 work.push((left, depth));
                 proof {
-                    lemma_lia_bound_tp_push(remaining, (right, depth), restored);
-                    lemma_lia_bound_tp_push(remaining.push((right, depth)), (left, depth), restored);
+                    lemma_lia_scope_push(remaining, (right, depth), restored, check);
+                    lemma_lia_scope_push(remaining.push((right, depth)), (left, depth), restored, check);
                 }
             },
-            IntFormula::Atom(IntArithAtom::Cmp { .. })
-            | IntFormula::Atom(IntArithAtom::Congr { .. })
-            | IntFormula::Rel { .. } => {},
+            IntFormula::Atom(_) | IntFormula::Rel { .. } | IntFormula::Tp(_) => {
+                if !check_lia_scope_leaf(node, mask.as_slice(), check) {
+                    return false;
+                }
+            },
         }
     }
     true
@@ -1347,7 +1700,6 @@ pub fn compile_lia_philly_rqc(
 
 /// Fallible window-local evaluation of a certified [`LiaPhillyCollapsedPlan`].
 /// Checks the trace and anchor, plan, time separation, and environment in that order.
-#[verifier::external_body] /* Lean: CRV::evalLiaPlan */
 pub fn try_eval_lia_philly_plan(
     plan: &LiaPhillyCollapsedPlan,
     trace: &IntIndexedTrace,
@@ -1375,7 +1727,7 @@ pub fn try_eval_lia_philly_plan(
     if !trace.is_wf() || anchor >= trace.len() {
         return Err(LiaPhillyRqcError::MalformedTrace);
     }
-    if !plan.is_wf() {
+    if !lia_philly_plan_is_wf(plan) {
         return Err(LiaPhillyRqcError::InvalidPlan);
     }
     if plan.requires_times_in_data_domain && !all_event_times_in_own_snapshot(trace) {
@@ -1384,18 +1736,484 @@ pub fn try_eval_lia_philly_plan(
     if env.len() < plan.min_env_len {
         return Err(LiaPhillyRqcError::MalformedEnv);
     }
-    crate::lia_compiler::try_eval_lia_plan(plan.plan(), trace, anchor, env)
-        .map_err(LiaPhillyRqcError::Eval)
+    match crate::lia_compiler::try_eval_lia_plan(plan.plan(), trace, anchor, env) {
+        Ok(ans) => Ok(ans),
+        Err(err) => Err(LiaPhillyRqcError::Eval(err)),
+    }
+}
+
+fn lia_philly_plan_is_wf(plan: &LiaPhillyCollapsedPlan) -> (ok: bool)
+    ensures
+        ok == plan.wf(),
+{
+    let body = plan.body();
+    let past = plan.past();
+    let future = plan.future();
+    let zero = ExactRat::zero();
+    if !crate::lia_compiler::lia_query_is_wf(body)
+        || !exact_rat_is_wf(past)
+        || !exact_rat_is_wf(future)
+        || past.lt_rat(&zero)
+        || future.lt_rat(&zero)
+    {
+        return false;
+    }
+    if plan.requires_times_in_data_domain != plan.sep_tp {
+        return false;
+    }
+    match body {
+        LiaExecutableQuery::Affine(q) => lia_philly_body_fits(q, plan.min_env_len),
+        _ => false,
+    }
+}
+
+spec fn lia_affine_args_fit(args: Seq<ConstIntAffineExpr>, depth: nat, limit: nat) -> bool {
+    forall|i: int| 0 <= i < args.len() ==> #[trigger] presburger_affine_env_len(depth, args[i]) <= limit
+}
+
+proof fn lemma_lia_affine_args_fit(args: Seq<ConstIntAffineExpr>, depth: nat, limit: nat)
+    ensures
+        lia_affine_args_fit(args, depth, limit) ==
+            (args.fold_left(0nat, |acc: nat, v: ConstIntAffineExpr|
+                presburger_env_max(acc, presburger_affine_env_len(depth, v))) <= limit),
+    decreases args.len(),
+{
+    if args.len() > 0 {
+        let rest = args.drop_last();
+        lemma_lia_affine_args_fit(rest, depth, limit);
+        assert(args =~= rest.push(args.last()));
+        assert(lia_affine_args_fit(args, depth, limit)
+            == (lia_affine_args_fit(rest, depth, limit)
+                && presburger_affine_env_len(depth, args.last()) <= limit));
+    }
+}
+
+proof fn lemma_lia_affine_args_head(args: Seq<ConstIntAffineExpr>, depth: nat, limit: nat)
+    requires
+        args.len() > 0,
+    ensures
+        lia_affine_args_fit(args, depth, limit) == (
+            presburger_affine_env_len(depth, args.first()) <= limit
+            && lia_affine_args_fit(args.drop_first(), depth, limit)),
+{
+    if lia_affine_args_fit(args, depth, limit) {
+        assert(presburger_affine_env_len(depth, args[0]) <= limit);
+        assert forall|i: int| 0 <= i < args.drop_first().len() implies
+            #[trigger] presburger_affine_env_len(depth, args.drop_first()[i]) <= limit by {
+            assert(args.drop_first()[i] == args[i + 1]);
+            assert(presburger_affine_env_len(depth, args[i + 1]) <= limit);
+        }
+    }
+    if presburger_affine_env_len(depth, args.first()) <= limit
+        && lia_affine_args_fit(args.drop_first(), depth, limit)
+    {
+        assert forall|i: int| 0 <= i < args.len() implies
+            #[trigger] presburger_affine_env_len(depth, args[i]) <= limit by {
+            if i > 0 {
+                assert(args.drop_first()[i - 1] == args[i]);
+                assert(presburger_affine_env_len(depth, args.drop_first()[i - 1]) <= limit);
+            }
+        }
+    }
+}
+
+proof fn lemma_lia_large_depth_affine(v: ConstIntAffineExpr, depth: nat)
+    requires
+        depth > usize::MAX,
+    ensures
+        presburger_affine_env_len(depth, v) == 0,
+    decreases v,
+{
+    match v {
+        ConstIntAffineExpr::Add(l, r) | ConstIntAffineExpr::Sub(l, r) => {
+            lemma_lia_large_depth_affine(*l, depth);
+            lemma_lia_large_depth_affine(*r, depth);
+        },
+        ConstIntAffineExpr::Smul(_, p) => lemma_lia_large_depth_affine(*p, depth),
+        _ => {},
+    }
+}
+
+proof fn lemma_lia_large_depth_query(p: LiaQueryPlan, depth: nat)
+    requires
+        depth > usize::MAX,
+    ensures
+        presburger_query_env_len(depth, p) == 0,
+    decreases p,
+{
+    match p {
+        LiaQueryPlan::Atom(a) => match a {
+            ConstIntAtom::Cmp { lhs, rhs, .. } => {
+                lemma_lia_large_depth_affine(lhs, depth);
+                lemma_lia_large_depth_affine(rhs, depth);
+            },
+            ConstIntAtom::Congr { expr, .. } => lemma_lia_large_depth_affine(expr, depth),
+        },
+        LiaQueryPlan::Rel { args, .. } => {
+            assert forall|i: int| 0 <= i < args@.len() implies
+                #[trigger] presburger_affine_env_len(depth, args@[i]) <= 0 by {
+                lemma_lia_large_depth_affine(args@[i], depth);
+            }
+            lemma_lia_affine_args_fit(args@, depth, 0);
+        },
+        LiaQueryPlan::Adom(child) | LiaQueryPlan::Project(child) =>
+            lemma_lia_large_depth_query(*child, depth + 1),
+        LiaQueryPlan::Neg(child) | LiaQueryPlan::Prev(_, child) | LiaQueryPlan::Once(_, child)
+        | LiaQueryPlan::Next(_, child) | LiaQueryPlan::Eventually(_, child) =>
+            lemma_lia_large_depth_query(*child, depth),
+        LiaQueryPlan::Conj(l, r) | LiaQueryPlan::Disj(l, r) | LiaQueryPlan::Since(_, l, r)
+        | LiaQueryPlan::Until(_, l, r) => {
+            lemma_lia_large_depth_query(*l, depth);
+            lemma_lia_large_depth_query(*r, depth);
+        },
+        LiaQueryPlan::Tp(_) => {},
+    }
+}
+
+enum LiaPhillyCheckStep<'a> {
+    Query(&'a LiaQueryPlan, u128),
+    Term(&'a ConstIntAffineExpr, u128),
+    Args(&'a [ConstIntAffineExpr], usize, u128),
+}
+
+spec fn lia_philly_check_step(step: LiaPhillyCheckStep, limit: nat) -> bool {
+    match step {
+        LiaPhillyCheckStep::Query(p, depth) =>
+            lia_query_project_free(presburger_query_project_view(*p))
+                && presburger_query_env_len(depth as nat, *p) <= limit,
+        LiaPhillyCheckStep::Term(p, depth) =>
+            presburger_affine_env_len(depth as nat, *p) <= limit,
+        LiaPhillyCheckStep::Args(args, start, depth) =>
+            start >= args@.len() || lia_affine_args_fit(args@.skip(start as int), depth as nat, limit),
+    }
+}
+
+spec fn lia_philly_pending_check(work: Seq<LiaPhillyCheckStep>, limit: nat) -> bool {
+    forall|i: int| 0 <= i < work.len() ==> #[trigger] lia_philly_check_step(work[i], limit)
+}
+
+spec fn lia_philly_term_cost(f: ConstIntAffineExpr) -> nat
+    decreases f,
+{
+    match f {
+        ConstIntAffineExpr::Add(p, q) | ConstIntAffineExpr::Sub(p, q) =>
+            1 + lia_philly_term_cost(*p) + lia_philly_term_cost(*q),
+        ConstIntAffineExpr::Smul(_, p) => 1 + lia_philly_term_cost(*p),
+        _ => 1,
+    }
+}
+
+spec fn lia_philly_args_cost(args: Seq<ConstIntAffineExpr>) -> nat
+    decreases args.len(),
+{
+    if args.len() == 0 { 1 } else {
+        1 + lia_philly_term_cost(args.first()) + lia_philly_args_cost(args.drop_first())
+    }
+}
+
+spec fn lia_philly_query_cost(f: LiaQueryPlan) -> nat
+    decreases f,
+{
+    match f {
+        LiaQueryPlan::Atom(a) => 1 + match a {
+            ConstIntAtom::Cmp { lhs, rhs, .. } =>
+                lia_philly_term_cost(lhs) + lia_philly_term_cost(rhs),
+            ConstIntAtom::Congr { expr, .. } => lia_philly_term_cost(expr),
+        },
+        LiaQueryPlan::Rel { args, .. } => 1 + lia_philly_args_cost(args@),
+        LiaQueryPlan::Adom(p) | LiaQueryPlan::Neg(p) | LiaQueryPlan::Prev(_, p)
+        | LiaQueryPlan::Once(_, p) | LiaQueryPlan::Next(_, p) | LiaQueryPlan::Eventually(_, p) =>
+            1 + lia_philly_query_cost(*p),
+        LiaQueryPlan::Conj(p, q) | LiaQueryPlan::Disj(p, q) | LiaQueryPlan::Since(_, p, q)
+        | LiaQueryPlan::Until(_, p, q) => 1 + lia_philly_query_cost(*p) + lia_philly_query_cost(*q),
+        LiaQueryPlan::Project(_) | LiaQueryPlan::Tp(_) => 1,
+    }
+}
+
+spec fn lia_philly_step_cost(step: LiaPhillyCheckStep) -> nat {
+    match step {
+        LiaPhillyCheckStep::Query(p, _) => lia_philly_query_cost(*p),
+        LiaPhillyCheckStep::Term(p, _) => lia_philly_term_cost(*p),
+        LiaPhillyCheckStep::Args(args, start, _) =>
+            if start >= args@.len() { 1 } else { lia_philly_args_cost(args@.skip(start as int)) },
+    }
+}
+
+spec fn lia_philly_work_cost(work: Seq<LiaPhillyCheckStep>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { lia_philly_work_cost(work.drop_last()) + lia_philly_step_cost(work.last()) }
+}
+
+proof fn lemma_lia_philly_check_push(
+    work: Seq<LiaPhillyCheckStep>, step: LiaPhillyCheckStep, limit: nat,
+)
+    ensures
+        lia_philly_pending_check(work.push(step), limit)
+            == (lia_philly_pending_check(work, limit) && lia_philly_check_step(step, limit)),
+        lia_philly_work_cost(work.push(step)) == lia_philly_work_cost(work) + lia_philly_step_cost(step),
+{
+    let next = work.push(step);
+    assert(next.drop_last() =~= work);
+    if lia_philly_pending_check(next, limit) {
+        assert(lia_philly_check_step(next[work.len() as int], limit));
+        assert forall|i: int| 0 <= i < work.len() implies #[trigger] lia_philly_check_step(work[i], limit) by {
+            assert(work[i] == next[i]);
+            assert(lia_philly_check_step(next[i], limit));
+        };
+    }
+}
+
+fn push_lia_philly_step<'a>(work: &mut Vec<LiaPhillyCheckStep<'a>>, step: LiaPhillyCheckStep<'a>, Ghost(limit): Ghost<nat>)
+    ensures
+        final(work)@ == old(work)@.push(step),
+        lia_philly_pending_check(final(work)@, limit)
+            == (lia_philly_pending_check(old(work)@, limit) && lia_philly_check_step(step, limit)),
+        lia_philly_work_cost(final(work)@) == lia_philly_work_cost(old(work)@) + lia_philly_step_cost(step),
+{
+    proof { lemma_lia_philly_check_push(old(work)@, step, limit); }
+    work.push(step);
+}
+
+fn lia_philly_var_fits(v: usize, depth: u128, limit: usize) -> (fits: bool)
+    ensures
+        fits == (presburger_var_req(depth as nat, v as nat) <= limit),
+{
+    // At the saturated limit, even the maximum representable request fits.
+    limit == usize::MAX || depth > usize::MAX as u128 || v as u128 + 1 <= depth + limit as u128
+}
+
+fn lia_philly_body_fits(f: &LiaQueryPlan, limit: usize) -> (fits: bool)
+    ensures
+        fits == (lia_query_project_free(presburger_query_project_view(*f))
+            && presburger_query_env_len(0, *f) <= limit),
+{
+    let ghost bound = limit as nat;
+    let mut work = Vec::new();
+    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Query(f, 0), Ghost(bound));
+    while work.len() > 0
+        invariant
+            lia_philly_pending_check(work@, bound)
+                == (lia_query_project_free(presburger_query_project_view(*f))
+                    && presburger_query_env_len(0, *f) <= limit),
+            bound == limit as nat,
+        decreases lia_philly_work_cost(work@),
+    {
+        let ghost before = work@;
+        let step = work.pop().unwrap();
+        proof {
+            assert(before =~= work@.push(step));
+            lemma_lia_philly_check_push(work@, step, bound);
+        }
+        match step {
+            LiaPhillyCheckStep::Query(node, depth) => match node {
+                LiaQueryPlan::Project(_) => return false,
+                LiaQueryPlan::Tp(v) => {
+                    if !lia_philly_var_fits(*v, depth, limit) {
+                        return false;
+                    }
+                },
+                LiaQueryPlan::Atom(ConstIntAtom::Cmp { lhs, rhs, .. }) => {
+                    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Term(rhs, depth), Ghost(bound));
+                    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Term(lhs, depth), Ghost(bound));
+                },
+                LiaQueryPlan::Atom(ConstIntAtom::Congr { expr, .. }) => {
+                    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Term(expr, depth), Ghost(bound));
+                },
+                LiaQueryPlan::Rel { args, .. } => {
+                    let rows = args.as_slice();
+                    proof {
+                        assert(rows@.skip(0) =~= args@);
+                        lemma_lia_affine_args_fit(args@, depth as nat, bound);
+                    }
+                    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Args(rows, 0, depth), Ghost(bound));
+                },
+                LiaQueryPlan::Adom(p) => {
+                    // Once the depth exceeds every variable index, further binders
+                    // leave the environment requirement at zero.
+                    let child_depth = if depth > usize::MAX as u128 { depth } else { depth + 1 };
+                    proof {
+                        if depth > usize::MAX {
+                            lemma_lia_large_depth_query(**p, depth as nat);
+                            lemma_lia_large_depth_query(**p, depth as nat + 1);
+                        }
+                    }
+                    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Query(p, child_depth), Ghost(bound));
+                },
+                LiaQueryPlan::Neg(p) | LiaQueryPlan::Prev(_, p) | LiaQueryPlan::Once(_, p)
+                | LiaQueryPlan::Next(_, p) | LiaQueryPlan::Eventually(_, p) => {
+                    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Query(p, depth), Ghost(bound));
+                },
+                LiaQueryPlan::Conj(p, q) | LiaQueryPlan::Disj(p, q) | LiaQueryPlan::Since(_, p, q)
+                | LiaQueryPlan::Until(_, p, q) => {
+                    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Query(q, depth), Ghost(bound));
+                    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Query(p, depth), Ghost(bound));
+                },
+            },
+            LiaPhillyCheckStep::Term(node, depth) => match node {
+                ConstIntAffineExpr::Const(_) => {},
+                ConstIntAffineExpr::Var(v) => {
+                    if !lia_philly_var_fits(*v, depth, limit) {
+                        return false;
+                    }
+                },
+                ConstIntAffineExpr::Smul(_, p) => {
+                    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Term(p, depth), Ghost(bound));
+                },
+                ConstIntAffineExpr::Add(p, q) | ConstIntAffineExpr::Sub(p, q) => {
+                    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Term(q, depth), Ghost(bound));
+                    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Term(p, depth), Ghost(bound));
+                },
+            },
+            LiaPhillyCheckStep::Args(args, i, depth) => {
+                if i < args.len() {
+                    proof {
+                        let j = i as int;
+                        let suffix = args@.skip(j);
+                        assert(suffix.len() > 0);
+                        assert(suffix.first() == args@[j]);
+                        assert(suffix.drop_first() =~= args@.skip(j + 1));
+                        lemma_lia_affine_args_head(suffix, depth as nat, bound);
+                        if j + 1 == args@.len() {
+                            assert(args@.skip(j + 1) =~= Seq::<ConstIntAffineExpr>::empty());
+                        }
+                        assert(lia_philly_args_cost(suffix) == 1 + lia_philly_term_cost(args@[j])
+                            + lia_philly_args_cost(args@.skip(j + 1)));
+                    }
+                    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Args(args, i + 1, depth), Ghost(bound));
+                    push_lia_philly_step(&mut work, LiaPhillyCheckStep::Term(&args[i], depth), Ghost(bound));
+                }
+            },
+        }
+        assert(lia_philly_work_cost(work@) < lia_philly_work_cost(before));
+        assert(lia_philly_pending_check(work@, bound) == lia_philly_pending_check(before, bound));
+    }
+    true
+}
+
+spec fn lia_event_in_row(row: Seq<ExactInt>, tp: int) -> bool {
+    exists|k: int| 0 <= k < row.len() && #[trigger] row[k].view_int() == tp
+}
+
+fn lia_row_has_timepoint(row: &[ExactInt], tp: &ExactInt) -> (found: bool)
+    ensures
+        found == lia_event_in_row(row@, tp.view_int()),
+{
+    let mut k = 0;
+    while k < row.len()
+        invariant
+            k <= row@.len(),
+            forall|i: int| 0 <= i < k ==> #[trigger] row@[i].view_int() != tp.view_int(),
+        decreases row@.len() - k,
+    {
+        if row[k].eq_int(tp) {
+            assert(row@[k as int].view_int() == tp.view_int());
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+spec fn lia_event_in_relation(rows: Seq<Vec<ExactInt>>, tp: int) -> bool {
+    exists|k: int| 0 <= k < rows.len() && #[trigger] lia_event_in_row(rows[k]@, tp)
+}
+
+fn lia_relation_has_timepoint(rows: &[Vec<ExactInt>], tp: &ExactInt) -> (found: bool)
+    ensures
+        found == lia_event_in_relation(rows@, tp.view_int()),
+{
+    let mut k = 0;
+    while k < rows.len()
+        invariant
+            k <= rows@.len(),
+            forall|i: int| 0 <= i < k ==> !#[trigger] lia_event_in_row(rows@[i]@, tp.view_int()),
+        decreases rows@.len() - k,
+    {
+        if lia_row_has_timepoint(rows[k].as_slice(), tp) {
+            assert(lia_event_in_row(rows@[k as int]@, tp.view_int()));
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+fn lia_snapshot_has_timepoint(snapshot: &IntSnapshot, tp: &ExactInt) -> (found: bool)
+    ensures
+        found == int_snapshot_contains_spec(*snapshot, tp.view_int()),
+{
+    let rels = snapshot.relations();
+    let mut k = 0;
+    let ghost value = tp.view_int();
+    while k < rels.len()
+        invariant
+            k <= rels@.len(),
+            rels@ == snapshot.relations_spec(),
+            value == tp.view_int(),
+            forall|i: int| 0 <= i < k ==> !#[trigger] lia_event_in_relation(rels@[i].1@, value),
+        decreases rels@.len() - k,
+    {
+        if lia_relation_has_timepoint(rels[k].1.as_slice(), tp) {
+            proof {
+                let r = k as int;
+                let rows = rels@[r].1@;
+                let j = choose|j: int| 0 <= j < rows.len() && #[trigger] lia_event_in_row(rows[j]@, value);
+                let m = choose|m: int| 0 <= m < rows[j]@.len() && #[trigger] rows[j]@[m].view_int() == value;
+                assert(rels@[r].1@[j]@[m].view_int() == value);
+            }
+            return true;
+        }
+        k += 1;
+    }
+    proof {
+        if int_snapshot_contains_spec(*snapshot, value) {
+            let (r, j, m) = choose|r: int, j: int, m: int|
+                0 <= r < rels@.len() && 0 <= j < rels@[r].1@.len() && 0 <= m < rels@[r].1@[j]@.len()
+                    && #[trigger] rels@[r].1@[j]@[m].view_int() == value;
+            assert(lia_event_in_row(rels@[r].1@[j]@, value));
+            assert(lia_event_in_relation(rels@[r].1@, value));
+            assert(false);
+        }
+    }
+    false
+}
+
+fn all_event_times_in_own_snapshot(trace: &IntIndexedTrace) -> (ok: bool)
+    requires
+        trace.wf_spec(),
+    ensures
+        ok == int_event_times_in_snapshot_spec(*trace),
+{
+    let snapshots = trace.snapshots();
+    let base = trace.base_idx();
+    let mut i = 0;
+    while i < snapshots.len()
+        invariant
+            trace.wf_spec(),
+            snapshots@ == trace.snapshots_spec(),
+            base == trace.base_idx_spec(),
+            i <= snapshots@.len(),
+            forall|j: int| 0 <= j < i ==>
+                #[trigger] int_snapshot_contains_spec(snapshots@[j], base as int + j),
+        decreases snapshots@.len() - i,
+    {
+        let tp = ExactInt::from_i128(base as i128 + i as i128);
+        if !lia_snapshot_has_timepoint(&snapshots[i], &tp) {
+            assert(!int_snapshot_contains_spec(snapshots@[i as int], base as int + i as int));
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 } // verus!
 
 impl LiaPhillyCollapsedPlan {
     pub fn is_wf(&self) -> bool {
-        self.plan.is_wf()
-            && self.requires_times_in_data_domain == self.sep_tp
-            && matches_no_project(self.body())
-            && self.body().min_env_len() <= self.min_env_len
+        lia_philly_plan_is_wf(self)
     }
 }
 
@@ -1497,40 +2315,6 @@ fn formula_children(node: &IntFormula) -> Children<&IntFormula> {
         }
         Conj(p, q) | Disj(p, q) | Since(_, p, q) | Until(_, p, q) => Children::Binary(p, q),
     }
-}
-
-fn visit_formula_scopes(
-    root: &IntFormula,
-    mut check: impl FnMut(&IntFormula, &[bool]) -> bool,
-) -> bool {
-    let mut pending = vec![(root, 0)];
-    let mut mask = Vec::new();
-    while let Some((node, depth)) = pending.pop() {
-        mask.truncate(depth);
-        if !check(node, &mask) {
-            return false;
-        }
-        match formula_children(node) {
-            Children::Leaf => {}
-            Children::Unary(p) => {
-                match node {
-                    IntFormula::ExZ(_) => mask.push(true),
-                    IntFormula::ExAdom(_) => mask.push(false),
-                    _ => {}
-                }
-                pending.push((p, mask.len()));
-            }
-            Children::Binary(p, q) => {
-                pending.push((q, depth));
-                pending.push((p, depth));
-            }
-        }
-    }
-    true
-}
-
-fn is_ex_z_bound(mask: &[bool], index: usize) -> bool {
-    index < mask.len() && mask[mask.len() - 1 - index]
 }
 
 fn fold_formula<T>(
@@ -1693,61 +2477,6 @@ fn fold_poly<T>(
     Ok(values.pop().unwrap())
 }
 
-fn poly_linear_in(p: &IntPoly, mask: &[bool]) -> bool {
-    struct Shape {
-        constant: bool,
-        target_free: bool,
-        linear: bool,
-    }
-
-    let shape = fold_poly(
-        p,
-        |_| Shape {
-            constant: true,
-            target_free: true,
-            linear: true,
-        },
-        |v| {
-            Ok(Shape {
-                constant: false,
-                target_free: !is_ex_z_bound(mask, v),
-                linear: true,
-            })
-        },
-        |op, a, b| {
-            let target_free = a.target_free && b.target_free;
-            let linear = match op {
-                PolyOp::Add | PolyOp::Sub => a.linear && b.linear,
-                PolyOp::Mul => target_free || (a.constant && b.linear) || (b.constant && a.linear),
-            };
-            Ok(Shape {
-                constant: a.constant && b.constant,
-                target_free,
-                linear,
-            })
-        },
-    )
-    .expect("polynomial shape fold is infallible");
-    shape.linear
-}
-
-fn add_index(index: usize, delta: usize) -> Result<usize, LiaPhillyRqcError> {
-    index
-        .checked_add(delta)
-        .ok_or(LiaPhillyRqcError::BinderIndexOverflow)
-}
-
-fn all_event_times_in_own_snapshot(trace: &IntIndexedTrace) -> bool {
-    (0..trace.len()).all(|i| {
-        let tp = ExactInt::from_i128((trace.base_idx() as i128) + (i as i128));
-        trace.snapshots()[i].relations().iter().any(|(_, tuples)| {
-            tuples
-                .iter()
-                .any(|tuple| tuple.iter().any(|v| v.eq_int(&tp)))
-        })
-    })
-}
-
 fn int_const(n: i128) -> IntPoly {
     IntPoly::Const(ExactInt::from_i128(n))
 }
@@ -1893,20 +2622,6 @@ fn split_target_atom(
     }
 }
 
-fn extend_period(period: usize, factor: u128) -> Result<usize, LiaPhillyRqcError> {
-    let joined = checked_lcm_philly_period(period as u128, factor)
-        .ok_or(LiaPhillyRqcError::PeriodOverflow)?;
-    check_lia_philly_period_budget(joined)?;
-    Ok(joined)
-}
-
-fn coefficient_abs(coeff: &ExactInt) -> Result<usize, LiaPhillyRqcError> {
-    coeff
-        .abs_int()
-        .try_to_usize()
-        .ok_or(LiaPhillyRqcError::PeriodOverflow)
-}
-
 fn target_coeff_lcm(root: &IntFormula) -> Result<usize, LiaPhillyRqcError> {
     let mut lcm = 1;
     fold_formula(root, |node, target, _| {
@@ -2004,14 +2719,6 @@ fn collect_int_templates(root: &IntFormula) -> Result<Vec<IntTemplate>, LiaPhill
         Ok(())
     })?;
     Ok(templates)
-}
-
-fn project_index(v: usize, target: usize, slots: usize) -> Result<usize, LiaPhillyRqcError> {
-    match v.cmp(&target) {
-        std::cmp::Ordering::Less => Ok(v),
-        std::cmp::Ordering::Greater => add_index(v - 1, slots),
-        std::cmp::Ordering::Equal => Err(LiaPhillyRqcError::BinderIndexUnderflow),
-    }
 }
 
 fn substitute_candidate(

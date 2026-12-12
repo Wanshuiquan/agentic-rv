@@ -5,7 +5,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -16,8 +16,8 @@ use crate::int_num::{ExactInt, SignedLimbs, compare_products};
 
 /// Import native numerator and denominator digits without reducing the pair.
 /// Preserve even invalid raw denominators for validation and total ordering.
-/// Verified arithmetic uses the limbs, and the borrowed native payload is
-/// kept in sync by the conversion boundary.
+/// Verified arithmetic uses the limbs. Imported values retain their original
+/// native payload, and arithmetic results materialize that payload when borrowed.
 #[allow(non_snake_case)]
 pub fn BigRat(value: BigRational) -> BigRat {
     fn digits(value: &BigInt) -> SignedLimbs {
@@ -27,7 +27,7 @@ pub fn BigRat(value: BigRational) -> BigRat {
     let numerator = digits(value.numer());
     let denominator = digits(value.denom());
     BigRat {
-        inner: Arc::new(BigRatData { raw: (value,), numerator, denominator }),
+        inner: Arc::new(BigRatData { raw: OnceLock::from((value,)), numerator, denominator }),
     }
 }
 
@@ -35,7 +35,14 @@ impl std::ops::Deref for BigRat {
     type Target = (BigRational,);
 
     fn deref(&self) -> &Self::Target {
-        &self.inner.raw
+        self.inner.raw.get_or_init(|| {
+            (
+                BigRational::new_raw(
+                    self.inner.numerator.to_native(),
+                    self.inner.denominator.to_native(),
+                ),
+            )
+        })
     }
 }
 
@@ -107,7 +114,7 @@ verus! {
 pub struct ExBigRatio<T>(num_rational::Ratio<T>);
 
 struct BigRatData {
-    raw: (BigRational,),
+    raw: OnceLock<(BigRational,)>,
     numerator: SignedLimbs,
     denominator: SignedLimbs,
 }
@@ -445,7 +452,11 @@ fn reduce_small(num: i128, den: i128) -> (r: ExactRat)
         rat_reduced(r.view_rat().0, r.view_rat().1),
 {
     if num == 0 {
-        proof { lemma_rat_unit_reduced(0); }
+        proof {
+            lemma_rat_unit_reduced(0);
+            assert(0int * (den as int) == (num as int) * 1int) by (nonlinear_arith)
+                requires num == 0;
+        }
         return ExactRat::Small { num: 0, den: 1 };
     }
     if den == 1 || den == -1 {
@@ -495,13 +506,6 @@ pub enum ExactRat {
     Big(BigRat),
 }
 
-// Preserve the native borrowed API. No fact about this payload is used to
-// establish the arithmetic postconditions, which are checked on signed limbs.
-#[verifier::external_body]
-fn native_ratio(n: &ExactInt, d: &ExactInt) -> BigRational {
-    BigRational::new_raw(n.to_bigint(), d.to_bigint())
-}
-
 impl ExactRat {
     fn exact_parts(&self) -> (p: (ExactInt, ExactInt))
         ensures
@@ -518,11 +522,10 @@ impl ExactRat {
         ensures
             r.view_rat() == (n.view_int(), d.view_int()),
     {
-        let raw = native_ratio(&n, &d);
         let numerator = n.to_signed_limbs();
         let denominator = d.to_signed_limbs();
         Self::Big(BigRat {
-            inner: Arc::new(BigRatData { raw: (raw,), numerator, denominator }),
+            inner: Arc::new(BigRatData { raw: OnceLock::default(), numerator, denominator }),
         })
     }
 
@@ -1449,6 +1452,22 @@ impl fmt::Display for ExactRat {
 mod tests {
     use super::*;
     use num_traits::Zero;
+
+    #[test]
+    fn arithmetic_initializes_shared_native_ratio_on_first_borrow() {
+        let ExactRat::Big(value) = ExactRat::new(1, i128::MIN) else {
+            panic!("expected promotion to a big rational");
+        };
+        let other = value.clone();
+        assert!(value.inner.raw.get().is_none());
+        std::thread::scope(|scope| {
+            let from_other = scope.spawn(|| &other.0);
+            let from_value = &value.0;
+            assert_eq!(from_value.numer(), &BigInt::from(-1i8));
+            assert_eq!(from_value.denom(), &(BigInt::from(1u8) << 127usize));
+            assert!(std::ptr::eq(from_value, from_other.join().unwrap()));
+        });
+    }
 
     #[test]
     fn raw_big_rat_limbs_preserve_noncanonical_denominators() {

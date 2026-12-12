@@ -423,6 +423,41 @@ fn nra_coefficients_are_wf(coeffs: &Vec<ExactRat>) -> (ok: bool)
     true
 }
 
+impl UniPolyRat {
+    pub fn is_wf(&self) -> (valid: bool)
+        ensures
+            valid == (forall|i: int| 0 <= i < self.coeffs@.len() ==> (#[trigger] self.coeffs@[i]).wf()),
+    {
+        nra_coefficients_are_wf(&self.coeffs)
+    }
+
+    pub fn first_malformed_coeff(&self) -> (bad: Option<ExactRat>)
+        ensures
+            match bad {
+                None => forall|i: int| 0 <= i < self.coeffs@.len() ==> (#[trigger] self.coeffs@[i]).wf(),
+                Some(c) => !c.wf() && exists|j: int| 0 <= j < self.coeffs@.len()
+                    && (#[trigger] self.coeffs@[j]) == c
+                    && forall|i: int| 0 <= i < j ==> (#[trigger] self.coeffs@[i]).wf(),
+            },
+    {
+        let mut i = 0;
+        while i < self.coeffs.len()
+            invariant
+                i <= self.coeffs@.len(),
+                forall|j: int| 0 <= j < i ==> (#[trigger] self.coeffs@[j]).wf(),
+            decreases self.coeffs@.len() - i,
+        {
+            if !exact_rat_is_wf(&self.coeffs[i]) {
+                let c = self.coeffs[i].clone_rat();
+                assert(self.coeffs@[i as int] == c);
+                return Some(c);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
 impl BoolNRA {
     pub fn is_wf(&self) -> (b: bool)
         ensures
@@ -554,14 +589,6 @@ impl UniPolyRat {
         Self::from_coeffs(self.coeffs.clone())
     }
 
-    pub fn is_wf(&self) -> bool {
-        self.coeffs.iter().all(exact_rat_is_wf)
-    }
-
-    pub fn first_malformed_coeff(&self) -> Option<ExactRat> {
-        self.coeffs.iter().find(|c| !exact_rat_is_wf(c)).cloned()
-    }
-
     fn poison_from_slices(srcs: &[&[ExactRat]], extra: &[&ExactRat]) -> Self {
         let mut coeffs = Vec::new();
         for slice in srcs {
@@ -647,20 +674,6 @@ impl UniPolyRat {
             .map(|c| c.div_checked(&lc).expect("leading coeff != 0"))
             .collect();
         Self::from_coeffs(coeffs)
-    }
-
-    pub fn eval_rat(&self, x: &ExactRat) -> ExactRat {
-        if let Some(bad) = self.first_malformed_coeff() {
-            return bad;
-        }
-        if !exact_rat_is_wf(x) {
-            return x.clone();
-        }
-        let mut acc = ExactRat::zero();
-        for c in self.coeffs.iter().rev() {
-            acc = acc.mul(x).add(c);
-        }
-        acc
     }
 
     pub fn neg(&self) -> Self {
@@ -907,33 +920,6 @@ impl UniPolyRat {
         let (q, rem) = trimmed.div_rem(&g);
         debug_assert!(rem.is_zero());
         q.monic()
-    }
-
-    /// Strict Cauchy root bound `B > max {|z| : p(z) = 0}` for non-zero `p`.
-    /// Propagates the first malformed rational coefficient verbatim if `!self.is_wf()`.
-    pub fn cauchy_bound(&self) -> ExactRat {
-        if let Some(bad) = self.first_malformed_coeff() {
-            return bad;
-        }
-        let trimmed = self.trim();
-        if trimmed.coeffs.len() <= 1 {
-            return ExactRat::one();
-        }
-        let lc = trimmed.leading_coeff();
-        let abs_lc = if lc.is_positive() { lc } else { lc.neg() };
-        let mut max_ratio = ExactRat::zero();
-        for c in &trimmed.coeffs[..trimmed.coeffs.len() - 1] {
-            if c.is_zero() {
-                continue;
-            }
-            let abs_c = if c.is_positive() { c.clone() } else { c.neg() };
-            let ratio = abs_c.div_checked(&abs_lc).expect("lc != 0");
-            if max_ratio.lt_rat(&ratio) {
-                max_ratio = ratio;
-            }
-        }
-        // Strictly greater than `1 + max |c_i / lc|` so neither `+B` nor `-B` can be a root.
-        max_ratio.add(&ExactRat::from_i64(2))
     }
 
     /// Checked variant of [`UniPolyRat::cauchy_bound`], returning `None` if `!self.is_wf()`.
@@ -1827,63 +1813,6 @@ impl_iter_ast! {
 }
 
 impl BoolNRA {
-    fn eval_rat_wf(&self, z: &ExactRat) -> bool {
-        enum Op<'a> {
-            Enter(&'a BoolNRA),
-            ExitNeg,
-            AfterConjLeft(&'a BoolNRA),
-            AfterDisjLeft(&'a BoolNRA),
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<bool> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    BoolNRA::Guard(b) => vals.push(*b),
-                    BoolNRA::Atom { poly, op } => {
-                        vals.push(op.eval_rat(&poly.eval_rat(z), &ExactRat::zero()));
-                    }
-                    BoolNRA::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    BoolNRA::Conj(p, q) => {
-                        ops.push(Op::AfterConjLeft(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    BoolNRA::Disj(p, q) => {
-                        ops.push(Op::AfterDisjLeft(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let b = vals.pop().unwrap();
-                    vals.push(!b);
-                }
-                Op::AfterConjLeft(q) => {
-                    if *vals.last().unwrap() {
-                        vals.pop();
-                        ops.push(Op::Enter(q));
-                    }
-                }
-                Op::AfterDisjLeft(q) => {
-                    if !*vals.last().unwrap() {
-                        vals.pop();
-                        ops.push(Op::Enter(q));
-                    }
-                }
-            }
-        }
-        vals.pop().unwrap()
-    }
-
-    pub fn eval_rat(&self, z: &ExactRat) -> Option<bool> {
-        if !self.is_wf() || !exact_rat_is_wf(z) {
-            return None;
-        }
-        Some(self.eval_rat_wf(z))
-    }
-
     pub fn eval_algebraic(&self, r: &AlgebraicRoot) -> Option<bool> {
         if !self.is_wf() || !r.is_wf() {
             return None;

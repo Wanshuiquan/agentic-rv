@@ -108,6 +108,40 @@ def compiled (ops : EvalOps F P T E) (views : CompileViews F P S)
     views.body plan = body ∧
     ∀ (trace : T) (anchor : Nat) (env : E), evalSound ops f plan trace anchor env
 
+/-- Machine representation observations used by the Rust interface. Lean's
+collapse uses unbounded indices and has no machine overflow diagnostic. -/
+structure BoundaryViews (F S : Type*) where
+  shape : F → S
+  noExR : F → Bool
+  indicesFit : Bool → S → Bool
+  exactEnvLen : F → Nat
+  indexMax : Nat
+
+def collapseGuards (checks : InputChecks F) (sepTp : Bool) (f : F) : Bool × Bool :=
+  (!checks.linearTargets f, !sepTp && !checks.noBoundTp f)
+
+def collapseSuccess (ops : EvalOps F P T E) (checks : InputChecks F)
+    (views : CompileViews F P S) (boundary : BoundaryViews F S)
+    (sepTp : Bool) (f collapsed : F) : Prop :=
+  boundary.shape collapsed = views.collapse sepTp f ∧
+    boundary.noExR collapsed = true ∧
+    ops.formulaEnvLen collapsed ≤ ops.formulaEnvLen f ∧
+    (checks.formulaWf f = true → checks.formulaWf collapsed = true) ∧
+    ∀ (trace : T) (anchor : Nat) (env : E), collapseSound ops sepTp f collapsed trace anchor env
+
+def indexFailure (boundary : BoundaryViews F S) (sepTp : Bool) (f : F) : Bool :=
+  !boundary.indicesFit sepTp (boundary.shape f)
+
+def compileObservations (ops : EvalOps F P T E) (checks : InputChecks F)
+    (views : CompileViews F P S) (boundary : BoundaryViews F S)
+    (sepTp : Bool) (f : F) (plan : P) : Option RuntimeError × Prop × Prop × Bool :=
+  (inputError checks sepTp f, boundary.indexMax < boundary.exactEnvLen f,
+    compiled ops views sepTp f plan, (views.compileBody (views.collapse sepTp f)).isNone)
+
+def evalObservations (ops : EvalOps F P T E) (plan : P) (trace : T) (anchor : Nat)
+    (env : E) : Option RuntimeError × Prop :=
+  (evalError ops plan trace anchor env, ops.planEval plan trace anchor env)
+
 theorem evalError_none {ops : EvalOps F P T E} {plan : P} {trace : T} {anchor : Nat} {env : E}
     (h : (evalError ops plan trace anchor env).isNone = true) :
     anchor < ops.traceLen trace ∧ (ops.needsTimes plan = true → ops.eventTimes trace = true) := by

@@ -4,7 +4,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive};
@@ -17,7 +17,7 @@ pub fn BigIntVal(value: BigInt) -> BigIntVal {
     let (sign, limbs) = value.to_u32_digits();
     BigIntVal {
         inner: Arc::new(BigIntData {
-            raw: (value,),
+            raw: OnceLock::from((value,)),
             magnitude: SignedLimbs::from_digits(sign == num_bigint::Sign::Minus, limbs),
         }),
     }
@@ -27,7 +27,14 @@ impl std::ops::Deref for BigIntVal {
     type Target = (BigInt,);
 
     fn deref(&self) -> &Self::Target {
-        &self.inner.raw
+        self.inner.raw.get_or_init(|| (self.inner.magnitude.to_native(),))
+    }
+}
+
+impl SignedLimbs {
+    pub(crate) fn to_native(&self) -> BigInt {
+        let sign = if self.negative { num_bigint::Sign::Minus } else { num_bigint::Sign::Plus };
+        BigInt::from_slice(sign, self.digits.as_slice())
     }
 }
 
@@ -99,6 +106,13 @@ verus! {
 #[verifier::external_type_specification]
 #[verifier::external_body]
 pub struct ExBigInt(BigInt);
+
+// Checked arithmetic constructs only empty caches using std's Default trait.
+// Ordinary Rust initializes the opaque native cache during a borrowed read.
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::reject_recursive_types(T)]
+pub struct ExOnceLock<T>(OnceLock<T>);
 
 pub open spec fn limb_magnitude(limbs: Seq<u32>) -> nat
     decreases limbs.len(),
@@ -486,14 +500,6 @@ fn combine_magnitudes(left: &[u32], right: &[u32], subtract: bool) -> (digits: V
     }
     proof { lemma_tail_zero(digits@); }
     digits
-}
-
-/// Build only the redundant native payload. Verified callers derive the
-/// mathematical value from the normalized limbs they pass alongside it.
-#[verifier::external_body]
-fn native_from_digits(negative: bool, digits: &Vec<u32>) -> BigInt {
-    let sign = if negative { num_bigint::Sign::Minus } else { num_bigint::Sign::Plus };
-    BigInt::from_slice(sign, digits.as_slice())
 }
 
 pub(crate) struct SignedLimbs {
@@ -1111,7 +1117,7 @@ pub(crate) fn compare_products(a: &SignedLimbs, b: &SignedLimbs, c: &SignedLimbs
 }
 
 struct BigIntData {
-    raw: (BigInt,),
+    raw: OnceLock<(BigInt,)>,
     magnitude: SignedLimbs,
 }
 
@@ -1182,9 +1188,8 @@ impl ExactInt {
         match limbs.try_to_i128() {
             Some(n) => ExactInt::Small(n),
             None => {
-                let raw = native_from_digits(limbs.negative, &limbs.digits);
                 ExactInt::Big(BigIntVal {
-                    inner: Arc::new(BigIntData { raw: (raw,), magnitude: limbs }),
+                    inner: Arc::new(BigIntData { raw: OnceLock::default(), magnitude: limbs }),
                 })
             },
         }
@@ -1812,6 +1817,21 @@ mod tests {
     fn assert_normalized_result(actual: ExactInt, expected: BigInt) {
         assert_eq!(actual.to_bigint(), expected);
         assert_eq!(matches!(actual, ExactInt::Small(_)), expected.to_i128().is_some());
+    }
+
+    #[test]
+    fn arithmetic_initializes_shared_native_integer_on_first_borrow() {
+        let ExactInt::Big(value) = ExactInt::from_i128(i128::MAX).add(&ExactInt::one()) else {
+            panic!("expected promotion to a big integer");
+        };
+        let other = value.clone();
+        assert!(value.inner.raw.get().is_none());
+        std::thread::scope(|scope| {
+            let from_other = scope.spawn(|| &other.0);
+            let from_value = &value.0;
+            assert_eq!(from_value, &(BigInt::from(1u8) << 127usize));
+            assert!(std::ptr::eq(from_value, from_other.join().unwrap()));
+        });
     }
 
     #[test]

@@ -343,14 +343,120 @@ private def compilePlan : MetaM Unit := do
       "        && lra_eval_tree(lra_query_eval_tree(plan.body_spec()), trace, i as int, core_lra_real_env(env), lo, hi)
 }")
 
+  LeanVerus.emit "compiler" "" "eval_plan" "exec" source.toString
+    ("pub fn eval_plan(plan: &CTRAPlan, trace: &IndexedTrace, anchor: usize, env: &[ExactRat]) -> (ans: bool)
+" ++
+      "    requires
+" ++
+      "        plan.wf(),
+" ++
+      "        trace.wf_spec(),
+" ++
+      "        anchor < trace.ts_spec().len(),
+" ++
+      "        trace.base_idx_spec() + trace.ts_spec().len() <= usize::MAX,
+" ++
+      "        env_rat_wf(env@),
+" ++
+      "        (env@.len() as nat) >= lra_query_min_env_spec(plan.body_spec()),
+" ++
+      "    ensures
+" ++
+      "        ans == eval_plan_spec(*plan, *trace, anchor, env@),")
+
+
+/-- The Lean compiler theorem gives semantics on successful compilation.
+    The Rust ABI also requires a well-formed output and identical free-variable
+    capacity. These representation obligations belong to the implementation. -/
+theorem compiledPlan_semantics {σ : RV.Vocabulary} {V : Type}
+    (f : CRV.CoreFormula σ V) (plan : CRV.CTRAPlan σ V)
+    (ok : CRV.compileLRA f = .ok plan)
+    (τ : CRV.RationalIndexedTrace σ) (i : Fin τ.len) (ν : V → ℚ) :
+    CRV.evalPlan plan τ i ν = true ↔ f.sat τ.toIndexedTrace i (fun v => (ν v : ℝ)) :=
+  CRV.compileLRA_sound f plan ok τ i ν
+
+/-- After validating the plan, trace, anchor and rational entries, the
+    finite environment may still be too short to represent the valuation.
+    None is the MalformedEnv branch of this interface. -/
+def checkedResult (need supplied : Nat) (answer : Bool) : Option Bool :=
+  if need ≤ supplied then some answer else none
+
+theorem checkedResult_cases (need supplied : Nat) (answer : Bool) :
+    (need ≤ supplied → checkedResult need supplied answer = some answer) ∧
+    (supplied < need → checkedResult need supplied answer = none) :=
+  ⟨fun h => ite_eq_left h, fun h => ite_eq_right (Nat.not_le.mpr h)⟩
+
+private def compileFallible : MetaM Unit := do
+  let src := ``checkedResult_cases
+  forallTelescope (← getConstInfo src).type fun xs body => do
+    unless xs.size == 3 do throwError "expected required length, supplied length and answer"
+    let branches ← appArgs body ``And 2
+    let mut arms := #[]
+    for branch in branches do
+      let .forallE _ condition eq _ := branch | throwError "expected conditional result"
+      let sides ← appArgs eq ``Eq 3
+      expected sides[1]! (mkApp3 (mkConst ``checkedResult) xs[0]! xs[1]! xs[2]!)
+      let (comparison, result) ← if condition.isAppOfArity ``LE.le 4 then do
+          expected condition (← mkAppM ``LE.le #[xs[0]!, xs[1]!])
+          expected sides[2]! (← mkAppM ``Option.some #[xs[2]!])
+          pure (">=", "Ok(eval_plan_spec(*plan, *trace, anchor, env@))")
+        else do
+          expected condition (← mkAppM ``LT.lt #[xs[1]!, xs[0]!])
+          expected sides[2]! (mkApp (mkConst ``Option.none [0]) (mkConst ``Bool))
+          pure ("<", "Err(NraEvalError::MalformedEnv)")
+      arms := arms.push (String.intercalate "\n" [
+        "        (plan.wf()",
+        "            && trace.wf_spec()",
+        "            && anchor < trace.ts_spec().len()",
+        "            && trace.base_idx_spec() + trace.ts_spec().len() <= usize::MAX",
+        "            && env_rat_wf(env@)",
+        "            && (env@.len() as nat) " ++ comparison ++ " lra_query_min_env_spec(plan.body_spec()))",
+        "            ==> res == " ++ result ++ ","])
+    unless arms.size == 2 && arms[0]! != arms[1]! do throwError "incomplete environment split"
+    LeanVerus.emit "compiler" "" "try_eval_plan" "exec" src.toString
+      (String.intercalate "\n" (["pub fn try_eval_plan(", "    plan: &CTRAPlan,",
+        "    trace: &IndexedTrace,", "    anchor: usize,", "    env: &[ExactRat],",
+        ") -> (res: Result<bool, NraEvalError>)", "    ensures"] ++ arms.toList))
+
+private def compileSuccess : MetaM Unit := do
+  let src := ``compiledPlan_semantics
+  forallTelescope (← getConstInfo src).type fun xs body => do
+    unless xs.size == 8 do throwError "unexpected compileLRA theorem binders"
+    let success ← appArgs (← inferType xs[4]!) ``Eq 3
+    expected success[1]! (← mkAppM ``CRV.compileLRA #[xs[2]!])
+    let output ← appArgs success[2]! ``Except.ok 3
+    expected output[2]! xs[3]!
+    let iffArgs ← appArgs body ``Iff 2
+    let lhs ← appArgs iffArgs[0]! ``Eq 3
+    expected lhs[1]! (← mkAppM ``CRV.evalPlan #[xs[3]!, xs[5]!, xs[6]!, xs[7]!])
+    expected lhs[2]! (mkConst ``Bool.true)
+    let rhs ← appArgs iffArgs[1]! ``CRV.CoreFormula.sat 6
+    expected rhs[5]! xs[2]!
+    LeanVerus.emit "compiler" "" "compile_lra" "exec" src.toString
+      (String.intercalate "\n" [
+        "pub fn compile_lra(f: &CoreFormula) -> (res: Result<CTRAPlan, CompileError>)",
+        "    ensures",
+        "        match res {",
+        "            Ok(plan) => plan.wf()",
+        "                && lra_query_min_env_spec(plan.body_spec()) == core_formula_min_env_spec(*f)",
+        "                && (forall|t: IndexedTrace, i: usize, env: Seq<ExactRat>|",
+        "                    t.wf_spec()",
+        "                        && i < t.ts_spec().len()",
+        "                        && env_rat_wf(env)",
+        "                        && (env.len() as nat) >= core_formula_min_env_spec(*f)",
+        "                    ==> #[trigger] eval_plan_spec(plan, t, i, env) == eval_lra_spec(*f, t, i, env)),",
+        "            Err(_) => true,",
+        "        },"])
 
 run_meta do
-  for source in [``rebaseIndex, ``rebasePrev, ``rebaseNext, ``CRV.CoreFormula.sat] do
+  for source in [``compiledPlan_semantics, ``checkedResult_cases, ``rebaseIndex, ``rebasePrev, ``rebaseNext, ``CRV.CoreFormula.sat] do
     for usedAxiom in ← collectAxioms source do
       unless #[``propext, ``Classical.choice, ``Quot.sound].contains usedAxiom do
         throwError "unexpected axiom {usedAxiom} in {source}"
   compileSemantic
   compileAuxiliary
   compilePlan
+  compileFallible
+  compileSuccess
 
 end LeanVerus.RealEval

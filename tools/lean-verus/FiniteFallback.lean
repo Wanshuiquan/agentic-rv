@@ -136,6 +136,28 @@ private def caseTable (phi : Expr) (src : Name) (translate : Expr → MetaM Stri
     return indent ++ "    NraFilterVerdict::" ++ rustName ++ " => " ++ lowered ++ ","
   return "match v {\n" ++ String.intercalate "\n" cases ++ "\n" ++ indent ++ "}"
 
+/-- OutwardIntervalOps is the abstract Lean backend. The checked Rust body
+    constructs its own enclosure and must establish the same soundness
+    relation for every well-formed representable grid. -/
+private def emitFilter : MetaM Unit := do
+  let source := ``filter_is_sound
+  forallTelescope (← getConstInfo source).type fun xs body => do
+    unless xs.size == 3 do throwError "expected filter backend, grid and formula"
+    let output := mkApp3 (mkConst ``filterBoolNRA) xs[0]! xs[1]! xs[2]!
+    unless body == mkApp2 (mkConst ``verdictSound) xs[2]! output do
+      throwError "unexpected interval filter soundness theorem {body}"
+    LeanVerus.emit "nra_interval_filter" "" "filter_bool_nra_software" "exec" source.toString
+      (String.intercalate "\n" [
+        "pub fn filter_bool_nra_software(",
+        "    phi: &BoolNRA,",
+        "    grid: &[(ExactRat, ExactRat)],",
+        ") -> (res: Result<NraFilterVerdict, NraEvalError>)",
+        "    ensures",
+        "        (bool_nra_wf_spec(*phi) && grid_intervals_wf_spec(grid@)) ==> match res {",
+        "            Ok(v) => filter_verdict_sound_spec(*phi, v),",
+        "            Err(_) => false,",
+        "        },"])
+
 private def emitSingle : MetaM Unit := do
   checkVariants
   let source := ``resolve_sound
@@ -214,6 +236,7 @@ run_meta do
     unless unexpected.isEmpty do
       throwError "unexpected axioms in {decl}: {unexpected}"
   emitSingle
+  emitFilter
   emitBatch
 
 end LeanVerus.FiniteFallback

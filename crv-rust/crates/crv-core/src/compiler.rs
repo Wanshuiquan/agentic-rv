@@ -49,28 +49,7 @@ impl_iter_ast! {
 
 impl ConstAffineExpr {
     pub fn all_rats_wf(&self) -> bool {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                ConstAffineExpr::Const(c) => {
-                    if !exact_rat_is_wf(c) {
-                        return false;
-                    }
-                }
-                ConstAffineExpr::Var(_) => {}
-                ConstAffineExpr::Add(a, b) | ConstAffineExpr::Sub(a, b) => {
-                    stack.push(b);
-                    stack.push(a);
-                }
-                ConstAffineExpr::Smul(c, a) => {
-                    if !exact_rat_is_wf(c) {
-                        return false;
-                    }
-                    stack.push(a);
-                }
-            }
-        }
-        true
+        affine_rats_wf_check(self)
     }
 
     fn add_s(a: Self, b: Self) -> Self {
@@ -2036,22 +2015,7 @@ impl ParametricMatrix {
     }
 
     pub fn all_rats_wf(&self) -> bool {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                ParametricMatrix::Atom(a) => {
-                    if !a.all_rats_wf() {
-                        return false;
-                    }
-                }
-                ParametricMatrix::Neg(p) => stack.push(p),
-                ParametricMatrix::Conj(p, q) | ParametricMatrix::Disj(p, q) => {
-                    stack.push(q);
-                    stack.push(p);
-                }
-            }
-        }
-        true
+        matrix_rats_wf_check(self)
     }
 
     pub(crate) fn min_env_len_at_u128(&self, depth: u128) -> usize {
@@ -2196,44 +2160,7 @@ pub fn instantiate_rel(
 
 impl QueryPlan {
     pub fn is_wf(&self) -> bool {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                QueryPlan::Atom(a) => {
-                    if !a.all_rats_wf() {
-                        return false;
-                    }
-                }
-                QueryPlan::Rel { args, .. } => {
-                    if !args.iter().all(ConstAffineExpr::all_rats_wf) {
-                        return false;
-                    }
-                }
-                QueryPlan::Tp(_) => {}
-                QueryPlan::Neg(p) | QueryPlan::Adom(p) | QueryPlan::Project(p) => stack.push(p),
-                QueryPlan::Conj(p, q) | QueryPlan::Disj(p, q) => {
-                    stack.push(q);
-                    stack.push(p);
-                }
-                QueryPlan::Prev(iv, p)
-                | QueryPlan::Once(iv, p)
-                | QueryPlan::Next(iv, p)
-                | QueryPlan::Eventually(iv, p) => {
-                    if !iv.is_well_formed() {
-                        return false;
-                    }
-                    stack.push(p);
-                }
-                QueryPlan::Since(iv, p, q) | QueryPlan::Until(iv, p, q) => {
-                    if !iv.is_well_formed() {
-                        return false;
-                    }
-                    stack.push(q);
-                    stack.push(p);
-                }
-            }
-        }
-        true
+        affine_query_wf_check(self)
     }
 
     pub fn instantiate(&self, trace: &IndexedTrace, i: usize) -> QFLinearFormula {
@@ -2561,43 +2488,7 @@ impl ExecutableQuery {
 
 impl ExecutableQuery {
     pub fn is_wf(&self) -> bool {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                ExecutableQuery::Affine(plan) => {
-                    if !plan.is_wf() {
-                        return false;
-                    }
-                }
-                ExecutableQuery::Parametric(matrix) => {
-                    if !matrix.all_rats_wf() {
-                        return false;
-                    }
-                }
-                ExecutableQuery::Neg(p) | ExecutableQuery::Adom(p) => stack.push(p),
-                ExecutableQuery::Conj(p, q) | ExecutableQuery::Disj(p, q) => {
-                    stack.push(q);
-                    stack.push(p);
-                }
-                ExecutableQuery::Prev(iv, p)
-                | ExecutableQuery::Once(iv, p)
-                | ExecutableQuery::Next(iv, p)
-                | ExecutableQuery::Eventually(iv, p) => {
-                    if !iv.is_well_formed() {
-                        return false;
-                    }
-                    stack.push(p);
-                }
-                ExecutableQuery::Since(iv, p, q) | ExecutableQuery::Until(iv, p, q) => {
-                    if !iv.is_well_formed() {
-                        return false;
-                    }
-                    stack.push(q);
-                    stack.push(p);
-                }
-            }
-        }
-        true
+        lra_query_is_wf(self)
     }
 }
 
@@ -2619,12 +2510,442 @@ pub open spec fn lra_query_wf_spec(q: ExecutableQuery) -> bool {
     lra_eval_tree_wf(lra_query_eval_tree(q))
 }
 
-#[verifier::external_body]
+spec fn affine_rats_wf_size(node: ConstAffineExpr) -> nat
+    decreases node,
+{
+    match node {
+        ConstAffineExpr::Add(p, q)
+        | ConstAffineExpr::Sub(p, q) => 1 + affine_rats_wf_size(*p) + affine_rats_wf_size(*q),
+        ConstAffineExpr::Smul(_, p) => 1 + affine_rats_wf_size(*p),
+        _ => 1,
+    }
+}
+
+spec fn affine_rats_wf_work_size(work: Seq<&ConstAffineExpr>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { affine_rats_wf_work_size(work.drop_last()) + affine_rats_wf_size(*work.last()) }
+}
+
+spec fn affine_rats_wf_pending(work: Seq<&ConstAffineExpr>) -> bool
+    decreases work.len(),
+{
+    if work.len() == 0 { true }
+    else { affine_rats_wf_pending(work.drop_last()) && lra_poly_wf(lra_affine_poly_view(*work.last())) }
+}
+
+proof fn lemma_affine_rats_wf_push(work: Seq<&ConstAffineExpr>, node: &ConstAffineExpr)
+    ensures
+        affine_rats_wf_pending(work.push(node)) == (affine_rats_wf_pending(work) && lra_poly_wf(lra_affine_poly_view(*node))),
+        affine_rats_wf_work_size(work.push(node)) == affine_rats_wf_work_size(work) + affine_rats_wf_size(*node),
+{
+    assert(work.push(node).drop_last() =~= work);
+    assert(work.push(node).last() == node);
+}
+
+fn affine_rats_wf_check(root: &ConstAffineExpr) -> (b: bool)
+    ensures
+        b == lra_poly_wf(lra_affine_poly_view(*root)),
+{
+    let mut work: Vec<&ConstAffineExpr> = Vec::new();
+    work.push(root);
+    proof { lemma_affine_rats_wf_push(Seq::empty(), root); }
+    while work.len() > 0
+        invariant affine_rats_wf_pending(work@) == lra_poly_wf(lra_affine_poly_view(*root)),
+        decreases affine_rats_wf_work_size(work@),
+    {
+        let ghost before = work@;
+        let node = work.pop().unwrap();
+        let ghost remaining = work@;
+        proof {
+            assert(before =~= remaining.push(node));
+            lemma_affine_rats_wf_push(remaining, node);
+        }
+        match node {
+            ConstAffineExpr::Const(c) => {
+                if !exact_rat_is_wf(c) { return false; }
+            }
+            ConstAffineExpr::Var(_) => {}
+            ConstAffineExpr::Add(p, q)
+            | ConstAffineExpr::Sub(p, q) => {
+                let p = &**p;
+                let q = &**q;
+                work.push(q);
+                work.push(p);
+                proof {
+                    lemma_affine_rats_wf_push(remaining, q);
+                    lemma_affine_rats_wf_push(remaining.push(q), p);
+                }
+            }
+            ConstAffineExpr::Smul(c, p) => {
+                proof {
+                    reveal_with_fuel(lra_poly_wf, 2);
+                    assert(lra_poly_wf(lra_affine_poly_view(*node)) ==
+                        (c.wf() && lra_poly_wf(lra_affine_poly_view(**p))));
+                }
+                if !exact_rat_is_wf(c) { return false; }
+                let p = &**p;
+                work.push(p);
+                proof { lemma_affine_rats_wf_push(remaining, p); }
+            }
+        }
+    }
+    true
+}
+
+spec fn matrix_rats_wf_size(node: ParametricMatrix) -> nat
+    decreases node,
+{
+    match node {
+        ParametricMatrix::Neg(p) => 1 + matrix_rats_wf_size(*p),
+        ParametricMatrix::Conj(p, q)
+        | ParametricMatrix::Disj(p, q) => 1 + matrix_rats_wf_size(*p) + matrix_rats_wf_size(*q),
+        _ => 1,
+    }
+}
+
+spec fn matrix_rats_wf_work_size(work: Seq<&ParametricMatrix>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { matrix_rats_wf_work_size(work.drop_last()) + matrix_rats_wf_size(*work.last()) }
+}
+
+spec fn matrix_rats_wf_pending(work: Seq<&ParametricMatrix>) -> bool
+    decreases work.len(),
+{
+    if work.len() == 0 { true }
+    else { matrix_rats_wf_pending(work.drop_last()) && lra_matrix_wf(*work.last()) }
+}
+
+proof fn lemma_matrix_rats_wf_push(work: Seq<&ParametricMatrix>, node: &ParametricMatrix)
+    ensures
+        matrix_rats_wf_pending(work.push(node)) == (matrix_rats_wf_pending(work) && lra_matrix_wf(*node)),
+        matrix_rats_wf_work_size(work.push(node)) == matrix_rats_wf_work_size(work) + matrix_rats_wf_size(*node),
+{
+    assert(work.push(node).drop_last() =~= work);
+    assert(work.push(node).last() == node);
+}
+
+fn matrix_rats_wf_check(root: &ParametricMatrix) -> (b: bool)
+    ensures
+        b == lra_matrix_wf(*root),
+{
+    let mut work: Vec<&ParametricMatrix> = Vec::new();
+    work.push(root);
+    proof { lemma_matrix_rats_wf_push(Seq::empty(), root); }
+    while work.len() > 0
+        invariant matrix_rats_wf_pending(work@) == lra_matrix_wf(*root),
+        decreases matrix_rats_wf_work_size(work@),
+    {
+        let ghost before = work@;
+        let node = work.pop().unwrap();
+        let ghost remaining = work@;
+        proof {
+            assert(before =~= remaining.push(node));
+            lemma_matrix_rats_wf_push(remaining, node);
+        }
+        match node {
+            ParametricMatrix::Atom(a) => {
+                if let Some(p) = &a.slope {
+                    if !p.all_rats_wf() { return false; }
+                }
+                if !a.bound.all_rats_wf() { return false; }
+            }
+            ParametricMatrix::Neg(p) => {
+                let p = &**p;
+                work.push(p);
+                proof { lemma_matrix_rats_wf_push(remaining, p); }
+            }
+            ParametricMatrix::Conj(p, q)
+            | ParametricMatrix::Disj(p, q) => {
+                let p = &**p;
+                let q = &**q;
+                work.push(q);
+                work.push(p);
+                proof {
+                    lemma_matrix_rats_wf_push(remaining, q);
+                    lemma_matrix_rats_wf_push(remaining.push(q), p);
+                }
+            }
+        }
+    }
+    true
+}
+
+spec fn affine_query_wf(q: QueryPlan) -> bool {
+    lra_eval_tree_wf(lra_affine_eval_tree(q))
+}
+
+proof fn lemma_affine_relation_wf_at(rel: Seq<char>, args: Seq<LraPoly>, k: int)
+    requires
+        lra_eval_tree_wf(LraEvalTree::Rel(rel, args)),
+        0 <= k < args.len(),
+    ensures
+        lra_poly_wf(args[k]),
+{
+    assert(lra_rel_args_wf(args));
+    assert(lra_poly_wf(args[k]));
+}
+
+fn affine_args_rats_wf(args: &[ConstAffineExpr]) -> (b: bool)
+    ensures
+        b == (forall|k: int| 0 <= k < args@.len() ==> #[trigger] lra_poly_wf(lra_affine_poly_view(args@[k]))),
+{
+    let mut k = 0usize;
+    while k < args.len()
+        invariant
+            k <= args@.len(),
+            forall|i: int| 0 <= i < k ==> #[trigger] lra_poly_wf(lra_affine_poly_view(args@[i])),
+        decreases args@.len() - k,
+    {
+        if !affine_rats_wf_check(&args[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+spec fn affine_query_wf_size(node: QueryPlan) -> nat
+    decreases node,
+{
+    match node {
+        QueryPlan::Neg(p)
+        | QueryPlan::Adom(p)
+        | QueryPlan::Project(p) | QueryPlan::Prev(_, p)
+        | QueryPlan::Once(_, p)
+        | QueryPlan::Next(_, p)
+        | QueryPlan::Eventually(_, p) => 1 + affine_query_wf_size(*p),
+        QueryPlan::Conj(p, q)
+        | QueryPlan::Disj(p, q) | QueryPlan::Since(_, p, q)
+        | QueryPlan::Until(_, p, q) => 1 + affine_query_wf_size(*p) + affine_query_wf_size(*q),
+        _ => 1,
+    }
+}
+
+spec fn affine_query_wf_work_size(work: Seq<&QueryPlan>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { affine_query_wf_work_size(work.drop_last()) + affine_query_wf_size(*work.last()) }
+}
+
+spec fn affine_query_wf_pending(work: Seq<&QueryPlan>) -> bool
+    decreases work.len(),
+{
+    if work.len() == 0 { true }
+    else { affine_query_wf_pending(work.drop_last()) && affine_query_wf(*work.last()) }
+}
+
+proof fn lemma_affine_query_wf_push(work: Seq<&QueryPlan>, node: &QueryPlan)
+    ensures
+        affine_query_wf_pending(work.push(node)) == (affine_query_wf_pending(work) && affine_query_wf(*node)),
+        affine_query_wf_work_size(work.push(node)) == affine_query_wf_work_size(work) + affine_query_wf_size(*node),
+{
+    assert(work.push(node).drop_last() =~= work);
+    assert(work.push(node).last() == node);
+}
+
+fn affine_query_wf_check(root: &QueryPlan) -> (b: bool)
+    ensures
+        b == affine_query_wf(*root),
+{
+    let mut work: Vec<&QueryPlan> = Vec::new();
+    work.push(root);
+    proof { lemma_affine_query_wf_push(Seq::empty(), root); }
+    while work.len() > 0
+        invariant affine_query_wf_pending(work@) == affine_query_wf(*root),
+        decreases affine_query_wf_work_size(work@),
+    {
+        let ghost before = work@;
+        let node = work.pop().unwrap();
+        let ghost remaining = work@;
+        proof {
+            assert(before =~= remaining.push(node));
+            lemma_affine_query_wf_push(remaining, node);
+        }
+        match node {
+            QueryPlan::Atom(a) => {
+                if !affine_rats_wf_check(&a.lhs) || !affine_rats_wf_check(&a.rhs) { return false; }
+            }
+            QueryPlan::Rel { rel: _rel, args } => {
+                let good = affine_args_rats_wf(args.as_slice());
+                proof {
+                    let mapped = Seq::new(args@.len(), |k: int| lra_affine_poly_view(args@[k]));
+                    assert(mapped.len() == args@.len());
+                    assert(lra_affine_eval_tree(*node) == LraEvalTree::Rel(_rel@, mapped));
+                    assert(affine_query_wf(*node) == lra_eval_tree_wf(lra_affine_eval_tree(*node)));
+                    if good {
+                        assert forall|k: int| 0 <= k < mapped.len()
+                            implies #[trigger] lra_poly_wf(mapped[k]) by {
+                            assert(mapped[k] == lra_affine_poly_view(args@[k]));
+                        }
+                        assert(lra_eval_tree_wf(LraEvalTree::Rel(_rel@, mapped)));
+                    } else {
+                        let k = choose|k: int| 0 <= k < args@.len()
+                            && !#[trigger] lra_poly_wf(lra_affine_poly_view(args@[k]));
+                        assert(mapped[k] == lra_affine_poly_view(args@[k]));
+                        assert(!lra_poly_wf(mapped[k]));
+                        if lra_eval_tree_wf(LraEvalTree::Rel(_rel@, mapped)) {
+                            lemma_affine_relation_wf_at(_rel@, mapped, k);
+                            assert(false);
+                        }
+                    }
+                }
+                if !good { return false; }
+            }
+            QueryPlan::Tp(_) => {}
+            QueryPlan::Neg(p)
+            | QueryPlan::Adom(p)
+            | QueryPlan::Project(p) => {
+                let p = &**p;
+                work.push(p);
+                proof { lemma_affine_query_wf_push(remaining, p); }
+            }
+            QueryPlan::Conj(p, q)
+            | QueryPlan::Disj(p, q) => {
+                let p = &**p;
+                let q = &**q;
+                work.push(q);
+                work.push(p);
+                proof {
+                    lemma_affine_query_wf_push(remaining, q);
+                    lemma_affine_query_wf_push(remaining.push(q), p);
+                }
+            }
+            QueryPlan::Prev(iv, p)
+            | QueryPlan::Once(iv, p)
+            | QueryPlan::Next(iv, p)
+            | QueryPlan::Eventually(iv, p) => {
+                if !iv.is_well_formed() { return false; }
+                let p = &**p;
+                work.push(p);
+                proof { lemma_affine_query_wf_push(remaining, p); }
+            }
+            QueryPlan::Since(iv, p, q)
+            | QueryPlan::Until(iv, p, q) => {
+                if !iv.is_well_formed() { return false; }
+                let p = &**p;
+                let q = &**q;
+                work.push(q);
+                work.push(p);
+                proof {
+                    lemma_affine_query_wf_push(remaining, q);
+                    lemma_affine_query_wf_push(remaining.push(q), p);
+                }
+            }
+        }
+    }
+    true
+}
+
+spec fn lra_query_wf_size(node: ExecutableQuery) -> nat
+    decreases node,
+{
+    match node {
+        ExecutableQuery::Neg(p)
+        | ExecutableQuery::Adom(p) | ExecutableQuery::Prev(_, p)
+        | ExecutableQuery::Once(_, p)
+        | ExecutableQuery::Next(_, p)
+        | ExecutableQuery::Eventually(_, p) => 1 + lra_query_wf_size(*p),
+        ExecutableQuery::Conj(p, q)
+        | ExecutableQuery::Disj(p, q) | ExecutableQuery::Since(_, p, q)
+        | ExecutableQuery::Until(_, p, q) => 1 + lra_query_wf_size(*p) + lra_query_wf_size(*q),
+        _ => 1,
+    }
+}
+
+spec fn lra_query_wf_work_size(work: Seq<&ExecutableQuery>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { lra_query_wf_work_size(work.drop_last()) + lra_query_wf_size(*work.last()) }
+}
+
+spec fn lra_query_wf_pending(work: Seq<&ExecutableQuery>) -> bool
+    decreases work.len(),
+{
+    if work.len() == 0 { true }
+    else { lra_query_wf_pending(work.drop_last()) && lra_query_wf_spec(*work.last()) }
+}
+
+proof fn lemma_lra_query_wf_push(work: Seq<&ExecutableQuery>, node: &ExecutableQuery)
+    ensures
+        lra_query_wf_pending(work.push(node)) == (lra_query_wf_pending(work) && lra_query_wf_spec(*node)),
+        lra_query_wf_work_size(work.push(node)) == lra_query_wf_work_size(work) + lra_query_wf_size(*node),
+{
+    assert(work.push(node).drop_last() =~= work);
+    assert(work.push(node).last() == node);
+}
+
 pub fn lra_query_is_wf(q: &ExecutableQuery) -> (b: bool)
     ensures
         b == lra_query_wf_spec(*q),
 {
-    q.is_wf()
+    let mut work: Vec<&ExecutableQuery> = Vec::new();
+    work.push(q);
+    proof { lemma_lra_query_wf_push(Seq::empty(), q); }
+    while work.len() > 0
+        invariant lra_query_wf_pending(work@) == lra_query_wf_spec(*q),
+        decreases lra_query_wf_work_size(work@),
+    {
+        let ghost before = work@;
+        let node = work.pop().unwrap();
+        let ghost remaining = work@;
+        proof {
+            assert(before =~= remaining.push(node));
+            lemma_lra_query_wf_push(remaining, node);
+        }
+        match node {
+            ExecutableQuery::Affine(plan) => {
+                if !affine_query_wf_check(plan) { return false; }
+            }
+            ExecutableQuery::Parametric(matrix) => {
+                if !matrix_rats_wf_check(matrix) { return false; }
+            }
+            ExecutableQuery::Neg(p)
+            | ExecutableQuery::Adom(p) => {
+                let p = &**p;
+                work.push(p);
+                proof { lemma_lra_query_wf_push(remaining, p); }
+            }
+            ExecutableQuery::Conj(p, q)
+            | ExecutableQuery::Disj(p, q) => {
+                let p = &**p;
+                let q = &**q;
+                work.push(q);
+                work.push(p);
+                proof {
+                    lemma_lra_query_wf_push(remaining, q);
+                    lemma_lra_query_wf_push(remaining.push(q), p);
+                }
+            }
+            ExecutableQuery::Prev(iv, p)
+            | ExecutableQuery::Once(iv, p)
+            | ExecutableQuery::Next(iv, p)
+            | ExecutableQuery::Eventually(iv, p) => {
+                if !iv.is_well_formed() { return false; }
+                let p = &**p;
+                work.push(p);
+                proof { lemma_lra_query_wf_push(remaining, p); }
+            }
+            ExecutableQuery::Since(iv, p, q)
+            | ExecutableQuery::Until(iv, p, q) => {
+                if !iv.is_well_formed() { return false; }
+                let p = &**p;
+                let q = &**q;
+                work.push(q);
+                work.push(p);
+                proof {
+                    lemma_lra_query_wf_push(remaining, q);
+                    lemma_lra_query_wf_push(remaining.push(q), p);
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Error returned by fallible LRA/NRA formula/plan evaluation when either the input trace
@@ -2885,12 +3206,16 @@ pub open spec fn lra_matrix_wf(m: ParametricMatrix) -> bool
     }
 }
 
+pub open spec fn lra_rel_args_wf(args: Seq<LraPoly>) -> bool {
+    forall|k: int| 0 <= k < args.len() ==> lra_poly_wf(#[trigger] args[k])
+}
+
 pub open spec fn lra_eval_tree_wf(f: LraEvalTree) -> bool
     decreases f,
 {
     match f {
         LraEvalTree::Atom(_, l, r) => lra_poly_wf(l) && lra_poly_wf(r),
-        LraEvalTree::Rel(_, args) => forall|k: int| 0 <= k < args.len() ==> #[trigger] lra_poly_wf(args[k]),
+        LraEvalTree::Rel(_, args) => lra_rel_args_wf(args),
         LraEvalTree::Tp(_) => true,
         LraEvalTree::Matrix(m) => lra_matrix_wf(m),
         LraEvalTree::Unary(op, p) => lra_eval_tree_wf(*p) && match op {
@@ -3027,7 +3352,6 @@ pub fn compile_lra(f: &CoreFormula) -> (res: Result<CTRAPlan, CompileError>)
 
 /// Evaluate a certified CTRA plan on the horizon-local slice `[t_i - past, t_i + future]`
 /// (`CRV.evalPlan`, `CRV.compileLRA_sound`, `CRV.horizon_locality`).
-#[verifier::external_body]
 pub fn eval_plan(plan: &CTRAPlan, trace: &IndexedTrace, anchor: usize, env: &[ExactRat]) -> (ans: bool)
     requires
         plan.wf(),
@@ -3039,7 +3363,8 @@ pub fn eval_plan(plan: &CTRAPlan, trace: &IndexedTrace, anchor: usize, env: &[Ex
     ensures
         ans == eval_plan_spec(*plan, *trace, anchor, env@),
 {
-    eval_plan_impl(plan, trace, anchor, env)
+    try_eval_plan(plan, trace, anchor, env)
+        .expect("eval_plan precondition violated: trace, env, and plan must be well-formed with anchor < ts.len()")
 }
 
 /// Fallible checked entry point for evaluating a [`CTRAPlan`] without panicking on malformed
@@ -3892,11 +4217,6 @@ fn try_eval_plan_impl(
     }
     let (window, local_idx) = trace.slice_trace(anchor, &plan.past, &plan.future);
     eval_program(&plan.body, &window, local_idx, env)
-}
-
-fn eval_plan_impl(plan: &CTRAPlan, trace: &IndexedTrace, anchor: usize, env: &[ExactRat]) -> bool {
-    try_eval_plan_impl(plan, trace, anchor, env)
-        .expect("eval_plan precondition violated: trace, env, and plan must be well-formed with anchor < ts.len()")
 }
 
 /// Evaluate a certified [`CTRAPlan`] at every anchor `0..trace.ts.len()` in one pass,

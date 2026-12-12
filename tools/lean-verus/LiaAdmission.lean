@@ -31,6 +31,18 @@ theorem accepts_mono {σ : RV.Vocabulary}
     accepts a c q → accepts b d q := by
   induction q <;> simp only [accepts] <;> first | apply ha | apply hc | tauto
 
+def admissionResult {σ : RV.Vocabulary}
+    (affine : ∀ {V : Type}, LiaQueryPlan σ V → Prop)
+    (matrix : ∀ {V : Type}, ParametricLiaMatrix V → Prop)
+    {V : Type} (q : LiaExecutableQuery σ V) (answer : Bool) : Prop :=
+  answer = true ↔ accepts affine matrix q
+
+def matrixAdmissionResult {σ : RV.Vocabulary}
+    (affine : ∀ {V : Type}, LiaQueryPlan σ V → Prop)
+    (matrix : ∀ {V : Type}, ParametricLiaMatrix V → Prop)
+    {V : Type} (m : ParametricLiaMatrix V) (answer : Bool) : Prop :=
+  admissionResult affine matrix (.parametric m) answer
+
 private partial def render (affine matrix : Expr) (fields : List (Expr × String))
     (raw : Expr) : MetaM String := do
   let e := raw.consumeMData
@@ -81,5 +93,33 @@ run_meta do
   let code := "pub closed spec fn lia_query_wf_spec(q: LiaExecutableQuery) -> bool\n" ++
     "    decreases q,\n{\n    match q {\n" ++ String.intercalate "\n" (branches.map Prod.snd) ++ "\n    }\n}"
   LeanVerus.emit "lia_compiler" "" "lia_query_wf_spec" "spec" (``accepts).toString code
+  let .defnInfo result ← getConstInfo ``admissionResult
+    | throwError "expected the admission result definition"
+  lambdaTelescope result.value fun xs rhs => do
+    unless xs.size == 6 && rhs.isAppOfArity ``Iff 2 do
+      throwError "unexpected admission result: {rhs}"
+    let aa := rhs.getAppArgs
+    let eq ← mkEq xs[5]! (mkConst ``Bool.true)
+    let declaration := mkAppN (mkConst ``accepts) (xs.extract 0 5)
+    unless (← isDefEq aa[0]! eq) && aa[1]!.isAppOfArity ``accepts 5 &&
+        (← isDefEq aa[1]! declaration) do
+      throwError "admission result must reflect the checked recursive predicate: {rhs}"
+    -- The ABI is read-only. The abstract affine and matrix policies retain their
+    -- existing trust boundary and are not represented as checked implementations.
+    LeanVerus.emit "lia_compiler" "" "lia_query_is_wf" "exec" result.name.toString
+      "pub fn lia_query_is_wf(q: &LiaExecutableQuery) -> (b: bool)\n    ensures\n        b == lia_query_wf_spec(*q),"
+
+  let .defnInfo matrixResult ← getConstInfo ``matrixAdmissionResult
+    | throwError "expected the matrix admission result"
+  lambdaTelescope matrixResult.value fun xs rhs => do
+    unless xs.size == 6 do throwError "unexpected matrix admission parameters"
+    let query := mkAppN (mkConst ``LiaExecutableQuery.parametric) #[xs[0]!, xs[3]!, xs[4]!]
+    let expected := mkAppN (mkConst ``admissionResult) ((xs.extract 0 4).push query |>.push xs[5]!)
+    unless ← isDefEq rhs expected do
+      throwError "matrix admission must specialize the query predicate: {rhs}"
+    LeanVerus.emit "lia_compiler" "ParametricLiaMatrix" "is_wf" "exec" matrixResult.name.toString
+      ("pub fn is_wf(&self) -> (ok: bool)\n    ensures\n" ++
+       "        ok == lia_query_wf_spec(LiaExecutableQuery::Parametric(*self)),")
+
 
 end LeanVerus.LiaAdmission

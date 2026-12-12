@@ -237,6 +237,14 @@ private def emitDecision : MetaM Unit := do
   LeanVerus.emit "nra_rqc" "" "nra_decide_1_spec" "spec" src.toString
     "pub open spec fn nra_decide_1_spec(phi: BoolNRA) -> bool {\n    exists|z: real| bool_nra_eval_spec(phi, z)\n}"
 
+  -- The complete decision is total in Lean. On the Rust side only a
+  -- well-formed input represents a BoolNRA over rational coefficients.
+  LeanVerus.emit "nra_rqc" "" "nra_decide_1" "exec" src.toString
+    (String.intercalate "\n" [
+      "pub fn nra_decide_1(phi: &BoolNRA) -> (res: Result<bool, NraEvalError>)",
+      "    ensures",
+      "        bool_nra_wf_spec(*phi) ==> res == Ok(nra_decide_1_spec(*phi)),"])
+
 private def emitWfContracts : IO Unit := do
   let ensures := "\n    ensures\n        b == bool_nra_wf_spec("
   LeanVerus.emit "nra_rqc" "BoolNRA" "is_wf" "exec" (``CRV.BoolNRA.polysOf).toString
@@ -244,9 +252,102 @@ private def emitWfContracts : IO Unit := do
   LeanVerus.emit "nra_rqc" "" "bool_nra_is_wf" "exec" (``CRV.BoolNRA.polysOf).toString
     ("pub fn bool_nra_is_wf(phi: &BoolNRA) -> (b: bool)" ++ ensures ++ "*phi),")
 
+/-- Nonpositive denominators are rejected before interpreting Rust inputs
+    as rationals. Preserve the first invalid payload for diagnostic use. -/
+def firstInvalid {α : Type} (wf : α → Bool) : List α → Option α
+  | [] => none
+  | x :: xs => if wf x then firstInvalid wf xs else some x
+
+theorem firstInvalid_spec {α : Type} (wf : α → Bool) (xs : List α) :
+    match firstInvalid wf xs with
+    | none => ∀ x ∈ xs, wf x = true
+    | some x => wf x = false ∧ ∃ before after, xs = before ++ x :: after ∧ ∀ y ∈ before, wf y = true := by
+  induction xs with
+  | nil => simp [firstInvalid]
+  | cons a xs ih =>
+    cases h : wf a with
+    | false =>
+      simp only [firstInvalid, h, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨trivial, [], xs, rfl, by simp⟩
+    | true =>
+      simp only [firstInvalid, h, ↓reduceIte]
+      cases he : firstInvalid wf xs with
+      | none =>
+        rw [he] at ih
+        simp [h]
+        exact ih
+      | some x =>
+        rw [he] at ih
+        obtain ⟨hw, before, after, hx, hp⟩ := ih
+        exact ⟨hw, a :: before, after, by rw [hx]; rfl, by simp [h]; exact hp⟩
+
+theorem sample_bound (p : UniPolyQ) :
+    (1 : ℝ) ≤ (cauchyBoundPolyQ p : ℝ) ∧
+    ∀ x : ℝ, x ≥ (cauchyBoundPolyQ p : ℝ) ∨ x ≤ -(cauchyBoundPolyQ p : ℝ) →
+      tailModel p (decide (x > 0)) = Sign3.ofReal (evalPolyR x p) := by
+  have hb : (1 : ℝ) ≤ (cauchyBoundPolyQ p : ℝ) := by exact_mod_cast cauchyBoundPolyQ_ge_one p
+  refine ⟨hb, fun x hx => ?_⟩
+  rw [tailModel_eq]
+  rcases hx with hp | hn
+  · have h : x > 0 := by linarith
+    simpa [h] using (tailPosSignQ_sound p hp).symm
+  · have h : ¬ x > 0 := by linarith
+    simpa [h] using (tailNegSignQ_sound p hn).symm
+
+-- Both evaluation contracts specialize the real argument to an exact rational.
+-- emitHorner and emitFormula .eval have inspected the defining equations.
+private def emitSamples : MetaM Unit := do
+  let emitPoly := fun (name : String) (src : Name) (lines : List String) =>
+    LeanVerus.emit "nra_interval_filter" "UniPolyRat" name "exec" src.toString
+      (String.intercalate "\n" lines)
+  let valid := "(forall|i: int| 0 <= i < self.coeffs@.len() ==> (#[trigger] self.coeffs@[i]).wf())"
+  LeanVerus.emit "nra_rqc" "UniPolyRat" "is_wf" "exec" (``firstInvalid_spec).toString
+    ("pub fn is_wf(&self) -> (valid: bool)\n    ensures\n        valid == " ++ valid ++ ",")
+  LeanVerus.emit "nra_rqc" "UniPolyRat" "first_malformed_coeff" "exec" (``firstInvalid_spec).toString
+    (String.intercalate "\n" [
+      "pub fn first_malformed_coeff(&self) -> (bad: Option<ExactRat>)",
+      "    ensures",
+      "        match bad {",
+      "            None => forall|i: int| 0 <= i < self.coeffs@.len() ==> (#[trigger] self.coeffs@[i]).wf(),",
+      "            Some(c) => !c.wf() && exists|j: int| 0 <= j < self.coeffs@.len()",
+      "                && (#[trigger] self.coeffs@[j]) == c",
+      "                && forall|i: int| 0 <= i < j ==> (#[trigger] self.coeffs@[i]).wf(),",
+      "        },"])
+  emitPoly "eval_rat" ``evalPolyR [
+    "pub fn eval_rat(&self, x: &ExactRat) -> (res: ExactRat)",
+    "    ensures",
+    "        " ++ valid,
+    "            ==> if x.wf() {",
+    "                res.wf() && lra_rat_value(res.view_rat())",
+    "                    == nra_eval_poly_spec(self.coeffs@, lra_rat_value(x.view_rat()))",
+    "            } else { res == *x },"]
+  emitPoly "cauchy_bound" ``sample_bound [
+    "pub fn cauchy_bound(&self) -> (b: ExactRat)",
+    "    ensures",
+    "        " ++ valid ++ " ==> {",
+    "            &&& b.wf()",
+    "            &&& lra_rat_value(b.view_rat()) >= 1real",
+    "            &&& forall|z: real| z >= lra_rat_value(b.view_rat()) || z <= -lra_rat_value(b.view_rat()) ==> {",
+    "                let v = #[trigger] nra_eval_poly_spec(self.coeffs@, z);",
+    "                nra_tail_sign_poly_spec(self.coeffs@, z > 0real) ==",
+    "                    if v < 0real { Sign3::Neg } else if v == 0real { Sign3::Zero } else { Sign3::Pos }",
+    "            }",
+    "        },"]
+  let truth := "bool_nra_eval_spec(*self, lra_rat_value(z.view_rat()))"
+  LeanVerus.emit "nra_interval_filter" "BoolNRA" "eval_rat_wf" "exec" (``CRV.BoolNRA.eval).toString
+    (String.intercalate "\n" [
+      "pub(crate) fn eval_rat_wf(&self, z: &ExactRat) -> (b: bool)",
+      "    requires", "        bool_nra_wf_spec(*self),", "        z.wf(),",
+      "    ensures", "        b == " ++ truth ++ ","])
+  LeanVerus.emit "nra_interval_filter" "BoolNRA" "eval_rat" "exec" (``CRV.BoolNRA.eval).toString
+    (String.intercalate "\n" [
+      "pub fn eval_rat(&self, z: &ExactRat) -> (res: Option<bool>)",
+      "    ensures", "        res == if bool_nra_wf_spec(*self) && z.wf() {",
+      "            Some(" ++ truth ++ ")", "        } else { None },"])
+
 run_meta do
   let allowed := [``propext, ``Classical.choice, ``Quot.sound]
-  for decl in [``nraDecide1_sound, ``holdsSign_iff, ``consTrim_model, ``tailModel_eq] do
+  for decl in [``firstInvalid_spec, ``sample_bound, ``nraDecide1_sound, ``holdsSign_iff, ``consTrim_model, ``tailModel_eq] do
     let unexpected := (← Lean.collectAxioms decl).filter fun axiomName => !allowed.contains axiomName
     unless unexpected.isEmpty do throwError "unexpected axioms in {decl}: {unexpected}"
   emitHorner
@@ -256,5 +357,6 @@ run_meta do
   emitFormula .wf
   emitWfContracts
   emitDecision
+  emitSamples
 
 end LeanVerus.NraPrimitives

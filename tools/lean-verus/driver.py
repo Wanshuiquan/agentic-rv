@@ -11,10 +11,10 @@ import sys
 import tempfile
 
 import binding
-from baseline import (EXTERNAL_562408C, EXTERNAL_8D7D766, ORIGINAL_EXTERNAL,
-                      ORIGINAL_OPAQUE, PRIVATE_EXEC)
+from baseline import (EXTERNAL_562408C, EXTERNAL_C3886FD, ORIGINAL_EXTERNAL,
+                      ORIGINAL_OPAQUE, PRIVATE_EXEC, TRUSTED_EXEC)
 from lean_build import HERE, build_imports
-from test_source import check_model_change, check_order_change, check_sort_change
+from test_source import check_fallible_change, check_model_change, check_order_change, check_sort_change
 
 ROOT = HERE.parents[1]
 SRC = ROOT / "crv-rust/crates/crv-core/src"
@@ -64,9 +64,21 @@ def migration(inventory, records, opaque=ORIGINAL_OPAQUE, external=ORIGINAL_EXTE
 
 def require_complete(inventory, records):
     missing = [k for k, d in inventory.items()
-               if category(d) in ("spec", "proof", "exec") and k not in records]
+               if category(d) in ("spec", "proof", "exec", "external") and k not in records]
     if missing:
         raise binding.BindingError("missing Lean generator for " + ", ".join(sorted(missing)))
+
+
+def require_trust_boundary(entries, records, trusted=TRUSTED_EXEC, original=ORIGINAL_EXTERNAL):
+    """Treat an external signature as a read-only contract, never as a verified body."""
+    actual = {k for k, d in entries.items() if category(d) == "external"}
+    if unexpected := actual - trusted:
+        raise binding.BindingError("unexpected external body: " + ", ".join(sorted(unexpected)))
+    for k in sorted(original | actual):
+        d = entries.get(k)
+        if (not d or d["private"] or d["bodyless"] or d["kind"] != "exec"
+                or category(d) not in ("exec", "external") or k not in records):
+            raise binding.BindingError(f"{k}: expected a public generated execution contract")
 
 
 def require_private_exec(entries, records):
@@ -116,7 +128,7 @@ def report(modules, all_entries, records):
         "未展开其他宏，不计测试及隐式可见的 trait 实现。私有函数单独统计。",
         "",
         "前三列只计有定义且非外部的 Verus 声明。exec 和 proof 生成签名与合约，保留原函数体。"
-        "external 为信任边界，生成签名不会证明其实现。uninterp 为无解释规格。"
+        "external 只读核对完整合约，函数体仍受信。uninterp 为无解释规格。"
         "Rust 列为 Verus 块外的函数。覆盖率不表示翻译已经证明保持语义。",
         "",
         "| 模块 | " + " | ".join(groups) + " |",
@@ -132,11 +144,15 @@ def report(modules, all_entries, records):
                  f"另有 {len(PRIVATE_EXEC)} 个显式登记的私有执行合约。"
                  "这些函数必须保留私有可见性并接受 Verus 检查。", "",
                  *trust_report(all_entries, records)])
-    recent = migration(all_entries, records, opaque=set(), external=EXTERNAL_8D7D766)
-    added = {k for k, d in all_entries.items() if category(d) == "external"} - EXTERNAL_8D7D766
-    rows.extend(["", f"与 `8d7d766` 的 {len(EXTERNAL_8D7D766)} 个外部函数相比，"
+    recent = migration(all_entries, records, opaque=set(), external=EXTERNAL_C3886FD)
+    added = {k for k, d in all_entries.items() if category(d) == "external"} - EXTERNAL_C3886FD
+    rows.extend(["", f"与 `c3886fd` 的 {len(EXTERNAL_C3886FD)} 个外部函数相比，"
                  f"{len(recent)} 个同名实现已有生成合约并纳入检查，新增 {len(added)} 个外部函数。"])
     rows.extend(f"- `{k}`" for k in sorted(recent))
+    removed = EXTERNAL_C3886FD - all_entries.keys()
+    if removed:
+        rows.extend(["", "已删除的外部函数（不计入已验证实现）"])
+        rows.extend(f"- `{k}`" for k in sorted(removed))
     verified = migration(inventory, records)
     rows.extend(["", "## 与 2fc1065 的对照", "",
                  f"原有 {len(ORIGINAL_OPAQUE)} 个公开无解释规格均保留同名定义并接入生成器。"
@@ -165,7 +181,7 @@ def report(modules, all_entries, records):
                  "| Rust 声明 | 类别 | Lean 来源 | 编译入口 | 2fc1065 |", "|---|---|---|---|---|"])
     for k, row in sorted(records.items()):
         emitter = row["emitter"]
-        prior = "uninterp" if k in ORIGINAL_OPAQUE else "external" if k in verified else ""
+        prior = "uninterp" if k in ORIGINAL_OPAQUE else "external" if k in ORIGINAL_EXTERNAL else ""
         kind = "private exec" if all_entries[k]["private"] else category(all_entries[k])
         rows.append(f"| `{k}` | {kind} | `{row['source']}` | [{emitter}]({emitter}) | {prior} |")
     return ("\n".join(rows) + "\n").encode()
@@ -264,6 +280,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=WORK) as stage:
         changes, entries = binding.plan(binary, SRC, Path(stage), records)
     require_private_exec(entries, records)
+    require_trust_boundary(entries, records)
     inventory = {k: d for k, d in entries.items() if not d["private"] or k in PRIVATE_EXEC}
     save_inventory(inventory, records)
     require_defined(inventory)
@@ -278,6 +295,7 @@ def main():
         check_model_change(records, WORK)
         check_order_change(records, WORK)
         check_sort_change(records, WORK)
+        check_fallible_change(records, WORK)
         subprocess.run(["cargo", "test", "--locked", "--manifest-path", INDEX], check=True)
         subprocess.run([sys.executable, "-B", HERE / "test_binding.py"], check=True)
     if args.action == "verify":

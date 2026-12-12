@@ -11,6 +11,7 @@ private inductive Operation where
   | horizon
   | body
   | horizonValue (name : String)
+  | constant (name : String)
 
 private structure Observed where
   source : Name
@@ -27,6 +28,7 @@ private def Observed.render (obs : Observed) (args : List String) : MetaM String
   | .body, [plan] => return "lra_affine_query_view(" ++ plan ++ ".body_spec())"
   | .horizonValue field, [plan] =>
     return "lra_rat_value(" ++ plan ++ "." ++ field ++ "_spec().view_rat())"
+  | .constant name, [] => return name
   | _, _ => throwError "invalid Rust view argument list for {obs.source}"
 
 /-- Mappings describe only how to observe the existing Rust representation.
@@ -56,7 +58,12 @@ private def observations : List Observed :=
    ⟨``CompileViews.body, 3, 1, .body⟩,
    ⟨``CompileViews.sepTp, 3, 1, .method "sep_tp_spec"⟩,
    ⟨``CompileViews.past, 3, 1, .horizonValue "past"⟩,
-   ⟨``CompileViews.future, 3, 1, .horizonValue "future"⟩]
+   ⟨``CompileViews.future, 3, 1, .horizonValue "future"⟩,
+   ⟨``BoundaryViews.shape, 2, 1, .call "lra_formula_view"⟩,
+   ⟨``BoundaryViews.noExR, 2, 1, .call "is_no_ex_r_spec"⟩,
+   ⟨``BoundaryViews.indicesFit, 2, 2, .call "lra_collapse_indices_fit"⟩,
+   ⟨``BoundaryViews.exactEnvLen, 2, 1, .call "core_formula_exact_env_spec"⟩,
+   ⟨``BoundaryViews.indexMax, 2, 0, .constant "usize::MAX"⟩]
 
 private def errors : List (Name × String) :=
   [(``RuntimeError.malformedTrace, "MalformedTrace"),
@@ -130,8 +137,8 @@ private partial def lower (env : Env) (raw : Expr) : MetaM String := do
     return ← forallTelescope e fun xs proposition => do
       unless xs.size == 3 && (← isDefEq (← inferType xs[0]!) traceTy) &&
           (← inferType xs[1]!).isConstOf ``Nat && (← isDefEq (← inferType xs[2]!) valueTy) &&
-          proposition.isAppOfArity ``evalSound 10 do
-        throwError "unsupported compiled-plan quantifier: {e}"
+          (proposition.isAppOfArity ``evalSound 10 || proposition.isAppOfArity ``collapseSound 11) do
+        throwError "unsupported runtime contract quantifier: {e}"
       let env ← env.bind xs[0]! "trace"
       let env ← env.bind xs[1]! "anchor"
       let env ← env.bind xs[2]! "env"
@@ -213,6 +220,16 @@ private partial def lower (env : Env) (raw : Expr) : MetaM String := do
       throwError "unexpected runtime evaluation policy: {e}"
     let fn := if f == ``evalError then "lra_philly_eval_error_spec" else "lra_philly_eval_sound_spec"
     return ppCall fn (← (args.extract 5 args.size).toList.mapM (lower env))
+  if e.isAppOfArity ``inputError 4 then
+    unless (args[1]!.fvarId?.map env.views.contains).getD false do
+      throwError "unexpected runtime compiler input policy: {e}"
+    return ppCall "lra_philly_input_error_spec" (← (args.extract 2 args.size).toList.mapM (lower env))
+  if e.isAppOfArity ``collapseSound 11 || e.isAppOfArity ``compiled 10 then
+    unless args[if f == ``compiled then 5 else 4]!.fvarId? == env.evalOps && env.evalOps.isSome do
+      throwError "unexpected runtime soundness policy: {e}"
+    let start := if f == ``compiled then 7 else 5
+    let fn := if f == ``compiled then "lra_philly_compiled_spec" else "lra_collapse_sound_spec"
+    return ppCall fn (← (args.extract start args.size).toList.mapM (lower env))
   throwError "unsupported runtime expression: {e}"
 
 private structure Slot where
@@ -273,11 +290,135 @@ private def emitSlot (slot : Slot) : MetaM Unit := do
     LeanVerus.emit "lra_rqc_philly" "" slot.target "spec" slot.source.toString
       ("pub open spec fn " ++ slot.target ++ slot.signature ++ " {\n" ++ indent code ++ "\n}")
 
+/-- Shared readers for the boundary observations. Interface signatures fix
+Rust argument storage. Branch conditions and observations come from Lean. -/
+private def viewInputs (xs : Array Expr) (views : List Nat) (bindings : List (Nat × String))
+    (evalOps : Option Nat := none) (quantified : Bool := false) : MetaM Env := do
+  let env : Env := {
+    views := ← views.mapM (fun i => localId xs[i]!)
+    evalOps := ← evalOps.mapM (fun i => localId xs[i]!)
+    quantifierTypes := if quantified then some (xs[2]!, xs[3]!) else none
+  }
+  bindings.foldlM (fun env (i, name) => env.bind xs[i]! name) env
+
+private def pairFields (body : Expr) : MetaM (Expr × Expr) := do
+  unless body.isAppOfArity ``Prod.mk 4 do throwError "expected boundary observation pair: {body}"
+  let args := body.getAppArgs
+  return (args[2]!, args[3]!)
+
+private def lowerNegated (env : Env) (body : Expr) : MetaM String := do
+  unless body.isAppOfArity ``Bool.not 1 do throwError "expected rejection guard: {body}"
+  return "!" ++ (← lower env body.appArg!)
+
+private def resultFn (name params result : String) : String :=
+  "pub fn " ++ name ++ "(\n" ++ params ++ "\n) -> (result: Result<" ++ result ++
+    ", LraPhillyRqcError>)\n    ensures\n"
+
+private def collapseParams : String := "    sep_tp: bool,\n    f: &CoreFormula,"
+
+private def readIndexFailure : MetaM String := do
+  let .defnInfo d ← getConstInfo ``indexFailure | throwError "missing index diagnostic model"
+  lambdaTelescope d.value fun xs body => do
+    unless xs.size == 5 do throwError "unexpected index diagnostic arity"
+    lowerNegated (← viewInputs xs [2] [(3, "sep_tp"), (4, "*f")]) body
+
+private def renderIndexError (condition : String) : String :=
+  "                Err(error) => matches!(error, LraPhillyRqcError::BinderIndexOverflow\n" ++
+  "                    | LraPhillyRqcError::BinderIndexUnderflow)\n" ++
+  "                    && " ++ condition ++ ",\n"
+
+private def emitCollapseContract : MetaM Unit := do
+  let n := ``CRV.rqcCollapseLraPhilly
+  forallTelescope (← getConstInfo n).type fun xs body => do
+    unless xs.size == 4 && (← inferType xs[0]!).isConstOf ``Bool &&
+      body.isAppOfArity ``CRV.CoreFormula 2 && (← isDefEq body (← inferType xs[3]!)) do
+      throwError "unexpected Lean collapse interface"
+  let .defnInfo guards ← getConstInfo ``collapseGuards | throwError "missing collapse guard model"
+  let (linear, tp) ← lambdaTelescope guards.value fun xs body => do
+    unless xs.size == 4 do throwError "unexpected collapse guard arity"
+    let env ← viewInputs xs [1] [(2, "sep_tp"), (3, "*f")]
+    let (a, b) ← pairFields body
+    unless b.isAppOfArity ``Bool.and 2 do throwError "unexpected bound Tp condition"
+    let args := b.getAppArgs
+    return (← lowerNegated env a, (← lowerNegated env args[0]!) ++ " && " ++ (← lowerNegated env args[1]!))
+  let .defnInfo success ← getConstInfo ``collapseSuccess | throwError "missing collapse success model"
+  let fields ← lambdaTelescope success.value fun xs body => do
+    unless xs.size == 12 && (conjuncts body).length == 5 do
+      throwError "unexpected collapse success obligations"
+    let env ← viewInputs xs [5, 6, 7, 8] [(9, "sep_tp"), (10, "*f"), (11, "collapsed")] (some 5) true
+    (conjuncts body).mapM (lower env)
+  let guard (condition kind : String) : String :=
+    "if " ++ condition ++ " {\n            result is Err && result->Err_0 == LraPhillyRqcError::" ++
+    kind ++ "\n        } else "
+  let ok := String.intercalate "\n" (fields.map fun field =>
+    indent (indent (indent (indent (indent ("&&& " ++ field))))))
+  let code := resultFn "rqc_collapse_lra_philly" collapseParams "CoreFormula" ++ "        " ++
+    guard linear "NonLinearExRTarget" ++ guard tp "BoundRealTpRequiresTimesInDomain" ++ "{\n" ++
+    "            match result {\n                Ok(collapsed) => {\n" ++ ok ++
+    "\n                },\n" ++ renderIndexError (← readIndexFailure) ++ "            }\n        },"
+  LeanVerus.emit "lra_rqc_philly" "" "rqc_collapse_lra_philly" "exec" n.toString code
+
+private def emitCompileContract : MetaM Unit := do
+  let n := ``CRV.compileLraPhillyRqc
+  forallTelescope (← getConstInfo n).type fun xs body => do
+    unless xs.size == 4 && (← inferType xs[0]!).isConstOf ``Bool &&
+      (← inferType xs[3]!).isAppOfArity ``CRV.CoreFormula 2 && body.isAppOfArity ``Except 2 &&
+      body.getAppArgs[0]!.isConstOf ``CRV.CompileError &&
+      body.getAppArgs[1]!.isAppOfArity ``CRV.LraPhillyPlan 2 do
+      throwError "unexpected Lean Philly compiler interface"
+  let .defnInfo observations ← getConstInfo ``compileObservations | throwError "missing compiler boundary model"
+  let (diagnostic, capacity, success, nonAffine) ← lambdaTelescope observations.value fun xs body => do
+    unless xs.size == 12 do throwError "unexpected compiler boundary arity"
+    let env ← viewInputs xs [5, 6, 7, 8] [(9, "sep_tp"), (10, "*f"), (11, "plan")] (some 5)
+    let (diagnostic, rest) ← pairFields body
+    let (capacity, rest) ← pairFields rest
+    let (success, nonAffine) ← pairFields rest
+    unless capacity.isAppOfArity ``LT.lt 4 do throwError "unexpected machine width comparison"
+    let cmp := capacity.getAppArgs
+    unless isNatComparator cmp[0]! cmp[1]! true do throwError "expected a natural index bound"
+    return (← lower env diagnostic, (← lower env cmp[3]!) ++ " > " ++ (← lower env cmp[2]!),
+      ← lower env success, ← lower env nonAffine)
+  let code := resultFn "compile_lra_philly_rqc" collapseParams "LraPhillyCollapsedPlan" ++
+    "        match " ++ diagnostic ++ " {\n" ++
+    "            Some(error) => result == Err(error),\n" ++
+    "            None if " ++ capacity ++ " =>\n" ++
+    "                result == Err(LraPhillyRqcError::BinderIndexOverflow),\n" ++
+    "            None => match result {\n" ++
+    "                Ok(plan) => " ++ success ++ ",\n" ++
+    "                Err(LraPhillyRqcError::Compile(CompileError::NonAffineProduct)) =>\n" ++
+    "                    " ++ nonAffine ++ ",\n" ++ renderIndexError (← readIndexFailure) ++
+    "            },\n        },"
+  LeanVerus.emit "lra_rqc_philly" "" "compile_lra_philly_rqc" "exec" n.toString code
+
+private def emitEvalContract : MetaM Unit := do
+  let n := ``CRV.evalLraPhillyPlan
+  forallTelescope (← getConstInfo n).type fun xs body => do
+    unless xs.size == 6 && (← inferType xs[2]!).isAppOfArity ``CRV.LraPhillyPlan 2 &&
+      (← inferType xs[3]!).isAppOfArity ``CRV.RationalIndexedTrace 1 &&
+      (← inferType xs[4]!).isAppOfArity ``Fin 1 && body.isConstOf ``Bool do
+      throwError "unexpected Lean Philly evaluator interface"
+  let .defnInfo observations ← getConstInfo ``evalObservations | throwError "missing evaluator boundary model"
+  let (diagnostic, answer) ← lambdaTelescope observations.value fun xs body => do
+    unless xs.size == 9 && (← inferType xs[7]!).isConstOf ``Nat do
+      throwError "unexpected evaluator boundary arity or anchor"
+    let env ← viewInputs xs [4] [(5, "*plan"), (6, "*trace"), (7, "anchor"), (8, "env@")] (some 4)
+    let (diagnostic, answer) ← pairFields body
+    return (← lower env diagnostic, ← lower env answer)
+  let params := "    plan: &LraPhillyCollapsedPlan,\n    trace: &IndexedTrace,\n    anchor: usize,\n    env: &[ExactRat],"
+  let code := resultFn "try_eval_lra_philly_plan" params "bool" ++
+    "        result == match " ++ diagnostic ++ " {\n" ++
+    "            Some(error) => Err(error),\n" ++
+    "            None => Ok(" ++ answer ++ "),\n        },"
+  LeanVerus.emit "lra_rqc_philly" "" "try_eval_lra_philly_plan" "exec" n.toString code
+
 run_meta do
   let admitted := [``propext, ``Classical.choice, ``Quot.sound]
   for link in [``evalError_none, ``evalProjection_affine, ``collapseSound_lean, ``evalSound_lean, ``compiled_shape] do
     let unexpected := (← Lean.collectAxioms link).filter fun n => !admitted.contains n
     unless unexpected.isEmpty do throwError "unexpected axioms in {link}: {unexpected}"
   slots.forM emitSlot
+  emitCollapseContract
+  emitCompileContract
+  emitEvalContract
 
 end LeanVerus.LraRuntime

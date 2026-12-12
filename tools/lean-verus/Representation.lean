@@ -333,5 +333,17 @@ run_meta do
       ``envRatWf_ofLean, ``gridWf_ofLean] ++ (specs ++ rest).map (·.source) do
     checkAxioms model
   for spec in specs ++ rest do spec.print
+  -- compileTail has checked the direction flag, the true hypothesis and the
+  -- conclusion against the same formula. The Rust result also carries the
+  -- exact Boolean value, including on the false branch.
+  LeanVerus.emit "nra_interval_filter" "" "tail_sign_at_inf" "exec"
+    (``tailSign_implies_decide).toString (String.intercalate "\n" [
+      "pub fn tail_sign_at_inf(phi: &BoolNRA, positive_inf: bool) -> (res: Result<bool, NraEvalError>)",
+      "    ensures",
+      "        bool_nra_wf_spec(*phi) ==> match res {",
+      "            Ok(b) => b == tail_sign_spec(*phi, positive_inf)",
+      "                && tail_sign_implies_exists_spec(*phi, positive_inf),",
+      "            Err(_) => false,",
+      "        },"])
 
 end LeanVerus.CoreRepresentation

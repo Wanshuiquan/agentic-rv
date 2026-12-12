@@ -2,40 +2,42 @@
 
 由 `./tools/lean-verus/run.sh write` 生成。各列为生成数 / 声明数。统计普通与受限公开的顶层函数及固有方法，包括 `verus!` 块。未展开其他宏，不计测试及隐式可见的 trait 实现。私有函数单独统计。
 
-前三列只计有定义且非外部的 Verus 声明。exec 和 proof 生成签名与合约，保留原函数体。external 为信任边界，生成签名不会证明其实现。uninterp 为无解释规格。Rust 列为 Verus 块外的函数。覆盖率不表示翻译已经证明保持语义。
+前三列只计有定义且非外部的 Verus 声明。exec 和 proof 生成签名与合约，保留原函数体。external 只读核对完整合约，函数体仍受信。uninterp 为无解释规格。Rust 列为 Verus 块外的函数。覆盖率不表示翻译已经证明保持语义。
 
 | 模块 | spec | exec | proof | external | uninterp | Rust |
 |---|---:|---:|---:|---:|---:|---:|
 | ast_macros | — | — | — | — | — | 0/2 |
-| compiler | 32/32 | 3/3 | — | 0/4 | — | 0/67 |
-| formula | 2/2 | 3/3 | — | — | — | 0/42 |
-| int_num | 6/6 | 27/27 | — | — | — | 0/9 |
+| compiler | 33/33 | 5/5 | — | 2/2 | — | 0/67 |
+| formula | 2/2 | 8/8 | — | — | — | 0/37 |
+| int_num | 6/6 | 27/27 | — | — | — | 0/10 |
 | interval | 6/6 | 8/8 | 2/2 | — | — | — |
 | iter_json | — | — | — | — | — | 0/23 |
-| lia_compiler | 44/44 | 11/11 | — | 0/4 | — | 0/99 |
+| lia_compiler | 44/44 | 14/14 | — | 3/3 | — | 0/97 |
 | lia_rqc | 8/8 | 7/7 | 10/10 | — | — | 0/16 |
-| lia_rqc_philly | 44/44 | 9/9 | 8/8 | 0/4 | — | 0/1 |
+| lia_rqc_philly | 44/44 | 11/11 | 8/8 | 2/2 | — | 0/1 |
 | lib | — | — | — | — | — | — |
-| lra_rqc_philly | 72/72 | 12/12 | 6/6 | 0/4 | — | 0/1 |
-| nra_compiler | 10/10 | 3/3 | — | 0/3 | — | 0/72 |
-| nra_interval_filter | 11/11 | 5/5 | 7/7 | 0/2 | — | — |
-| nra_rqc | 10/10 | 8/8 | 9/9 | 0/1 | — | 0/66 |
+| lra_rqc_philly | 72/72 | 14/14 | 6/6 | 2/2 | — | 0/1 |
+| nra_compiler | 10/10 | 6/6 | — | 2/2 | — | 0/70 |
+| nra_interval_filter | 11/11 | 11/11 | 7/7 | — | — | — |
+| nra_rqc | 10/10 | 10/10 | 9/9 | 1/1 | — | 0/61 |
 | num | 15/15 | 19/19 | 12/12 | — | — | 0/9 |
 | online_classifier | — | — | — | — | — | 0/28 |
-| rqc | 19/19 | 17/17 | 2/2 | — | — | 0/5 |
+| rqc | 19/19 | 18/18 | 2/2 | — | — | 0/5 |
 | trace | 15/15 | 12/12 | 2/2 | — | — | 0/11 |
-| **总计** | 294/294 | 144/144 | 58/58 | 0/22 | — | 0/451 |
+| **总计** | 295/295 | 170/170 | 58/58 | 12/12 | — | 0/438 |
 
 ## 私有执行合约
 
-另有 4 个显式登记的私有执行合约。这些函数必须保留私有可见性并接受 Verus 检查。
+另有 8 个显式登记的私有执行合约。这些函数必须保留私有可见性并接受 Verus 检查。
 
 ## 外部函数变动
 
-以 `562408c` 的 45 个外部函数为基准，23 个同名实现已纳入 Verus 检查，新增 2 个外部函数。当前共 24 个，其中公开或受限公开 22 个，私有 2 个。外部类型规格另见 [TRUSTED.md](../../crv-rust/TRUSTED.md)。
+以 `562408c` 的 45 个外部函数为基准，33 个同名实现已纳入 Verus 检查，新增 0 个外部函数。当前共 12 个，其中公开或受限公开 12 个，私有 0 个。外部类型规格另见 [TRUSTED.md](../../crv-rust/TRUSTED.md)。
 
 | 状态 | 函数 |
 |---|---|
+| 转为检查实现 | `compiler::eval_plan` |
+| 转为检查实现 | `compiler::lra_query_is_wf` |
 | 转为检查实现 | `int_num::ExactInt::add` |
 | 转为检查实现 | `int_num::ExactInt::clone_int` |
 | 转为检查实现 | `int_num::ExactInt::div_rem_euclid_pos` |
@@ -43,10 +45,18 @@
 | 转为检查实现 | `int_num::ExactInt::neg` |
 | 转为检查实现 | `int_num::ExactInt::sub` |
 | 转为检查实现 | `lia_compiler::clone_int_snapshot` |
+| 转为检查实现 | `lia_compiler::eval_lia_plan` |
 | 转为检查实现 | `lia_rqc::sort_and_dedup_ints` |
 | 转为检查实现 | `lia_rqc_philly::has_no_bound_ex_z_tp` |
+| 转为检查实现 | `lia_rqc_philly::is_linear_in_ex_z` |
 | 转为检查实现 | `lia_rqc_philly::is_no_ex_z` |
+| 转为检查实现 | `lia_rqc_philly::try_eval_lia_philly_plan` |
+| 转为检查实现 | `lra_rqc_philly::has_linear_ex_r_targets` |
 | 转为检查实现 | `lra_rqc_philly::has_no_bound_real_lra_tp` |
+| 转为检查实现 | `lra_rqc_philly::try_eval_lra_philly_plan` |
+| 转为检查实现 | `nra_compiler::nra_query_is_wf` |
+| 转为检查实现 | `nra_interval_filter::filter_bool_nra_software` |
+| 转为检查实现 | `nra_interval_filter::tail_sign_at_inf` |
 | 转为检查实现 | `num::ExactRat::add` |
 | 转为检查实现 | `num::ExactRat::clone_rat` |
 | 转为检查实现 | `num::ExactRat::div_checked` |
@@ -59,31 +69,36 @@
 | 转为检查实现 | `num::ExactRat::sub` |
 | 转为检查实现 | `rqc::sort_and_dedup_roots` |
 | 转为检查实现 | `trace::clone_snapshot` |
-| 新增外部 | `int_num::native_from_digits` |
-| 新增外部 | `num::native_ratio` |
 
-与 `8d7d766` 的 31 个外部函数相比，7 个同名实现已有生成合约并纳入检查，新增 0 个外部函数。
-- `lia_compiler::clone_int_snapshot`
-- `lia_rqc::sort_and_dedup_ints`
-- `lia_rqc_philly::has_no_bound_ex_z_tp`
-- `lia_rqc_philly::is_no_ex_z`
-- `lra_rqc_philly::has_no_bound_real_lra_tp`
-- `rqc::sort_and_dedup_roots`
-- `trace::clone_snapshot`
+与 `c3886fd` 的 24 个外部函数相比，10 个同名实现已有生成合约并纳入检查，新增 0 个外部函数。
+- `compiler::eval_plan`
+- `compiler::lra_query_is_wf`
+- `lia_compiler::eval_lia_plan`
+- `lia_rqc_philly::is_linear_in_ex_z`
+- `lia_rqc_philly::try_eval_lia_philly_plan`
+- `lra_rqc_philly::has_linear_ex_r_targets`
+- `lra_rqc_philly::try_eval_lra_philly_plan`
+- `nra_compiler::nra_query_is_wf`
+- `nra_interval_filter::filter_bool_nra_software`
+- `nra_interval_filter::tail_sign_at_inf`
+
+已删除的外部函数（不计入已验证实现）
+- `int_num::native_from_digits`
+- `num::native_ratio`
 
 ## 与 2fc1065 的对照
 
-原有 31 个公开无解释规格均保留同名定义并接入生成器。原有 55 个公开外部函数中，33 个已转为由 Verus 检查实现的执行函数。删除、移出 Verus 或缺少生成来源的函数均不计入。下列数字按原始声明计算，新增规格与辅助函数不进入分子。
+原有 31 个公开无解释规格均保留同名定义并接入生成器。原有 55 个公开外部函数中，43 个已转为由 Verus 检查实现的执行函数。删除、移出 Verus 或缺少生成来源的函数均不计入。下列数字按原始声明计算，新增规格与辅助函数不进入分子。
 
 | 模块 | 已定义原无解释规格 | 原外部函数已验证 / 原总数 |
 |---|---:|---:|
-| compiler | 6 | 0/4 |
+| compiler | 6 | 2/4 |
 | int_num | 1 | 13/13 |
-| lia_compiler | 5 | 0/4 |
-| lia_rqc_philly | 7 | 2/6 |
-| lra_rqc_philly | 2 | 2/6 |
-| nra_compiler | 4 | 0/3 |
-| nra_interval_filter | 1 | 0/2 |
+| lia_compiler | 5 | 1/4 |
+| lia_rqc_philly | 7 | 4/6 |
+| lra_rqc_philly | 2 | 4/6 |
+| nra_compiler | 4 | 1/3 |
+| nra_interval_filter | 1 | 2/2 |
 | nra_rqc | 2 | 1/2 |
 | num | 1 | 12/12 |
 | trace | 2 | 3/3 |
@@ -95,8 +110,8 @@
 | 来源 | spec | exec | proof | external |
 |---|---:|---:|---:|---:|
 | Lean 库声明 | 8 | 2 | 0 | 0 |
-| 原工程声明 | 113 | 44 | 7 | 0 |
-| 工具内的 Lean 模型或定理 | 173 | 102 | 51 | 0 |
+| 原工程声明 | 113 | 52 | 7 | 6 |
+| 工具内的 Lean 模型或定理 | 174 | 124 | 51 | 6 |
 
 ## 已生成的声明
 
@@ -111,12 +126,14 @@
 | `compiler::CTRAPlan::past` | exec | `CRV.CTRAPlan.past` | [Plans.lean](Plans.lean) |  |
 | `compiler::CTRAPlan::past_spec` | spec | `CRV.CTRAPlan.past` | [Plans.lean](Plans.lean) |  |
 | `compiler::CTRAPlan::wf` | spec | `LeanVerus.Plans.Plan.wf` | [Plans.lean](Plans.lean) |  |
+| `compiler::compile_lra` | external | `LeanVerus.RealEval.compiledPlan_semantics` | [RealEval.lean](RealEval.lean) | external |
 | `compiler::core_formula_exact_env_spec` | spec | `LeanVerus.RealEnv.sourceNeed` | [RealEnv.lean](RealEnv.lean) |  |
 | `compiler::core_formula_min_env_spec` | spec | `LeanVerus.RealEnv.sourceNeed` | [RealEnv.lean](RealEnv.lean) | uninterp |
 | `compiler::core_lra_real_env` | spec | `Rat.cast` | [RealEval.lean](RealEval.lean) |  |
 | `compiler::env_rat_wf` | spec | `LeanVerus.CoreRepresentation.envRatWf` | [Representation.lean](Representation.lean) |  |
 | `compiler::eval_lra_formula_bounds` | spec | `CRV.CoreFormula.sat` | [RealEval.lean](RealEval.lean) |  |
 | `compiler::eval_lra_spec` | spec | `CRV.CoreFormula.sat` | [RealEval.lean](RealEval.lean) | uninterp |
+| `compiler::eval_plan` | exec | `CRV.evalPlan` | [RealEval.lean](RealEval.lean) | external |
 | `compiler::eval_plan_spec` | spec | `CRV.evalPlan` | [RealEval.lean](RealEval.lean) | uninterp |
 | `compiler::formula_past_only_spec` | spec | `CRV.CoreFormula.PastOnly` | [RealAst.lean](RealAst.lean) | uninterp |
 | `compiler::lra_affine_eval_tree` | spec | `CRV.QueryPlan` | [RealAst.lean](RealAst.lean) |  |
@@ -132,18 +149,26 @@
 | `compiler::lra_past_only` | spec | `CRV.CoreFormula.PastOnly` | [RealAst.lean](RealAst.lean) |  |
 | `compiler::lra_poly_need` | spec | `LeanVerus.RealEnv.Polynomial.need` | [RealEnv.lean](RealEnv.lean) |  |
 | `compiler::lra_query_eval_tree` | spec | `CRV.ExecutableQuery` | [RealAst.lean](RealAst.lean) |  |
+| `compiler::lra_query_is_wf` | exec | `LeanVerus.RealEnv.queryWf` | [RealEnv.lean](RealEnv.lean) | external |
 | `compiler::lra_query_min_env_spec` | spec | `LeanVerus.RealEnv.queryNeed` | [RealEnv.lean](RealEnv.lean) | uninterp |
 | `compiler::lra_query_wf_spec` | spec | `LeanVerus.RealEnv.queryWf` | [RealEnv.lean](RealEnv.lean) | uninterp |
 | `compiler::lra_real_cmp` | spec | `CRV.CmpOp.eval` | [RealExpr.lean](RealExpr.lean) |  |
 | `compiler::lra_real_interval` | spec | `_private.RealExpr.0.LeanVerus.RealExpr.intervalShape` | [RealExpr.lean](RealExpr.lean) |  |
 | `compiler::lra_real_matrix` | spec | `CRV.ParametricMatrix.instantiate` | [RealExpr.lean](RealExpr.lean) |  |
 | `compiler::lra_real_poly_eval` | spec | `RV.Poly.eval` | [RealExpr.lean](RealExpr.lean) |  |
+| `compiler::lra_rel_args_wf` | spec | `LeanVerus.RealEnv.relArgsWf` | [RealEnv.lean](RealEnv.lean) |  |
 | `compiler::lra_var_need` | spec | `LeanVerus.RealEnv.varNeed` | [RealEnv.lean](RealEnv.lean) |  |
+| `compiler::try_eval_plan` | external | `LeanVerus.RealEval.checkedResult_cases` | [RealEval.lean](RealEval.lean) | external |
+| `formula::ArithAtom::all_rats_wf` | exec | `LeanVerus.LraViews.atomPartsWf` | [LraViews.lean](LraViews.lean) |  |
+| `formula::ArithAtom::min_env_len_at_u128` | exec | `LeanVerus.NraPlan.atomDemand` | [NraPlan.lean](NraPlan.lean) |  |
 | `formula::HorizonPair::is_finite_spec` | spec | `LeanVerus.CoreRepresentation.HorizonPair.isFinite` | [Representation.lean](Representation.lean) |  |
 | `formula::HorizonPair::wf` | spec | `LeanVerus.CoreRepresentation.HorizonPair.wf` | [Representation.lean](Representation.lean) |  |
+| `formula::Poly::all_rats_wf` | exec | `LeanVerus.LraViews.polyWf` | [LraViews.lean](LraViews.lean) |  |
+| `formula::Poly::min_env_len_at_u128` | exec | `LeanVerus.RealEnv.Polynomial.need` | [NraPlan.lean](NraPlan.lean) |  |
 | `formula::horizon_add` | exec | `CRV.Horizon.add` | [Horizon.lean](Horizon.lean) |  |
 | `formula::horizon_max` | exec | `CRV.Horizon.max` | [Horizon.lean](Horizon.lean) |  |
 | `formula::interval_upper_span` | exec | `CRV.upperSpan` | [Horizon.lean](Horizon.lean) |  |
+| `formula::var_req_at_depth` | exec | `LeanVerus.RealEnv.varNeed` | [NraPlan.lean](NraPlan.lean) |  |
 | `int_num::BigIntVal::value_spec` | spec | `LeanVerus.Big.BigIntRep.valueSpec` | [Big.lean](Big.lean) |  |
 | `int_num::ExactInt::abs_int` | exec | `LeanVerus.Numeric.int_abs` | [Numeric.lean](Numeric.lean) |  |
 | `int_num::ExactInt::add` | exec | `LeanVerus.Numeric.int_add` | [Numeric.lean](Numeric.lean) | external |
@@ -206,6 +231,7 @@
 | `lia_compiler::IntIndexedTrace::ts_spec` | spec | `LeanVerus.Trace.Storage.times` | [Trace.lean](Trace.lean) |  |
 | `lia_compiler::IntIndexedTrace::wf` | spec | `LeanVerus.Trace.Storage.wfInt` | [Trace.lean](Trace.lean) |  |
 | `lia_compiler::IntIndexedTrace::wf_spec` | spec | `LeanVerus.Trace.Storage.wfInt` | [Trace.lean](Trace.lean) |  |
+| `lia_compiler::IntSnapshot::relations` | exec | `LeanVerus.Presburger.SnapshotStorage.relations` | [Presburger.lean](Presburger.lean) |  |
 | `lia_compiler::IntSnapshot::relations_spec` | spec | `LeanVerus.Presburger.SnapshotStorage.relations` | [Presburger.lean](Presburger.lean) |  |
 | `lia_compiler::LiaCTRAPlan::body` | exec | `CRV.LiaCTRAPlan.body` | [Plans.lean](Plans.lean) |  |
 | `lia_compiler::LiaCTRAPlan::body_spec` | spec | `CRV.LiaCTRAPlan.body` | [Plans.lean](Plans.lean) |  |
@@ -214,12 +240,17 @@
 | `lia_compiler::LiaCTRAPlan::past` | exec | `CRV.LiaCTRAPlan.past` | [Plans.lean](Plans.lean) |  |
 | `lia_compiler::LiaCTRAPlan::past_spec` | spec | `CRV.LiaCTRAPlan.past` | [Plans.lean](Plans.lean) |  |
 | `lia_compiler::LiaCTRAPlan::wf` | spec | `LeanVerus.Plans.Plan.wf` | [Plans.lean](Plans.lean) |  |
+| `lia_compiler::ParametricLiaMatrix::is_wf` | exec | `LeanVerus.LiaAdmission.matrixAdmissionResult` | [LiaAdmission.lean](LiaAdmission.lean) |  |
+| `lia_compiler::affine_axis` | private exec | `CRV.ConstIntAffineExpr.split_reconstruct` | [PresburgerEval.lean](PresburgerEval.lean) |  |
 | `lia_compiler::clone_int_snapshot` | private exec | `LeanVerus.Big.cloneRep_view` | [Big.lean](Big.lean) |  |
+| `lia_compiler::compile_lia` | external | `LeanVerus.Presburger.compileResult` | [PresburgerEval.lean](PresburgerEval.lean) | external |
+| `lia_compiler::eval_lia_plan` | exec | `LeanVerus.Presburger.planEvalResult` | [PresburgerEval.lean](PresburgerEval.lean) | external |
 | `lia_compiler::eval_lia_plan_spec` | spec | `LeanVerus.Presburger.planSat` | [PresburgerEval.lean](PresburgerEval.lean) | uninterp |
 | `lia_compiler::eval_lia_spec` | spec | `CRV.IntFormula.sat` | [PresburgerEval.lean](PresburgerEval.lean) | uninterp |
 | `lia_compiler::int_formula_min_env_spec` | spec | `LeanVerus.Presburger.formulaMinEnvLen` | [PresburgerEnv.lean](PresburgerEnv.lean) | uninterp |
 | `lia_compiler::int_trace_len_spec` | spec | `LeanVerus.Trace.Storage.len` | [Trace.lean](Trace.lean) |  |
 | `lia_compiler::int_trace_wf_spec` | spec | `LeanVerus.Trace.Storage.wfInt` | [Trace.lean](Trace.lean) |  |
+| `lia_compiler::lia_query_is_wf` | external | `LeanVerus.LiaAdmission.admissionResult` | [LiaAdmission.lean](LiaAdmission.lean) | external |
 | `lia_compiler::lia_query_min_env_spec` | spec | `LeanVerus.Presburger.executableMinEnvLen` | [PresburgerEnv.lean](PresburgerEnv.lean) | uninterp |
 | `lia_compiler::lia_query_wf_spec` | spec | `LeanVerus.LiaAdmission.accepts` | [LiaAdmission.lean](LiaAdmission.lean) | uninterp |
 | `lia_compiler::presburger_affine_env_len` | spec | `LeanVerus.Presburger.affineEnvLen` | [PresburgerEnv.lean](PresburgerEnv.lean) |  |
@@ -249,6 +280,10 @@
 | `lia_compiler::presburger_slope_env_len` | spec | `LeanVerus.Presburger.slopeEnvLen` | [PresburgerEnv.lean](PresburgerEnv.lean) |  |
 | `lia_compiler::presburger_value_in_window` | spec | `LeanVerus.Presburger.valueInWindow` | [PresburgerEval.lean](PresburgerEval.lean) |  |
 | `lia_compiler::presburger_var_req` | spec | `LeanVerus.Presburger.varReq` | [PresburgerEnv.lean](PresburgerEnv.lean) |  |
+| `lia_compiler::project_on_zero_slice` | private exec | `LeanVerus.Presburger.zeroSlice_sound` | [PresburgerEval.lean](PresburgerEval.lean) |  |
+| `lia_compiler::try_eval_lia_plan` | external | `LeanVerus.Presburger.planTryEvalContract` | [PresburgerEval.lean](PresburgerEval.lean) | external |
+| `lia_compiler::unit_has_unbounded_solution` | private exec | `LeanVerus.Presburger.unitTailAccepted_sound` | [PresburgerEval.lean](PresburgerEval.lean) |  |
+| `lia_compiler::unit_ray` | private exec | `LeanVerus.Presburger.unitTailUniform` | [PresburgerEval.lean](PresburgerEval.lean) |  |
 | `lia_rqc::LiaSplitBound::has_cut_spec` | spec | `CRV.LiaSplitBound.cutOf` | [LiaProofs.lean](LiaProofs.lean) |  |
 | `lia_rqc::LiaSplitBound::holds_int_spec` | spec | `CRV.LiaSplitBound.holds` | [LiaArithmetic.lean](LiaArithmetic.lean) |  |
 | `lia_rqc::build_lia_sample_points` | exec | `LeanVerus.LiaSamples.sample_contract` | [LiaSamples.lean](LiaSamples.lean) |  |
@@ -291,6 +326,7 @@
 | `lia_rqc_philly::LiaPhillyCollapsedPlan::sep_tp_spec` | spec | `LeanVerus.Plans.Collapsed.sepTp` | [Plans.lean](Plans.lean) |  |
 | `lia_rqc_philly::LiaPhillyCollapsedPlan::wf` | spec | `LeanVerus.Plans.Collapsed.wfLia` | [Plans.lean](Plans.lean) |  |
 | `lia_rqc_philly::checked_lcm_u128_spec` | spec | `LeanVerus.LiaPhilly.least_multiple` | [LiaPhillyProofs.lean](LiaPhillyProofs.lean) |  |
+| `lia_rqc_philly::compile_lia_philly_rqc` | external | `CRV.compileLiaPhillyRqcWith` | [LiaStructure.lean](LiaStructure.lean) | external |
 | `lia_rqc_philly::has_no_bound_ex_z_tp` | exec | `CRV.IntFormula.NoBoundExZTp` | [LiaStructure.lean](LiaStructure.lean) | external |
 | `lia_rqc_philly::has_no_bound_ex_z_tp_spec` | spec | `CRV.IntFormula.NoBoundExZTp` | [LiaStructure.lean](LiaStructure.lean) |  |
 | `lia_rqc_philly::int_event_times_in_snapshot_spec` | spec | `LeanVerus.Trace.Storage.eventTimes` | [TraceMembership.lean](TraceMembership.lean) |  |
@@ -306,6 +342,7 @@
 | `lia_rqc_philly::int_times_in_data_domain_spec` | spec | `LeanVerus.Trace.Storage.timesInDataDomain` | [TraceMembership.lean](TraceMembership.lean) |  |
 | `lia_rqc_philly::int_trace_active_domain_contains_spec` | spec | `LeanVerus.Trace.Storage.containsAny` | [TraceMembership.lean](TraceMembership.lean) |  |
 | `lia_rqc_philly::is_ex_z_index` | spec | `LeanVerus.LiaStructure.maskLookup` | [LiaStructure.lean](LiaStructure.lean) |  |
+| `lia_rqc_philly::is_linear_in_ex_z` | exec | `CRV.IntFormula.LinearInExZ` | [LiaStructure.lean](LiaStructure.lean) | external |
 | `lia_rqc_philly::is_linear_in_ex_z_spec` | spec | `CRV.IntFormula.LinearInExZ` | [LiaStructure.lean](LiaStructure.lean) |  |
 | `lia_rqc_philly::is_no_ex_z` | exec | `CRV.IntFormula.NoExZ` | [LiaStructure.lean](LiaStructure.lean) | external |
 | `lia_rqc_philly::is_no_ex_z_spec` | spec | `CRV.IntFormula.NoExZ` | [LiaStructure.lean](LiaStructure.lean) |  |
@@ -335,7 +372,9 @@
 | `lia_rqc_philly::presburger_poly_binder_view` | spec | `LeanVerus.Presburger.polyView` | [Presburger.lean](Presburger.lean) |  |
 | `lia_rqc_philly::presburger_query_project_view` | spec | `LeanVerus.Presburger.projectView` | [Presburger.lean](Presburger.lean) |  |
 | `lia_rqc_philly::presburger_upper_span` | spec | `CRV.upperSpan` | [Presburger.lean](Presburger.lean) |  |
+| `lia_rqc_philly::rqc_collapse_lia_philly` | external | `CRV.rqcCollapseLiaPhillyWith` | [LiaStructure.lean](LiaStructure.lean) | external |
 | `lia_rqc_philly::scaled_cmp_flip_spec` | spec | `LeanVerus.LiaPhilly.scaled_cmp_flip_spec` | [LiaPhillyProofs.lean](LiaPhillyProofs.lean) |  |
+| `lia_rqc_philly::try_eval_lia_philly_plan` | exec | `LeanVerus.LiaStructure.phillyEvalResult` | [LiaStructure.lean](LiaStructure.lean) | external |
 | `lra_rqc_philly::LraPhillyCollapsedPlan::body` | exec | `LeanVerus.Plans.Collapsed.body` | [Plans.lean](Plans.lean) |  |
 | `lra_rqc_philly::LraPhillyCollapsedPlan::body_spec` | spec | `LeanVerus.Plans.Collapsed.body` | [Plans.lean](Plans.lean) |  |
 | `lra_rqc_philly::LraPhillyCollapsedPlan::future` | exec | `LeanVerus.Plans.Collapsed.future` | [Plans.lean](Plans.lean) |  |
@@ -350,6 +389,7 @@
 | `lra_rqc_philly::LraPhillyCollapsedPlan::requires_times_in_data_domain_spec` | spec | `LeanVerus.Plans.Collapsed.needsTimesInDomain` | [Plans.lean](Plans.lean) |  |
 | `lra_rqc_philly::LraPhillyCollapsedPlan::sep_tp` | exec | `LeanVerus.Plans.Collapsed.sepTp` | [Plans.lean](Plans.lean) |  |
 | `lra_rqc_philly::LraPhillyCollapsedPlan::sep_tp_spec` | spec | `LeanVerus.Plans.Collapsed.sepTp` | [Plans.lean](Plans.lean) |  |
+| `lra_rqc_philly::compile_lra_philly_rqc` | external | `CRV.compileLraPhillyRqc` | [LraRuntime.lean](LraRuntime.lean) | external |
 | `lra_rqc_philly::core_formula_all_wf_spec` | spec | `CRV.wellFormedQ` | [LraViews.lean](LraViews.lean) |  |
 | `lra_rqc_philly::core_formula_bounded_horizon_spec` | spec | `LeanVerus.LraViews.boundedHorizon` | [LraViews.lean](LraViews.lean) |  |
 | `lra_rqc_philly::core_formula_guarded_adom_spec` | spec | `CRV.guardedAdomQ_iff` | [LraSeparation.lean](LraSeparation.lean) |  |
@@ -357,6 +397,7 @@
 | `lra_rqc_philly::eval_exact_cmp` | exec | `CRV.mkArithAtom` | [Finite.lean](Finite.lean) |  |
 | `lra_rqc_philly::eval_lra_philly_plan_spec` | spec | `LeanVerus.LraRuntime.evalProjection` | [LraRuntime.lean](LraRuntime.lean) |  |
 | `lra_rqc_philly::eval_neg_inf_cmp` | exec | `CRV.lraVSubstNegInfAtom` | [Finite.lean](Finite.lean) |  |
+| `lra_rqc_philly::has_linear_ex_r_targets` | exec | `CRV.hasLinearExRTargets` | [LraAffine.lean](LraAffine.lean) | external |
 | `lra_rqc_philly::has_linear_ex_r_targets_spec` | spec | `CRV.hasLinearExRTargets` | [LraAffine.lean](LraAffine.lean) |  |
 | `lra_rqc_philly::has_no_bound_real_lra_tp` | exec | `CRV.noBoundRealLraTp` | [LraViews.lean](LraViews.lean) | external |
 | `lra_rqc_philly::has_no_bound_real_lra_tp_spec` | spec | `CRV.noBoundRealLraTp` | [LraViews.lean](LraViews.lean) |  |
@@ -425,7 +466,9 @@
 | `lra_rqc_philly::lra_virtual_after_cmp` | spec | `CRV.lraVSubstAfterAtom` | [Finite.lean](Finite.lean) |  |
 | `lra_rqc_philly::lra_virtual_exact_cmp` | spec | `CRV.mkArithAtom` | [Finite.lean](Finite.lean) |  |
 | `lra_rqc_philly::lra_virtual_neg_inf_cmp` | spec | `CRV.lraVSubstNegInfAtom` | [Finite.lean](Finite.lean) |  |
+| `lra_rqc_philly::rqc_collapse_lra_philly` | external | `CRV.rqcCollapseLraPhilly` | [LraRuntime.lean](LraRuntime.lean) | external |
 | `lra_rqc_philly::rqc_collapse_lra_philly_spec` | spec | `CRV.rqcCollapseLraPhilly` | [LraViews.lean](LraViews.lean) |  |
+| `lra_rqc_philly::try_eval_lra_philly_plan` | exec | `CRV.evalLraPhillyPlan` | [LraRuntime.lean](LraRuntime.lean) | external |
 | `nra_compiler::NraCTRAPlan::body` | exec | `CRV.NraCTRAPlan.body` | [Plans.lean](Plans.lean) |  |
 | `nra_compiler::NraCTRAPlan::body_spec` | spec | `CRV.NraCTRAPlan.body` | [Plans.lean](Plans.lean) |  |
 | `nra_compiler::NraCTRAPlan::future` | exec | `CRV.NraCTRAPlan.future` | [Plans.lean](Plans.lean) |  |
@@ -433,14 +476,24 @@
 | `nra_compiler::NraCTRAPlan::past` | exec | `CRV.NraCTRAPlan.past` | [Plans.lean](Plans.lean) |  |
 | `nra_compiler::NraCTRAPlan::past_spec` | spec | `CRV.NraCTRAPlan.past` | [Plans.lean](Plans.lean) |  |
 | `nra_compiler::NraCTRAPlan::wf` | spec | `LeanVerus.Plans.Plan.wf` | [Plans.lean](Plans.lean) |  |
+| `nra_compiler::NraExecutableQuery::min_env_len` | exec | `LeanVerus.NraPlan.queryDemand` | [NraPlan.lean](NraPlan.lean) |  |
+| `nra_compiler::QFPolyFormula::min_env_len_at_u128` | exec | `LeanVerus.NraPlan.qfDemand` | [NraPlan.lean](NraPlan.lean) |  |
+| `nra_compiler::compile_nra` | external | `CRV.compileNRA_sound` | [NraPlan.lean](NraPlan.lean) | external |
+| `nra_compiler::eval_nra_plan` | external | `LeanVerus.NraPlan.evalNraPlan_slice` | [NraPlan.lean](NraPlan.lean) | external |
 | `nra_compiler::eval_nra_plan_spec` | spec | `LeanVerus.NraPlan.evalNraPlan_slice` | [NraPlan.lean](NraPlan.lean) | uninterp |
 | `nra_compiler::eval_nra_spec` | spec | `CRV.CoreFormula.sat` | [NraPlan.lean](NraPlan.lean) | uninterp |
 | `nra_compiler::nra_qf_formula_spec` | spec | `LeanVerus.NraPlan.qfFormula` | [NraPlan.lean](NraPlan.lean) |  |
 | `nra_compiler::nra_query_formula_spec` | spec | `LeanVerus.NraPlan.queryFormula` | [NraPlan.lean](NraPlan.lean) |  |
+| `nra_compiler::nra_query_is_wf` | exec | `LeanVerus.NraPlan.queryWf_iff` | [NraPlan.lean](NraPlan.lean) | external |
 | `nra_compiler::nra_query_min_env_spec` | spec | `LeanVerus.NraPlan.queryDemand` | [NraPlan.lean](NraPlan.lean) | uninterp |
 | `nra_compiler::nra_query_wf_spec` | spec | `LeanVerus.NraPlan.queryWf_iff` | [NraPlan.lean](NraPlan.lean) | uninterp |
+| `nra_interval_filter::BoolNRA::eval_rat` | exec | `CRV.BoolNRA.eval` | [NraPrimitives.lean](NraPrimitives.lean) |  |
+| `nra_interval_filter::BoolNRA::eval_rat_wf` | exec | `CRV.BoolNRA.eval` | [NraPrimitives.lean](NraPrimitives.lean) |  |
+| `nra_interval_filter::UniPolyRat::cauchy_bound` | exec | `LeanVerus.NraPrimitives.sample_bound` | [NraPrimitives.lean](NraPrimitives.lean) |  |
+| `nra_interval_filter::UniPolyRat::eval_rat` | exec | `CRV.evalPolyR` | [NraPrimitives.lean](NraPrimitives.lean) |  |
 | `nra_interval_filter::and3` | exec | `CRV.IntervalBool3.and` | [Finite.lean](Finite.lean) |  |
 | `nra_interval_filter::and3_spec` | spec | `CRV.IntervalBool3.and` | [Finite.lean](Finite.lean) |  |
+| `nra_interval_filter::filter_bool_nra_software` | exec | `LeanVerus.FiniteFallback.filter_is_sound` | [FiniteFallback.lean](FiniteFallback.lean) | external |
 | `nra_interval_filter::filter_verdict_sound_spec` | spec | `LeanVerus.FiniteFallback.verdictSound` | [FiniteFallback.lean](FiniteFallback.lean) |  |
 | `nra_interval_filter::grid_intervals_wf_spec` | spec | `LeanVerus.CoreRepresentation.gridWf` | [Representation.lean](Representation.lean) |  |
 | `nra_interval_filter::info_le3_spec` | spec | `LeanVerus.Finite.kleeneInfoLe` | [Finite.lean](Finite.lean) |  |
@@ -460,6 +513,7 @@
 | `nra_interval_filter::or3_spec` | spec | `CRV.IntervalBool3.or` | [Finite.lean](Finite.lean) |  |
 | `nra_interval_filter::resolve_nra_batch_with_fallback` | exec | `LeanVerus.FiniteFallback.resolveBatch_sound` | [FiniteFallback.lean](FiniteFallback.lean) |  |
 | `nra_interval_filter::resolve_nra_filter_with_fallback` | exec | `LeanVerus.FiniteFallback.resolve_sound` | [FiniteFallback.lean](FiniteFallback.lean) |  |
+| `nra_interval_filter::tail_sign_at_inf` | exec | `LeanVerus.CoreRepresentation.tailSign_implies_decide` | [Representation.lean](Representation.lean) | external |
 | `nra_interval_filter::tail_sign_implies_exists_spec` | spec | `LeanVerus.CoreRepresentation.tailSign_implies_decide` | [Representation.lean](Representation.lean) |  |
 | `nra_interval_filter::tail_sign_spec` | spec | `CRV.evalTailSignPos` | [NraPrimitives.lean](NraPrimitives.lean) | uninterp |
 | `nra_rqc::BoolNRA::is_wf` | exec | `CRV.BoolNRA.polysOf` | [NraPrimitives.lean](NraPrimitives.lean) |  |
@@ -467,6 +521,8 @@
 | `nra_rqc::Sign3::mul_sign` | exec | `CRV.Sign3.mul` | [Finite.lean](Finite.lean) |  |
 | `nra_rqc::Sign3::neg_sign` | exec | `LeanVerus.Finite.negateSign` | [Finite.lean](Finite.lean) |  |
 | `nra_rqc::Sign3::pow_sign` | exec | `CRV.Sign3.pow` | [Finite.lean](Finite.lean) |  |
+| `nra_rqc::UniPolyRat::first_malformed_coeff` | exec | `LeanVerus.NraPrimitives.firstInvalid_spec` | [NraPrimitives.lean](NraPrimitives.lean) |  |
+| `nra_rqc::UniPolyRat::is_wf` | exec | `LeanVerus.NraPrimitives.firstInvalid_spec` | [NraPrimitives.lean](NraPrimitives.lean) |  |
 | `nra_rqc::bool_nra_eval_spec` | spec | `CRV.BoolNRA.eval` | [NraPrimitives.lean](NraPrimitives.lean) |  |
 | `nra_rqc::bool_nra_is_wf` | exec | `CRV.BoolNRA.polysOf` | [NraPrimitives.lean](NraPrimitives.lean) | external |
 | `nra_rqc::bool_nra_wf_spec` | spec | `CRV.BoolNRA.polysOf` | [NraPrimitives.lean](NraPrimitives.lean) | uninterp |
@@ -485,6 +541,7 @@
 | `nra_rqc::lemma_sign_of_rat_neg` | proof | `LeanVerus.Finite.signOfRatNeg` | [Finite.lean](Finite.lean) |  |
 | `nra_rqc::mul_sign_spec` | spec | `CRV.Sign3.mul` | [Finite.lean](Finite.lean) |  |
 | `nra_rqc::neg_sign_spec` | spec | `LeanVerus.Finite.negateSign` | [Finite.lean](Finite.lean) |  |
+| `nra_rqc::nra_decide_1` | external | `CRV.nraDecide1_sound` | [NraPrimitives.lean](NraPrimitives.lean) | external |
 | `nra_rqc::nra_decide_1_spec` | spec | `CRV.nraDecide1_sound` | [NraPrimitives.lean](NraPrimitives.lean) | uninterp |
 | `nra_rqc::nra_eval_poly_spec` | spec | `CRV.evalPolyR` | [NraPrimitives.lean](NraPrimitives.lean) |  |
 | `nra_rqc::pow_sign_spec` | spec | `CRV.Sign3.pow` | [Finite.lean](Finite.lean) |  |
@@ -573,6 +630,7 @@
 | `rqc::sign_split_bound` | exec | `CRV.signSplitBoundQ` | [Frontend.lean](Frontend.lean) |  |
 | `rqc::sign_split_bound_spec` | spec | `CRV.signSplitBoundQ` | [Frontend.lean](Frontend.lean) |  |
 | `rqc::sort_and_dedup_roots` | private exec | `LeanVerus.SortDedup.sortFacts` | [SortDedup.lean](SortDedup.lean) |  |
+| `rqc::sorted_root_indices` | exec | `LeanVerus.SortDedup.sortedRootIndicesFacts` | [SortDedup.lean](SortDedup.lean) |  |
 | `rqc::strictly_increasing_spec` | spec | `List.Pairwise` | [RqcExtras.lean](RqcExtras.lean) |  |
 | `trace::IndexedTrace::active_domain_values` | exec | `LeanVerus.Snapshot.enumerates` | [Snapshot.lean](Snapshot.lean) | external |
 | `trace::IndexedTrace::base_idx` | exec | `LeanVerus.Trace.Storage.baseIdx` | [Trace.lean](Trace.lean) |  |

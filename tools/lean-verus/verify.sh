@@ -107,13 +107,59 @@ sed -i '/^pub fn is_no_ex_z(/,/^}/s/IntFormula::ExZ(_) => return false/IntFormul
 expect_rejection lia_rqc_philly 'res == is_no_ex_z_spec(*f)'
 cp crv-rust/crates/crv-core/src/lia_rqc_philly.rs "$lia"
 
-sed -i '/^pub fn has_no_bound_ex_z_tp(/,/^}/s/return false;/return true;/' "$lia"
+sed -i '/^pub fn has_no_bound_ex_z_tp(/,/^}/s/^    check_lia_binders/    !check_lia_binders/' "$lia"
 expect_rejection lia_rqc_philly 'res == has_no_bound_ex_z_tp_spec(*f)' lia-bound-tp
 cp crv-rust/crates/crv-core/src/lia_rqc_philly.rs "$lia"
 
+sed -i '/^pub fn is_linear_in_ex_z(/,/^}/s/^    check_lia_binders/    !check_lia_binders/' "$lia"
+expect_rejection lia_rqc_philly 'res == is_linear_in_ex_z_spec(*f)' lia-linear
+cp crv-rust/crates/crv-core/src/lia_rqc_philly.rs "$lia"
+
 lra="$mutant/crates/crv-core/src/lra_rqc_philly.rs"
-sed -i '/^pub fn has_no_bound_real_lra_tp(/,/^}/s/return false;/return true;/' "$lra"
+sed -i '/^pub fn has_no_bound_real_lra_tp(/,/^}/s/^    check_lra_binder_scope/    !check_lra_binder_scope/' "$lra"
 expect_rejection lra_rqc_philly 'result == has_no_bound_real_lra_tp_spec(*f)' lra-bound-tp
+cp crv-rust/crates/crv-core/src/lra_rqc_philly.rs "$lra"
+
+sed -i '/^pub fn has_linear_ex_r_targets(/,/^}/s/^    check_lra_binder_scope/    !check_lra_binder_scope/' "$lra"
+expect_rejection lra_rqc_philly 'result == has_linear_ex_r_targets_spec(*f)' lra-linear
+cp crv-rust/crates/crv-core/src/lra_rqc_philly.rs "$lra"
+
+# A missing event time must never be treated as a successful evaluation.
+sed -i '/^pub fn try_eval_lia_philly_plan(/,/^}/s/return Err(LiaPhillyRqcError::TimesNotInDataDomain);/return Ok(true);/' "$lia"
+expect_rejection lia_rqc_philly 'let trace_ok = int_trace_wf_spec(*trace)' lia-time
+cp crv-rust/crates/crv-core/src/lia_rqc_philly.rs "$lia"
+sed -i '/^pub fn try_eval_lra_philly_plan(/,/^}/s/return Err(LraPhillyRqcError::TimesNotInDataDomain);/return Ok(true);/' "$lra"
+expect_rejection lra_rqc_philly 'result == match lra_philly_eval_error_spec(' lra-time
+cp crv-rust/crates/crv-core/src/lra_rqc_philly.rs "$lra"
+
+# The common ray test must decline unsupported mixed constraints.
+project="$mutant/crates/crv-core/src/lia_compiler.rs"
+sed -i '/^fn unit_has_unbounded_solution(/,/^}/s/^        false$/        true/' "$project"
+expect_rejection lia_compiler 'ok ==> forall|env: Seq<int>|' unit-projection
+cp crv-rust/crates/crv-core/src/lia_compiler.rs "$project"
+
+# An unsuccessful slice search must never certify the full projection.
+sed -i '/^fn project_on_zero_slice(/,/^}/s/^    found$/    Some(false)/' "$project"
+expect_rejection lia_compiler 'found.is_some() ==> forall|t: IntIndexedTrace' zero-slice
+cp crv-rust/crates/crv-core/src/lia_compiler.rs "$project"
+
+for kind in lra nra; do
+    if [[ $kind == lra ]]; then module=compiler; else module=nra_compiler; fi
+    file="$mutant/crates/crv-core/src/$module.rs"
+    sed -i "/^pub fn ${kind}_query_is_wf(/,/^}/s/^    true$/    false/" "$file"
+    expect_rejection "$module" "b == ${kind}_query_wf_spec(*q)" "$kind-query"
+    cp "crv-rust/crates/crv-core/src/$module.rs" "$file"
+done
+
+filter="$mutant/crates/crv-core/src/nra_interval_filter.rs"
+sed -i '/^pub fn tail_sign_at_inf(/,/^}/s/Ok(eval_tail(phi, positive_inf))/Ok(eval_tail(phi, !positive_inf))/' "$filter"
+expect_rejection nra_interval_filter 'bool_nra_wf_spec(*phi) ==> match res' tail-direction
+cp crv-rust/crates/crv-core/src/nra_interval_filter.rs "$filter"
+
+# An interval gap can never justify reporting unsatisfiability.
+sed -i '/^pub fn filter_bool_nra_software(/,/^}/s/Ok(NraFilterVerdict::Unknown)/Ok(NraFilterVerdict::DefiniteFalse)/' "$filter"
+expect_rejection nra_interval_filter 'grid_intervals_wf_spec(grid@)) ==> match res' filter-gap
+cp crv-rust/crates/crv-core/src/nra_interval_filter.rs "$filter"
 
 (
     cd crv-rust

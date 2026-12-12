@@ -180,6 +180,20 @@ impl Index<'_> {
                     "private specification must have a checked body",
                 ));
             }
+            // Private lemmas do not get generated interfaces, but an assumed
+            // lemma can still justify an arbitrary public postcondition.
+            if context.verus
+                && matches!(fun.sig.mode, FnMode::Proof(_) | FnMode::ProofAxiom(_))
+                && (matches!(fun.sig.mode, FnMode::ProofAxiom(_))
+                    || fun.semi.is_some()
+                    || context.external
+                    || has_external_attr(fun.attrs))
+            {
+                return Err(verus_syn::Error::new(
+                    fun.sig.ident.span(),
+                    "private proof must have a checked body",
+                ));
+            }
             // Include private executable helpers in the trust census. These
             // declarations must never become public replacement slots.
             if !context.verus || !matches!(fun.sig.mode, FnMode::Exec(_) | FnMode::Default) {
@@ -405,6 +419,21 @@ mod tests {
             &rust[entries[0].start..entries[0].sig_end],
             "fn raw() -> u32"
         );
+    }
+
+    #[test]
+    fn rejects_private_assumed_lemmas() {
+        for source in [
+            "verus! { axiom fn trusted(); }",
+            "verus! { #[verifier::external_body] proof fn trusted() {} }",
+            "verus! { #[cfg_attr(verus_keep_ghost, verifier::external)] proof fn trusted() {} }",
+            "verus! { #[verifier::external] impl X { proof fn trusted() {} } }",
+        ] {
+            let error = index_file(source, "hidden").unwrap_err();
+            assert!(error.to_string().contains("private proof"), "{error}");
+        }
+        let checked = "verus! { proof fn lemma() {} #[cfg(test)] axiom fn fixture(); }";
+        assert!(index_file(checked, "helpers").unwrap().is_empty());
     }
 
     #[test]

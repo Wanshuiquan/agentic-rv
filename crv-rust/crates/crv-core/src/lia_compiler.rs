@@ -446,6 +446,13 @@ impl IntSnapshot {
     pub closed spec fn relations_spec(&self) -> Seq<(String, Vec<Vec<ExactInt>>)> {
         self.relations@
     }
+
+    pub fn relations(&self) -> (out: &[(String, Vec<Vec<ExactInt>>)])
+        ensures
+            out@ == self.relations_spec(),
+    {
+        self.relations.as_slice()
+    }
 }
 
 } // verus!
@@ -461,10 +468,6 @@ impl IntSnapshot {
         Self {
             relations: Arc::new(Vec::new()),
         }
-    }
-
-    pub fn relations(&self) -> &[(String, Vec<Vec<ExactInt>>)] {
-        &self.relations
     }
 
     pub fn insert(&mut self, rel: impl Into<String>, tuples: Vec<Vec<ExactInt>>) {
@@ -2018,6 +2021,11 @@ impl_iter_ast! {
     binary_scalar: [],
 }
 
+verus! {
+
+// The ordinary iterative AST clone uses this derive. The verified ray
+// traversal borrows the formula and needs no Clone specification.
+#[verifier::allow(autoderive_clone_without_spec)]
 #[derive(Debug, Clone)]
 enum UnitIntAtom {
     UnitCmp {
@@ -2046,6 +2054,175 @@ enum UnitIntFormula {
     Conj(Box<UnitIntFormula>, Box<UnitIntFormula>),
     Disj(Box<UnitIntFormula>, Box<UnitIntFormula>),
 }
+
+// A block of same-direction unit inequalities is true sufficiently far
+// along one ray, even when restricted to multiples of the scaling factor.
+// No cut enumeration or symbolic disjunction is needed for such a block.
+spec fn unit_holds(f: UnitIntFormula, env: Seq<int>, z: int) -> bool
+    decreases f,
+{
+    match f {
+        UnitIntFormula::Atom(UnitIntAtom::UnitCmp { op, g }) =>
+            cmp_eval_int_spec(op, z + presburger_eval_affine(g, env), 0),
+        UnitIntFormula::Atom(UnitIntAtom::FreeCmp { op, g }) =>
+            cmp_eval_int_spec(op, presburger_eval_affine(g, env), 0),
+        UnitIntFormula::Atom(UnitIntAtom::UnitCongr { g, m, rem }) =>
+            m > 0 && (z + presburger_eval_affine(g, env)) % (m as int) == rem.view_int() % (m as int),
+        UnitIntFormula::Atom(UnitIntAtom::FreeCongr { g, m, rem }) =>
+            m > 0 && presburger_eval_affine(g, env) % (m as int) == rem.view_int() % (m as int),
+        UnitIntFormula::Neg(p) => !unit_holds(*p, env, z),
+        UnitIntFormula::Conj(p,q) => unit_holds(*p, env, z) && unit_holds(*q, env, z),
+        UnitIntFormula::Disj(p,q) => unit_holds(*p, env, z) || unit_holds(*q, env, z),
+    }
+}
+
+spec fn unit_one_sided(f: UnitIntFormula, up: bool) -> bool
+    decreases f,
+{
+    match f {
+        UnitIntFormula::Atom(UnitIntAtom::UnitCmp { op, .. }) => match op {
+            CmpOp::Gt | CmpOp::Ge => up,
+            CmpOp::Lt | CmpOp::Le => !up,
+            CmpOp::Ne => true,
+            CmpOp::Eq => false,
+        },
+        UnitIntFormula::Conj(p,q) | UnitIntFormula::Disj(p,q) =>
+            unit_one_sided(*p,up) && unit_one_sided(*q,up),
+        _ => false,
+    }
+}
+
+spec fn unit_threshold(f: UnitIntFormula, env: Seq<int>) -> int
+    decreases f,
+{
+    match f {
+        UnitIntFormula::Atom(UnitIntAtom::UnitCmp { g, .. }) => {
+            let a = presburger_eval_affine(g, env);
+            if a < 0 { 1 - a } else { 1 + a }
+        },
+        UnitIntFormula::Conj(p,q) | UnitIntFormula::Disj(p,q) =>
+            unit_threshold(*p,env) + unit_threshold(*q,env),
+        _ => 0,
+    }
+}
+
+proof fn lemma_unit_ray(f: UnitIntFormula, env: Seq<int>, up: bool, z: int)
+    requires unit_one_sided(f,up),
+    ensures
+        unit_threshold(f,env) > 0,
+        (if up { z } else { -z }) >= unit_threshold(f,env) ==> unit_holds(f,env,z),
+    decreases f,
+{
+    match f {
+        UnitIntFormula::Conj(p,q) | UnitIntFormula::Disj(p,q) => {
+            lemma_unit_ray(*p,env,up,z);
+            lemma_unit_ray(*q,env,up,z);
+        },
+        _ => {},
+    }
+}
+
+spec fn unit_has_multiple(f: UnitIntFormula, env: Seq<int>, m: int) -> bool {
+    exists|k: int| #[trigger] unit_holds(f,env,k*m)
+}
+
+proof fn lemma_unit_multiple(f: UnitIntFormula, up: bool, m: int)
+    requires unit_one_sided(f,up), m > 0,
+    ensures forall|env: Seq<int>| #[trigger] unit_has_multiple(f,env,m),
+{
+    assert forall|env: Seq<int>| #[trigger] unit_has_multiple(f,env,m) by {
+        let r = unit_threshold(f,env);
+        let k = if up { r } else { -r };
+        lemma_unit_ray(f,env,up,k*m);
+        assert((if up { k*m } else { -(k*m) }) >= r) by (nonlinear_arith)
+            requires m >= 1, r > 0, k == if up { r } else { -r };
+        assert(unit_holds(f,env,k*m));
+    }
+}
+
+spec fn unit_size(f: UnitIntFormula) -> nat
+    decreases f,
+{
+    match f {
+        UnitIntFormula::Conj(p,q) | UnitIntFormula::Disj(p,q) => 1 + unit_size(*p) + unit_size(*q),
+        _ => 1,
+    }
+}
+
+spec fn unit_pending(stack: Seq<&UnitIntFormula>, up: bool) -> bool
+    decreases stack.len(),
+{
+    stack.len() == 0 || (unit_one_sided(*stack.last(),up) && unit_pending(stack.drop_last(),up))
+}
+
+spec fn unit_work(stack: Seq<&UnitIntFormula>) -> nat
+    decreases stack.len(),
+{
+    if stack.len() == 0 { 0 } else { unit_size(*stack.last()) + unit_work(stack.drop_last()) }
+}
+
+proof fn unit_push(stack: Seq<&UnitIntFormula>, f: &UnitIntFormula, up: bool)
+    ensures
+        unit_pending(stack.push(f),up) == (unit_one_sided(*f,up) && unit_pending(stack,up)),
+        unit_work(stack.push(f)) == unit_work(stack) + unit_size(*f),
+{
+    assert(stack.push(f).drop_last() =~= stack);
+}
+
+fn unit_ray(f: &UnitIntFormula, up: bool) -> (ok: bool)
+    ensures ok == unit_one_sided(*f,up),
+{
+    let mut work = Vec::new();
+    proof { unit_push(work@,f,up); }
+    work.push(f);
+    while work.len() > 0
+        invariant unit_pending(work@,up) == unit_one_sided(*f,up),
+        decreases unit_work(work@),
+    {
+        let ghost before = work@;
+        let node = work.pop().unwrap();
+        assert(node == before.last());
+        assert(work@ == before.drop_last());
+        match node {
+            UnitIntFormula::Atom(UnitIntAtom::UnitCmp { op, .. }) => {
+                let holds = match op {
+                    CmpOp::Gt | CmpOp::Ge => up,
+                    CmpOp::Lt | CmpOp::Le => !up,
+                    CmpOp::Ne => true,
+                    CmpOp::Eq => false,
+                };
+                if !holds { return false; }
+            },
+            UnitIntFormula::Conj(p,q) | UnitIntFormula::Disj(p,q) => {
+                proof {
+                    unit_push(work@,&**q,up);
+                    unit_push(work@.push(&**q),&**p,up);
+                }
+                work.push(&**q);
+                work.push(&**p);
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn unit_has_unbounded_solution(f: &UnitIntFormula, scale: usize) -> (ok: bool)
+    ensures ok ==> forall|env: Seq<int>| #[trigger] unit_has_multiple(*f,env,scale as int),
+{
+    if scale == 0 || scale > MAX_LIA_ENUM_PERIOD { return false; }
+    if unit_ray(f,true) {
+        proof { lemma_unit_multiple(*f,true,scale as int); }
+        true
+    } else if unit_ray(f,false) {
+        proof { lemma_unit_multiple(*f,false,scale as int); }
+        true
+    } else {
+        false
+    }
+}
+
+} // verus!
 
 fn trivial_unit_int_leaf() -> UnitIntFormula {
     UnitIntFormula::Atom(UnitIntAtom::FreeCmp {
@@ -2307,12 +2484,15 @@ impl UnitIntFormula {
         }
     }
 
-    fn period(&self) -> Option<usize> {
+    fn period(&self, include_free: bool) -> Option<usize> {
         let mut acc = 1usize;
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
             match node {
                 UnitIntFormula::Atom(UnitIntAtom::UnitCongr { m, .. }) => {
+                    acc = lcm_checked_usize(acc, *m)?;
+                }
+                UnitIntFormula::Atom(UnitIntAtom::FreeCongr { m, .. }) if include_free => {
                     acc = lcm_checked_usize(acc, *m)?;
                 }
                 UnitIntFormula::Atom(_) => {}
@@ -2421,6 +2601,115 @@ fn and_all_int(iter: impl Iterator<Item = QFIntFormula>) -> QFIntFormula {
         QFIntFormula::verum()
     } else {
         reduce_balanced(items, qf_conj_folded)
+    }
+}
+
+// This is a strategy threshold for a single vector of disjuncts, in bytes.
+// A successful reservation on an overcommitting host does not imply that
+// the vector (let alone the substituted trees) will fit in physical memory.
+// Public symbolic elimination still constructs a formula, without this hint.
+const EAGER_PAIR_BYTES: usize = 16 * 1024 * 1024;
+
+// Keep arithmetic errors, invalid moduli and unsupported periods distinct
+// from the choice to stream and from an actual storage failure.
+enum ProjectionFailure {
+    Compile(LiaCompileError),
+    CandidateStorage,
+    PreferStream,
+}
+
+impl From<LiaCompileError> for ProjectionFailure {
+    fn from(error: LiaCompileError) -> Self {
+        Self::Compile(error)
+    }
+}
+
+impl ProjectionFailure {
+    fn public_error(self) -> LiaCompileError {
+        match self {
+            Self::Compile(error) => error,
+            Self::PreferStream | Self::CandidateStorage => LiaCompileError::ModulusPeriodOverflow,
+        }
+    }
+}
+
+struct CooperCandidates {
+    psi: UnitIntFormula,
+    cuts: Vec<ConstIntAffineExpr>,
+    period: usize,
+    twice_period: usize,
+}
+
+impl CooperCandidates {
+    fn new(scaled: UnitIntFormula, lcm_coeff: usize) -> Result<Self, LiaCompileError> {
+        let div_cond = UnitIntFormula::Atom(UnitIntAtom::UnitCongr {
+            g: ConstIntAffineExpr::Const(ExactInt::zero()),
+            m: lcm_coeff,
+            rem: ExactInt::zero(),
+        });
+        let psi = UnitIntFormula::Conj(Box::new(div_cond), Box::new(scaled));
+        let period = psi
+            .period(false)
+            .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
+        if period > MAX_LIA_ENUM_PERIOD {
+            return Err(LiaCompileError::ModulusPeriodOverflow);
+        }
+        let mut raw_cuts = Vec::new();
+        psi.collect_cuts(&mut raw_cuts);
+        let mut keyed_cuts = Vec::with_capacity(raw_cuts.len());
+        for c in raw_cuts {
+            let norm_c = c.canonicalize()?;
+            let key = norm_c.sort_key();
+            keyed_cuts.push((key, norm_c));
+        }
+        keyed_cuts.sort_by(|a, b| a.0.cmp(&b.0));
+        keyed_cuts.dedup_by(|a, b| a.0 == b.0);
+        let cuts: Vec<ConstIntAffineExpr> = keyed_cuts.into_iter().map(|(_, c)| c).collect();
+
+        let twice_period = period
+            .checked_mul(2)
+            .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
+        Ok(Self { psi, cuts, period, twice_period })
+    }
+
+    // Both consumers use the base residues and the inclusive [-M, M]
+    // cut neighborhoods, including the scaling divisibility constraint.
+    fn substitutions(&self) -> impl Iterator<Item = QFIntFormula> + '_ {
+        let residues = (0..self.period).map(|r| {
+            self.psi.subst(&ConstIntAffineExpr::Const(ExactInt::from_usize(r)))
+        });
+        let radius = ExactInt::from_usize(self.period);
+        let offsets = self.cuts.iter().flat_map(move |cut| {
+            let radius = radius.clone();
+            (0..=self.twice_period).map(move |k| {
+                let delta = ExactInt::from_usize(k).sub(&radius);
+                let t = ConstIntAffineExpr::add_s(cut.clone(), ConstIntAffineExpr::Const(delta));
+                self.psi.subst(&t)
+            })
+        });
+        residues.chain(offsets)
+    }
+
+    fn materialize(&self, eager_bytes: usize) -> Result<QFIntFormula, ProjectionFailure> {
+        let total = self.twice_period.checked_add(1)
+            .and_then(|width| self.cuts.len().checked_mul(width))
+            .and_then(|count| self.period.checked_add(count))
+            .ok_or(ProjectionFailure::CandidateStorage)?;
+        if eager_bytes != usize::MAX && total > eager_bytes / std::mem::size_of::<QFIntFormula>() {
+            return Err(ProjectionFailure::PreferStream);
+        }
+        let mut disjuncts = Vec::new();
+        // try_reserve_exact also checks the byte size and isize::MAX limit.
+        disjuncts.try_reserve_exact(total)
+            .map_err(|_| ProjectionFailure::CandidateStorage)?;
+        for sub in self.substitutions() {
+            match sub.as_const_bool_shallow() {
+                Some(true) => return Ok(QFIntFormula::verum()),
+                Some(false) => {}
+                None => disjuncts.push(sub),
+            }
+        }
+        Ok(or_all_int(disjuncts.into_iter()))
     }
 }
 
@@ -3172,7 +3461,10 @@ impl QFIntFormula {
         Ok(vals.pop().unwrap())
     }
 
-    fn symbolic_elim_1_core_norm(norm: QFIntFormula) -> Result<QFIntFormula, LiaCompileError> {
+    fn symbolic_elim_1_core_norm(
+        norm: QFIntFormula,
+        eager_bytes: usize,
+    ) -> Result<QFIntFormula, ProjectionFailure> {
         if let Some(b) = norm.as_const_bool_shallow() {
             return Ok(QFIntFormula::from_bool(b));
         }
@@ -3191,80 +3483,88 @@ impl QFIntFormula {
         }
         let lcm_coeff = norm.coeff_lcm()?;
         let scaled = UnitIntFormula::scale_formula(lcm_coeff, &norm)?;
-        let div_cond = UnitIntFormula::Atom(UnitIntAtom::UnitCongr {
-            g: ConstIntAffineExpr::Const(ExactInt::zero()),
-            m: lcm_coeff,
-            rem: ExactInt::zero(),
-        });
-        let psi = UnitIntFormula::Conj(Box::new(div_cond), Box::new(scaled));
-        let period = psi
-            .period()
-            .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
-        if period > MAX_LIA_ENUM_PERIOD {
-            return Err(LiaCompileError::ModulusPeriodOverflow);
+        if unit_has_unbounded_solution(&scaled, lcm_coeff) {
+            return Ok(QFIntFormula::verum());
         }
-        let mut raw_cuts = Vec::new();
-        psi.collect_cuts(&mut raw_cuts);
-        let mut keyed_cuts = Vec::with_capacity(raw_cuts.len());
-        for c in raw_cuts {
-            let norm_c = c.canonicalize()?;
-            let key = norm_c.sort_key();
-            keyed_cuts.push((key, norm_c));
-        }
-        keyed_cuts.sort_by(|a, b| a.0.cmp(&b.0));
-        keyed_cuts.dedup_by(|a, b| a.0 == b.0);
-        let cuts: Vec<ConstIntAffineExpr> = keyed_cuts.into_iter().map(|(_, c)| c).collect();
+        CooperCandidates::new(scaled, lcm_coeff)?.materialize(eager_bytes)
+    }
 
-        let twice_period = period
-            .checked_mul(2)
-            .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
-        let twice_period_p1 = twice_period
-            .checked_add(1)
-            .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
-        let cuts_cap = cuts
-            .len()
-            .checked_mul(twice_period_p1)
-            .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
-        let total_cap = period
-            .checked_add(cuts_cap)
-            .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
-        let byte_cap = total_cap
-            .checked_mul(std::mem::size_of::<QFIntFormula>())
-            .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
-        if byte_cap > isize::MAX as usize {
-            return Err(LiaCompileError::ModulusPeriodOverflow);
+    // For ∃y. ¬∃z. P(z,y), all substitutions must fail at the SAME y.
+    // Probe the original one-dimensional problem at that y. Never negate
+    // individual existential decisions on unrelated outer witnesses.
+    fn decide_alternating_pair(
+        &self,
+        candidates: &CooperCandidates,
+    ) -> Result<(bool, LiaRqcTierUsed), LiaCompileError> {
+        let decide_at = |y: &ExactInt| {
+            let inner = self.linearize(std::slice::from_ref(y))
+                .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
+            tiered_lia_decide_1(&inner)
+        };
+        let (has_inner, mut last_tier) = decide_at(&ExactInt::zero())?;
+        if !has_inner {
+            return Ok((true, last_tier));
         }
 
-        let mut disjuncts = Vec::new();
-        disjuncts
-            .try_reserve_exact(total_cap)
-            .map_err(|_| LiaCompileError::ModulusPeriodOverflow)?;
-        for r in 0..period {
-            let t = ConstIntAffineExpr::Const(ExactInt::from_usize(r));
-            let sub = psi.subst(&t);
-            match sub.as_const_bool_shallow() {
-                Some(true) => return Ok(QFIntFormula::verum()),
-                Some(false) => {}
-                None => disjuncts.push(sub),
+        // Every substituted congruence retains its original scaled modulus.
+        // Include constraints independent of z since they may still depend on y.
+        let period = candidates.psi.period(true)
+            .filter(|m| *m > 0 && *m <= MAX_LIA_ENUM_PERIOD)
+            .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
+        for k in 1..period {
+            let (sat, tier) = decide_at(&ExactInt::from_usize(k))?;
+            if !sat {
+                return Ok((true, tier));
             }
+            last_tier = tier;
         }
-        let m_int = ExactInt::from_usize(period);
-        for g in &cuts {
-            for k in 0..=twice_period {
-                let delta = ExactInt::from_usize(k).sub(&m_int);
-                let t = ConstIntAffineExpr::add_s(g.clone(), ConstIntAffineExpr::Const(delta));
-                let sub = psi.subst(&t);
-                match sub.as_const_bool_shallow() {
-                    Some(true) => return Ok(QFIntFormula::verum()),
-                    Some(false) => {}
-                    None => disjuncts.push(sub),
+        // One singleton block at a time covers both tails and every gap
+        // between consecutive cuts. Keep the cuts, never the substituted trees.
+        let mut visited = BTreeSet::new();
+        for sub in candidates.substitutions() {
+            let outer = sub.linearize(&[]).ok_or(LiaCompileError::ModulusPeriodOverflow)?;
+            for cut in outer.cuts_of() {
+                if !visited.insert(cut.clone()) {
+                    continue;
+                }
+                for y in crate::lia_rqc::try_build_lia_sample_points(&[cut], period)? {
+                    let (sat, tier) = decide_at(&y)?;
+                    if !sat {
+                        return Ok((true, tier));
+                    }
+                    last_tier = tier;
                 }
             }
         }
-        Ok(or_all_int(disjuncts.into_iter()))
+        Ok((false, last_tier))
     }
 
-    fn symbolic_elim_1_norm(norm: QFIntFormula) -> Result<QFIntFormula, LiaCompileError> {
+    fn decide_streamed_pair(&self, negate_inner: bool) -> Result<(bool, LiaRqcTierUsed), LiaCompileError> {
+        // Rebuild from the complete matrix. The factored form used by symbolic
+        // elimination can leave guards that depend on the outer witness.
+        let scale = self.coeff_lcm()?;
+        let scaled = UnitIntFormula::scale_formula(scale, self)?;
+        let candidates = CooperCandidates::new(scaled, scale)?;
+        if negate_inner {
+            return self.decide_alternating_pair(&candidates);
+        }
+        let mut last_tier = LiaRqcTierUsed::Helly { probed_excl: false };
+        for sub in candidates.substitutions() {
+            let outer = sub.canonicalize()?.linearize(&[])
+                .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
+            let (sat, tier) = tiered_lia_decide_1(&outer)?;
+            if sat {
+                return Ok((true, tier));
+            }
+            last_tier = tier;
+        }
+        Ok((false, last_tier))
+    }
+
+    fn symbolic_elim_1_norm(
+        norm: QFIntFormula,
+        eager_bytes: usize,
+    ) -> Result<QFIntFormula, ProjectionFailure> {
 
         enum Op {
             Enter(ElimIntNode),
@@ -3361,19 +3661,19 @@ impl QFIntFormula {
                                     ops.push(Op::Enter(only));
                                     continue;
                                 }
-                                let dep_elim = Self::symbolic_elim_1_core_norm(only.into_qf())?;
+                                let dep_elim = Self::symbolic_elim_1_core_norm(only.into_qf(), eager_bytes)?;
                                 vals.push(qf_conj_folded(free_guard, dep_elim));
                             } else {
                                 let core = and_all_int(
                                     dep_factors.into_iter().map(ElimIntNode::into_qf),
                                 );
-                                let dep_elim = Self::symbolic_elim_1_core_norm(core)?;
+                                let dep_elim = Self::symbolic_elim_1_core_norm(core, eager_bytes)?;
                                 vals.push(qf_conj_folded(free_guard, dep_elim));
                             }
                         }
                         ElimIntKind::Other(raw) => {
                             let taken = std::mem::replace(raw, trivial_qf_int_leaf());
-                            vals.push(Self::symbolic_elim_1_core_norm(taken)?);
+                            vals.push(Self::symbolic_elim_1_core_norm(taken, eager_bytes)?);
                         }
                     }
                 }
@@ -3411,7 +3711,7 @@ impl QFIntFormula {
     /// exponential CNF-to-DNF distribution.
     pub fn symbolic_elim_1(&self) -> Result<QFIntFormula, LiaCompileError> {
         let norm = self.canonicalize()?;
-        Self::symbolic_elim_1_norm(norm)
+        Self::symbolic_elim_1_norm(norm, usize::MAX).map_err(ProjectionFailure::public_error)
     }
 
     pub fn symbolic_elim_many(&self, count: usize) -> Result<QFIntFormula, LiaCompileError> {
@@ -3885,73 +4185,6 @@ impl ParametricLiaMatrix {
         true
     }
 
-    fn collect_moduli_and_cmp_count(&self, lcm_mod: &mut BigInt, cmp_count: &mut usize) -> bool {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                ParametricLiaMatrix::Atom(ParametricLiaAtom::Cmp { .. }) => {
-                    if let Some(next) = cmp_count.checked_add(1) {
-                        *cmp_count = next;
-                    } else {
-                        return false;
-                    }
-                }
-                ParametricLiaMatrix::Atom(ParametricLiaAtom::Congr { modulus, .. }) => {
-                    if *modulus == 0 {
-                        return false;
-                    }
-                    *lcm_mod = bigint_lcm(lcm_mod, &BigInt::from(*modulus));
-                }
-                ParametricLiaMatrix::Neg(p) => stack.push(p),
-                ParametricLiaMatrix::Conj(p, q) | ParametricLiaMatrix::Disj(p, q) => {
-                    stack.push(q);
-                    stack.push(p);
-                }
-            }
-        }
-        true
-    }
-
-    pub fn is_wf(&self) -> bool {
-        let mut lcm_mod = BigInt::from(1);
-        let mut cmp_count = 0usize;
-        if !self.collect_moduli_and_cmp_count(&mut lcm_mod, &mut cmp_count) {
-            return false;
-        }
-        if !self.is_pure_conj() {
-            let max_period = BigInt::from(MAX_LIA_ENUM_PERIOD);
-            if lcm_mod > max_period {
-                return false;
-            }
-            let Ok(period) = usize::try_from(&lcm_mod) else {
-                return false;
-            };
-            if period
-                .checked_mul(2)
-                .and_then(|x| x.checked_add(1))
-                .is_none()
-            {
-                return false;
-            }
-            let Some(period_p1) = period.checked_add(1) else {
-                return false;
-            };
-            let Some(cuts_p1) = cmp_count.checked_add(1) else {
-                return false;
-            };
-            let Some(max_samples) = cuts_p1.checked_mul(period_p1) else {
-                return false;
-            };
-            let Some(byte_cap) = max_samples.checked_mul(std::mem::size_of::<ExactInt>()) else {
-                return false;
-            };
-            if byte_cap > isize::MAX as usize {
-                return false;
-            }
-        }
-        true
-    }
-
     pub fn compile(f: &IntFormula) -> Result<Option<Self>, LiaCompileError> {
         enum Op<'a> {
             Enter(&'a IntFormula),
@@ -4095,6 +4328,396 @@ pub enum LiaQueryPlan {
     Next(Interval, Box<LiaQueryPlan>),
     Eventually(Interval, Box<LiaQueryPlan>),
     Until(Interval, Box<LiaQueryPlan>, Box<LiaQueryPlan>),
+}
+
+// An affine expression with the first variable left symbolic.
+spec fn axis_binary(sub: bool, lhs: (int, int), rhs: (int, int)) -> (int, int) {
+    if sub { (lhs.0 - rhs.0, lhs.1 - rhs.1) } else { (lhs.0 + rhs.0, lhs.1 + rhs.1) }
+}
+
+spec fn axis_scale(n: int, value: (int, int)) -> (int, int) {
+    (n * value.0, n * value.1)
+}
+
+spec fn axis_model(e: ConstIntAffineExpr, env: Seq<int>) -> (int, int)
+    decreases e,
+{
+    match e {
+        ConstIntAffineExpr::Const(n) => (0, n.view_int()),
+        ConstIntAffineExpr::Var(i) => if i == 0 { (1, 0) }
+            else { (0, presburger_env_at(env, (i - 1) as usize)) },
+        ConstIntAffineExpr::Add(l, r) => axis_binary(false, axis_model(*l, env), axis_model(*r, env)),
+        ConstIntAffineExpr::Sub(l, r) => axis_binary(true, axis_model(*l, env), axis_model(*r, env)),
+        ConstIntAffineExpr::Smul(n, p) => axis_scale(n.view_int(), axis_model(*p, env)),
+    }
+}
+
+proof fn lemma_axis_model(e: ConstIntAffineExpr, env: Seq<int>, z: int)
+    ensures presburger_eval_affine(e, seq![z] + env)
+        == axis_model(e, env).0 * z + axis_model(e, env).1,
+    decreases e,
+{
+    match e {
+        ConstIntAffineExpr::Const(_) => {},
+        ConstIntAffineExpr::Var(i) => {
+            if i == 0 {
+                assert((seq![z] + env)[0] == z);
+            } else if (i as int) <= env.len() {
+                assert((seq![z] + env)[i as int] == env[i as int - 1]);
+            }
+        },
+        ConstIntAffineExpr::Add(l, r) | ConstIntAffineExpr::Sub(l, r) => {
+            lemma_axis_model(*l, env, z);
+            lemma_axis_model(*r, env, z);
+            let a = axis_model(*l, env).0;
+            let b = axis_model(*r, env).0;
+            assert((a+b)*z == a*z+b*z && (a-b)*z == a*z-b*z) by (nonlinear_arith);
+        },
+        ConstIntAffineExpr::Smul(n, p) => {
+            lemma_axis_model(*p, env, z);
+            let n = n.view_int();
+            let a = axis_model(*p, env).0;
+            let b = axis_model(*p, env).1;
+            assert(n*(a*z+b) == (n*a)*z+n*b) by (nonlinear_arith);
+        },
+    }
+}
+
+enum AxisFrame<'a> {
+    Scale(&'a ExactInt),
+    Left(bool, &'a ConstIntAffineExpr),
+    Right(bool, ExactInt, ExactInt),
+}
+
+spec fn axis_apply(stack: Seq<AxisFrame>, value: (int, int), env: Seq<int>) -> (int, int)
+    decreases stack.len(),
+{
+    if stack.len() == 0 { value } else {
+        let next = match stack.last() {
+            AxisFrame::Scale(n) => axis_scale(n.view_int(), value),
+            AxisFrame::Left(sub, r) => axis_binary(sub, value, axis_model(*r, env)),
+            AxisFrame::Right(sub, a, b) => axis_binary(sub, (a.view_int(), b.view_int()), value),
+        };
+        axis_apply(stack.drop_last(), next, env)
+    }
+}
+
+spec fn axis_size(e: ConstIntAffineExpr) -> nat
+    decreases e,
+{
+    match e {
+        ConstIntAffineExpr::Add(l, r) | ConstIntAffineExpr::Sub(l, r) =>
+            3 + axis_size(*l) + axis_size(*r),
+        ConstIntAffineExpr::Smul(_, p) => 2 + axis_size(*p),
+        _ => 1,
+    }
+}
+
+spec fn axis_work(stack: Seq<AxisFrame>) -> nat
+    decreases stack.len(),
+{
+    if stack.len() == 0 { 0 } else {
+        axis_work(stack.drop_last()) + match stack.last() {
+            AxisFrame::Left(_, r) => 2 + axis_size(*r),
+            _ => 1nat,
+        }
+    }
+}
+
+proof fn lemma_axis_push(stack: Seq<AxisFrame>, frame: AxisFrame)
+    ensures
+        stack.push(frame).drop_last() == stack,
+        stack.push(frame).last() == frame,
+{
+    assert(stack.push(frame).drop_last() =~= stack);
+}
+
+spec fn axis_values(env: Seq<ExactInt>) -> Seq<int> {
+    env.map_values(|v: ExactInt| v.view_int())
+}
+
+fn affine_axis(e: &ConstIntAffineExpr, env: &[ExactInt]) -> (out: (ExactInt, ExactInt))
+    ensures
+        forall|z: int| #[trigger] presburger_eval_affine(
+            *e, seq![z] + axis_values(env@)
+        ) == out.0.view_int() * z + out.1.view_int(),
+{
+    let ghost inputs = axis_values(env@);
+    let mut stack: Vec<AxisFrame> = Vec::new();
+    let mut next = Some(e);
+    let mut value = (ExactInt::zero(), ExactInt::zero());
+    loop
+        invariant
+            inputs == axis_values(env@),
+            axis_apply(stack@, match next {
+                Some(node) => axis_model(*node, inputs),
+                None => (value.0.view_int(), value.1.view_int()),
+            }, inputs) == axis_model(*e, inputs),
+        decreases axis_work(stack@) + match next {
+            Some(node) => axis_size(*node),
+            None => 0nat,
+        },
+    {
+        if let Some(node) = next {
+            next = None;
+            match node {
+                ConstIntAffineExpr::Const(n) => value = (ExactInt::zero(), n.clone_int()),
+                ConstIntAffineExpr::Var(i) => {
+                    if *i == 0 {
+                        value = (ExactInt::one(), ExactInt::zero());
+                    } else {
+                        let j = *i - 1;
+                        value = (ExactInt::zero(), if j < env.len() {
+                            assert(inputs[j as int] == env@[j as int].view_int());
+                            env[j].clone_int()
+                        } else { ExactInt::zero() });
+                    }
+                },
+                ConstIntAffineExpr::Smul(n, p) => {
+                    proof { lemma_axis_push(stack@, AxisFrame::Scale(n)); }
+                    stack.push(AxisFrame::Scale(n));
+                    next = Some(&**p);
+                },
+                ConstIntAffineExpr::Add(l, r) | ConstIntAffineExpr::Sub(l, r) => {
+                    let sub = matches!(node, ConstIntAffineExpr::Sub(..));
+                    proof { lemma_axis_push(stack@, AxisFrame::Left(sub, &**r)); }
+                    stack.push(AxisFrame::Left(sub, &**r));
+                    next = Some(&**l);
+                },
+            }
+        } else if stack.len() == 0 {
+            proof {
+                assert forall|z: int| #[trigger] presburger_eval_affine(*e, seq![z] + inputs)
+                    == value.0.view_int() * z + value.1.view_int() by {
+                    lemma_axis_model(*e, inputs, z);
+                }
+            }
+            return value;
+        } else {
+            let ghost before = stack@;
+            let frame = stack.pop().unwrap();
+            assert(stack@ == before.drop_last());
+            assert(frame == before.last());
+            match frame {
+                AxisFrame::Scale(n) => value = (n.mul(&value.0), n.mul(&value.1)),
+                AxisFrame::Left(sub, r) => {
+                    proof { lemma_axis_push(stack@, AxisFrame::Right(sub, value.0, value.1)); }
+                    stack.push(AxisFrame::Right(sub, value.0, value.1));
+                    value = (ExactInt::zero(), ExactInt::zero());
+                    next = Some(r);
+                },
+                AxisFrame::Right(sub, a, b) => {
+                    value = if sub {
+                        (a.sub(&value.0), b.sub(&value.1))
+                    } else {
+                        (a.add(&value.0), b.add(&value.1))
+                    };
+                },
+            }
+        }
+    }
+}
+
+// A successful one-dimensional slice certifies a nested projection. Failure
+// to find a witness on that slice says nothing about the complete query.
+spec fn slice_truth(p: LiaQueryPlan, env: Seq<int>) -> bool
+    decreases p,
+{
+    match p {
+        LiaQueryPlan::Atom(a) => presburger_eval_const_atom(a,env),
+        LiaQueryPlan::Conj(a,b) => slice_truth(*a,env) && slice_truth(*b,env),
+        _ => false,
+    }
+}
+
+proof fn slice_truth_sound(p: LiaQueryPlan, env: Seq<int>, t: IntIndexedTrace, i: int, lo: int, hi: int)
+    requires slice_truth(p,env),
+    ensures presburger_eval_affine_query(p,t,i,lo,hi,env),
+    decreases p,
+{
+    if let LiaQueryPlan::Conj(a,b) = p {
+        slice_truth_sound(*a,env,t,i,lo,hi);
+        slice_truth_sound(*b,env,t,i,lo,hi);
+    }
+}
+
+spec fn slice_size(p: LiaQueryPlan) -> nat
+    decreases p,
+{
+    match p {
+        LiaQueryPlan::Conj(a,b) => 1 + slice_size(*a) + slice_size(*b),
+        _ => 1,
+    }
+}
+
+spec fn slice_work(stack: Seq<&LiaQueryPlan>) -> nat
+    decreases stack.len(),
+{
+    if stack.len() == 0 { 0 } else { slice_size(*stack.last()) + slice_work(stack.drop_last()) }
+}
+
+spec fn slice_pending(stack: Seq<&LiaQueryPlan>, env: Seq<int>) -> bool
+    decreases stack.len(),
+{
+    stack.len() == 0 || (slice_truth(*stack.last(),env) && slice_pending(stack.drop_last(),env))
+}
+
+spec fn slice_bounds(lower: Seq<ExactInt>, upper: Seq<ExactInt>, excl: Seq<ExactInt>, z: int) -> bool {
+    &&& forall|j: int| 0 <= j < lower.len() ==> (#[trigger] lower[j]).view_int() <= z
+    &&& forall|j: int| 0 <= j < upper.len() ==> z <= (#[trigger] upper[j]).view_int()
+    &&& !crate::lia_rqc::contains_int_elem(excl,z)
+}
+
+proof fn slice_push(stack: Seq<&LiaQueryPlan>, p: &LiaQueryPlan)
+    ensures
+        slice_work(stack.push(p)) == slice_work(stack) + slice_size(*p),
+        forall|env: Seq<int>| #[trigger] slice_pending(stack.push(p),env) ==
+            (slice_pending(stack,env) && slice_truth(*p,env)),
+{
+    assert(stack.push(p).drop_last() =~= stack);
+}
+
+fn slice_bound(op: CmpOp, lhs: &ConstIntAffineExpr, rhs: &ConstIntAffineExpr, env: &[ExactInt])
+    -> (res: crate::lia_rqc::LiaSplitBound)
+    ensures forall|z: int| #[trigger] res.holds_int_spec(z) ==> {
+        let v = seq![z] + axis_values(env@);
+        cmp_eval_int_spec(op,presburger_eval_affine(*lhs,v),presburger_eval_affine(*rhs,v))
+    },
+{
+    let (a,b) = affine_axis(lhs,env);
+    let (c,d) = affine_axis(rhs,env);
+    let res = crate::lia_rqc::lia_sign_split_bound(&a.sub(&c), &d.sub(&b), op);
+    assert forall|z: int| #[trigger] res.holds_int_spec(z) implies {
+        let v = seq![z] + axis_values(env@);
+        cmp_eval_int_spec(op,presburger_eval_affine(*lhs,v),presburger_eval_affine(*rhs,v))
+    } by {
+        assert((a.view_int()-c.view_int())*z == a.view_int()*z-c.view_int()*z) by (nonlinear_arith);
+    }
+    res
+}
+
+fn find_slice_witness(q: &LiaQueryPlan, env: &[ExactInt]) -> (found: Option<bool>)
+    ensures found.is_some() ==> exists|z: int|
+        #[trigger] slice_truth(*q,seq![z] + axis_values(env@)),
+{
+    let ghost vs = axis_values(env@);
+    let mut lower = Vec::new();
+    let mut upper = Vec::new();
+    let mut excl = Vec::new();
+    let mut stack = Vec::new();
+    proof { slice_push(stack@,q); }
+    stack.push(q);
+    while stack.len() > 0
+        invariant
+            vs == axis_values(env@),
+            forall|z: int| #[trigger] slice_bounds(lower@,upper@,excl@,z) &&
+                slice_pending(stack@,seq![z]+vs) ==> slice_truth(*q,seq![z]+vs),
+        decreases slice_work(stack@),
+    {
+        let ghost before = stack@;
+        let node = stack.pop().unwrap();
+        assert(stack@ == before.drop_last());
+        assert(node == before.last());
+        match node {
+            LiaQueryPlan::Conj(p,r) => {
+                proof {
+                    slice_push(stack@,&**r);
+                    slice_push(stack@.push(&**r),&**p);
+                }
+                stack.push(&**r);
+                stack.push(&**p);
+            },
+            LiaQueryPlan::Atom(ConstIntAtom::Cmp { op, lhs, rhs }) => {
+                let b = slice_bound(*op,lhs,rhs,env);
+                let ghost old_lo = lower@;
+                let ghost old_hi = upper@;
+                let ghost old_ex = excl@;
+                match b {
+                    crate::lia_rqc::LiaSplitBound::Guard(g) => if !g { return None; },
+                    crate::lia_rqc::LiaSplitBound::Lower(l) => lower.push(l),
+                    crate::lia_rqc::LiaSplitBound::Upper(h) => upper.push(h),
+                    crate::lia_rqc::LiaSplitBound::Exact(c) => {
+                        lower.push(c.clone_int());
+                        upper.push(c);
+                    },
+                    crate::lia_rqc::LiaSplitBound::Neq(e) => excl.push(e),
+                }
+                assert forall|z: int| #[trigger] slice_bounds(lower@,upper@,excl@,z) implies
+                    slice_bounds(old_lo,old_hi,old_ex,z) && slice_truth(*node,seq![z]+vs) by {
+                    if lower@.len() > old_lo.len() { assert(lower@[old_lo.len() as int].view_int() <= z); }
+                    if upper@.len() > old_hi.len() { assert(z <= upper@[old_hi.len() as int].view_int()); }
+                    if excl@.len() > old_ex.len() { assert(z != excl@[old_ex.len() as int].view_int()); }
+                    assert forall|j: int| 0 <= j < old_lo.len() implies (#[trigger] old_lo[j]).view_int() <= z by {
+                        assert(old_lo[j] == lower@[j]);
+                    }
+                    assert forall|j: int| 0 <= j < old_hi.len() implies z <= (#[trigger] old_hi[j]).view_int() by {
+                        assert(old_hi[j] == upper@[j]);
+                    }
+                    assert forall|j: int| 0 <= j < old_ex.len() implies z != (#[trigger] old_ex[j]).view_int() by {
+                        assert(old_ex[j] == excl@[j]);
+                    }
+                    assert(b.holds_int_spec(z));
+                }
+            },
+            _ => return None,
+        }
+    }
+    let (sat,probed) = crate::lia_rqc::lia_helly_decide_with_probe(
+        true, lower.as_slice(), upper.as_slice(), excl.as_slice());
+    if !sat { return None; }
+    proof {
+        let z = choose|z: int|
+            (forall|j: int| 0 <= j < lower@.len() ==> (#[trigger] lower@[j]).view_int() <= z)
+            && (forall|j: int| 0 <= j < upper@.len() ==> z <= (#[trigger] upper@[j]).view_int())
+            && !crate::lia_rqc::contains_int_elem(excl@,z);
+        assert(slice_bounds(lower@,upper@,excl@,z));
+        assert(slice_truth(*q,seq![z]+vs));
+    }
+    Some(probed)
+}
+
+fn project_on_zero_slice(f: &LiaQueryPlan, env: &[ExactInt]) -> (found: Option<bool>)
+    ensures found.is_some() ==> forall|t: IntIndexedTrace, i: int, lo: int, hi: int|
+        #[trigger] presburger_eval_affine_query(*f,t,i,lo,hi,axis_values(env@)),
+{
+    let LiaQueryPlan::Project(inner) = f else { return None; };
+    let LiaQueryPlan::Project(q) = &**inner else { return None; };
+    let mut extended = Vec::new();
+    extended.push(ExactInt::zero());
+    let mut i = 0;
+    while i < env.len()
+        invariant
+            i <= env@.len(),
+            extended@.len() == i + 1,
+            extended@[0].view_int() == 0,
+            forall|j: int| 0 < j <= i ==> (#[trigger] extended@[j]) == env@[j-1],
+        decreases env@.len() - i,
+    {
+        extended.push(env[i].clone_int());
+        i += 1;
+    }
+    let found = find_slice_witness(q,extended.as_slice());
+    if found.is_some() {
+        proof {
+            let outer = seq![0int]+axis_values(env@);
+            assert forall|k: int| 0 <= k < extended@.len() implies
+                #[trigger] axis_values(extended@)[k] == outer[k] by {
+                if k > 0 {
+                    assert(extended@[k] == env@[k-1]);
+                    assert(outer[k] == axis_values(env@)[k-1]);
+                }
+                assert(axis_values(extended@)[k] == extended@[k].view_int());
+            }
+            assert(axis_values(extended@) =~= outer);
+            let z = choose|z: int| #[trigger] slice_truth(**q,seq![z] + axis_values(extended@));
+            assert forall|t: IntIndexedTrace, j: int, lo: int, hi: int|
+                #[trigger] presburger_eval_affine_query(*f,t,j,lo,hi,axis_values(env@)) by {
+                slice_truth_sound(**q,seq![z]+outer,t,j,lo,hi);
+                assert(presburger_eval_affine_query(**inner,t,j,lo,hi,outer));
+            }
+        }
+    }
+    found
 }
 
 } // verus!
@@ -4875,43 +5498,22 @@ fn abstract_elim_project(
 
 fn check_exec_abstract(exec: &LiaExecutableQuery) -> Result<(), LiaCompileError> {
     let mut stack = vec![exec];
-    while let Some(node) = stack.pop() {
-        match node {
-            LiaExecutableQuery::Affine(plan) => {
+    loop {
+        match lia_admission_step(&mut stack) {
+            LiaAdmissionStep::Continue => {},
+            LiaAdmissionStep::Affine(plan) => {
                 let mut binders = Vec::new();
                 check_plan_abstract(plan, &mut binders, 0)?;
             }
-            LiaExecutableQuery::Parametric(matrix) => {
+            LiaAdmissionStep::Parametric(matrix) => {
                 if !matrix.is_wf() {
                     return Err(LiaCompileError::ModulusPeriodOverflow);
                 }
             }
-            LiaExecutableQuery::Neg(p) | LiaExecutableQuery::Adom(p) => {
-                stack.push(p);
-            }
-            LiaExecutableQuery::Conj(p, q) | LiaExecutableQuery::Disj(p, q) => {
-                stack.push(q);
-                stack.push(p);
-            }
-            LiaExecutableQuery::Prev(iv, p)
-            | LiaExecutableQuery::Next(iv, p)
-            | LiaExecutableQuery::Once(iv, p)
-            | LiaExecutableQuery::Eventually(iv, p) => {
-                if !iv.is_well_formed() {
-                    return Err(LiaCompileError::MalformedInterval);
-                }
-                stack.push(p);
-            }
-            LiaExecutableQuery::Since(iv, p, q) | LiaExecutableQuery::Until(iv, p, q) => {
-                if !iv.is_well_formed() {
-                    return Err(LiaCompileError::MalformedInterval);
-                }
-                stack.push(q);
-                stack.push(p);
-            }
+            LiaAdmissionStep::MalformedInterval => return Err(LiaCompileError::MalformedInterval),
+            LiaAdmissionStep::Done => return Ok(()),
         }
     }
-    Ok(())
 }
 
 impl LiaQueryPlan {
@@ -5635,6 +6237,54 @@ impl LiaQueryPlan {
         self.eval_local_unchecked(trace, i, env)
     }
 
+    fn eval_project(
+        &self,
+        trace: &IntIndexedTrace,
+        i: usize,
+        env: &[ExactInt],
+        eager_bytes: usize,
+    ) -> Result<(bool, LiaRqcTierUsed), LiaCompileError> {
+        let Self::Project(inner) = self else { unreachable!() };
+        let mut subs: Vec<Option<ExactInt>> = env.iter().rev().cloned().map(Some).collect();
+        subs.push(None);
+        let (next, negate_inner) = match &**inner {
+            Self::Neg(p) => (&**p, true),
+            p => (p, false),
+        };
+        let qf = if let Self::Project(matrix) = next {
+            // Mirror instantiate_with/ExitProject. Keep both bound coordinates
+            // symbolic and substitute all other inputs before eliminating z.
+            subs.push(None);
+            let formula = matrix.instantiate_with(trace, i, &mut subs)?.canonicalize()?;
+            let projected = match QFIntFormula::symbolic_elim_1_norm(formula.canonicalize()?, eager_bytes) {
+                Ok(qf) => qf,
+                Err(ProjectionFailure::Compile(error)) => return Err(error),
+                Err(reason) => {
+                    // One positive slice suffices. An empty slice proves nothing.
+                    if let Some(probed_excl) = project_on_zero_slice(self, env) {
+                        return Ok((true, LiaRqcTierUsed::Helly { probed_excl }));
+                    }
+                    match formula.decide_streamed_pair(negate_inner) {
+                        Ok(answer) => return Ok(answer),
+                        // Factoring may make a symbolic elimination feasible even
+                        // when the entire matrix has an excessive joint period.
+                        // A soft allocation budget must not reject such a query.
+                        Err(_) if matches!(reason, ProjectionFailure::PreferStream) => {
+                            formula.symbolic_elim_1()?
+                        }
+                        Err(_) => return Err(reason.public_error()),
+                    }
+                }
+            };
+            if negate_inner { qf_neg_folded(projected) } else { projected }
+        } else {
+            inner.instantiate_with(trace, i, &mut subs)?
+        };
+        let lra = qf.canonicalize()?.linearize(&[])
+            .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
+        tiered_lia_decide_1(&lra)
+    }
+
     fn eval_local_unchecked(
         &self,
         trace: &IntIndexedTrace,
@@ -5741,17 +6391,8 @@ impl LiaQueryPlan {
                                 ops.push(Op::Enter(p, cur_i));
                             }
                         }
-                        LiaQueryPlan::Project(inner) => {
-                            let mut subs: Vec<Option<ExactInt>> =
-                                cur_env.iter().rev().cloned().map(Some).collect();
-                            subs.push(None);
-                            let qf = inner
-                                .instantiate_with(trace, cur_i, &mut subs)?
-                                .canonicalize()?;
-                            let lra = qf
-                                .linearize(&[])
-                                .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
-                            vals.push(tiered_lia_decide_1(&lra)?);
+                        LiaQueryPlan::Project(_) => {
+                            vals.push(node.eval_project(trace, cur_i, cur_env, EAGER_PAIR_BYTES)?);
                         }
                         LiaQueryPlan::Prev(interval, p) => {
                             if cur_i > 0 {
@@ -6785,6 +7426,117 @@ spec fn affine_summary(q: LiaQueryPlan, binders: Seq<bool>) -> Admission
 }
 
 // (positive moduli, conjunction-only, number of comparisons, joint period).
+proof fn lemma_gcd_nonnegative(a: int, b: int)
+    requires
+        a >= 0,
+        b >= 0,
+    ensures
+        a_gcd(a, b) >= 0,
+        a + b > 0 ==> a_gcd(a, b) > 0
+            && a % a_gcd(a, b) == 0 && b % a_gcd(a, b) == 0,
+    decreases b,
+{
+    use vstd::arithmetic::div_mod::{
+        lemma_fundamental_div_mod, lemma_mod_bound, lemma_mod_multiples_vanish, lemma_mod_self_0,
+    };
+    if b == 0 {
+        assert(a_gcd(a, b) == a);
+        if a > 0 {
+            lemma_mod_self_0(a);
+            lemma_mod_multiples_vanish(0, 0, a);
+            assert(b % a == 0);
+        }
+    } else {
+        let r = a % b;
+        lemma_mod_bound(a, b);
+        lemma_gcd_nonnegative(b, r);
+        let g = a_gcd(b, r);
+        assert(a_gcd(a, b) == g);
+        assert(g > 0 && b % g == 0 && r % g == 0);
+        lemma_fundamental_div_mod(a, b);
+        lemma_fundamental_div_mod(b, g);
+        let q = a / b;
+        let f = b / g;
+        assert(a == g * (q * f) + r) by (nonlinear_arith)
+            requires a == b * q + r, b == g * f;
+        lemma_mod_multiples_vanish(q * f, r, g);
+        assert(a % g == r % g);
+    }
+}
+
+proof fn lemma_positive_lcm_bounds(a: int, b: int)
+    requires
+        a > 0,
+        b > 0,
+    ensures
+        a <= a_lcm(a, b),
+        b <= a_lcm(a, b),
+{
+    use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_small_mod};
+    lemma_gcd_nonnegative(a, b);
+    let g = a_gcd(a, b);
+    if b < g {
+        lemma_small_mod(b as nat, g as nat);
+    }
+    let q = a / g;
+    lemma_fundamental_div_mod(a, g);
+    assert(q > 0) by (nonlinear_arith)
+        requires a == g * q, g > 0, a > 0;
+    assert(a <= q * b && b <= q * b) by (nonlinear_arith)
+        requires a == g * q, g <= b, q >= 1, b > 0;
+}
+
+fn matrix_period_gcd(a: usize, b: usize) -> (gcd: usize)
+    ensures
+        gcd as int == a_gcd(a as int, b as int),
+{
+    let mut left = a;
+    let mut right = b;
+    while right != 0
+        invariant
+            a_gcd(left as int, right as int) == a_gcd(a as int, b as int),
+        decreases right,
+    {
+        let remainder = left % right;
+        proof {
+            assert(a_gcd(left as int, right as int) == a_gcd(right as int, remainder as int));
+        }
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
+spec fn matrix_bounded_period(period: Option<usize>, exact: int) -> bool {
+    exact >= 0 && match period {
+        Some(n) => n <= MAX_LIA_ENUM_PERIOD && n as int == exact,
+        None => exact > MAX_LIA_ENUM_PERIOD,
+    }
+}
+
+fn merge_matrix_period(left: Option<usize>, right: Option<usize>, Ghost(exact): Ghost<(int, int)>)
+    -> (period: Option<usize>)
+    requires
+        matrix_bounded_period(left, exact.0),
+        matrix_bounded_period(right, exact.1),
+    ensures
+        matrix_bounded_period(period, a_lcm(exact.0, exact.1)),
+{
+    if left == Some(0) || right == Some(0) {
+        return Some(0);
+    }
+    proof { lemma_positive_lcm_bounds(exact.0, exact.1); }
+    let (Some(a), Some(b)) = (left, right) else {
+        return None;
+    };
+    let gcd = matrix_period_gcd(a, b);
+    proof { lemma_gcd_nonnegative(exact.0, exact.1); }
+    match (a / gcd).checked_mul(b) {
+        Some(n) if n <= MAX_LIA_ENUM_PERIOD => Some(n),
+        _ => None,
+    }
+}
+
 spec fn matrix_stats(m: ParametricLiaMatrix) -> (bool, bool, int, int)
     decreases m,
 {
@@ -6813,6 +7565,300 @@ spec fn matrix_fits(m: ParametricLiaMatrix) -> bool {
         && (a.2 + 1) * (a.3 + 1) * vstd::layout::size_of::<ExactInt>() <= isize::MAX))
 }
 
+type MatrixFacts = (bool, bool, int, int);
+
+spec fn matrix_facts_neg(a: MatrixFacts) -> MatrixFacts {
+    (a.0, false, a.2, a.3)
+}
+
+spec fn matrix_facts_bin(a: MatrixFacts, b: MatrixFacts, conjunctive: bool) -> MatrixFacts {
+    (a.0 && b.0, conjunctive && a.1 && b.1, a.2 + b.2, a_lcm(a.3, b.3))
+}
+
+struct MatrixAdmissionStats {
+    valid: bool,
+    pure: bool,
+    cuts: Option<usize>,
+    period: Option<usize>,
+}
+
+impl MatrixAdmissionStats {
+    spec fn represents(self, facts: MatrixFacts) -> bool {
+        self.valid == facts.0 && self.pure == facts.1
+            && facts.2 >= 0
+            && (match self.cuts {
+                Some(n) => n as int == facts.2,
+                None => facts.2 > usize::MAX,
+            })
+            && matrix_bounded_period(self.period, facts.3)
+    }
+}
+
+fn merge_matrix_stats(
+    lhs: MatrixAdmissionStats, rhs: MatrixAdmissionStats, conjunctive: bool,
+    Ghost(a): Ghost<MatrixFacts>, Ghost(b): Ghost<MatrixFacts>,
+) -> (out: MatrixAdmissionStats)
+    requires
+        lhs.represents(a),
+        rhs.represents(b),
+    ensures
+        out.represents(matrix_facts_bin(a, b, conjunctive)),
+{
+    let cuts = match (lhs.cuts, rhs.cuts) {
+        (Some(c), Some(d)) => c.checked_add(d),
+        _ => None,
+    };
+    MatrixAdmissionStats {
+        valid: lhs.valid && rhs.valid,
+        pure: conjunctive && lhs.pure && rhs.pure,
+        cuts,
+        period: merge_matrix_period(lhs.period, rhs.period, Ghost((a.3, b.3))),
+    }
+}
+
+enum MatrixAdmissionFrame<'a> {
+    Left(&'a ParametricLiaMatrix, bool),
+    Right(MatrixAdmissionStats, Ghost<MatrixFacts>, bool),
+}
+
+spec fn matrix_apply_frame(frame: MatrixAdmissionFrame, active: MatrixFacts) -> MatrixFacts {
+    match frame {
+        MatrixAdmissionFrame::Left(right, conjunctive) =>
+            matrix_facts_bin(active, matrix_stats(*right), conjunctive),
+        MatrixAdmissionFrame::Right(_, lhs, conjunctive) =>
+            matrix_facts_bin(lhs@, active, conjunctive),
+    }
+}
+
+spec fn matrix_context(frames: Seq<MatrixAdmissionFrame>, active: MatrixFacts) -> MatrixFacts
+    decreases frames.len(),
+{
+    if frames.len() == 0 {
+        active
+    } else {
+        matrix_context(frames.drop_last(), matrix_apply_frame(frames.last(), active))
+    }
+}
+
+spec fn matrix_tree_size(matrix: ParametricLiaMatrix) -> nat
+    decreases matrix,
+{
+    match matrix {
+        ParametricLiaMatrix::Atom(_) => 1,
+        ParametricLiaMatrix::Neg(p) => 1 + matrix_tree_size(*p),
+        ParametricLiaMatrix::Conj(p, q) | ParametricLiaMatrix::Disj(p, q) =>
+            1 + matrix_tree_size(*p) + matrix_tree_size(*q),
+    }
+}
+
+spec fn matrix_frame_work(frame: MatrixAdmissionFrame) -> nat {
+    match frame {
+        MatrixAdmissionFrame::Left(q, _) => 2 + 3 * matrix_tree_size(*q),
+        _ => 1,
+    }
+}
+
+spec fn matrix_stack_work(frames: Seq<MatrixAdmissionFrame>) -> nat
+    decreases frames.len(),
+{
+    if frames.len() == 0 {
+        0
+    } else {
+        matrix_stack_work(frames.drop_last()) + matrix_frame_work(frames.last())
+    }
+}
+
+proof fn lemma_matrix_push(frames: Seq<MatrixAdmissionFrame>, frame: MatrixAdmissionFrame, active: MatrixFacts)
+    ensures
+        matrix_context(frames.push(frame), active)
+            == matrix_context(frames, matrix_apply_frame(frame, active)),
+        matrix_stack_work(frames.push(frame)) == matrix_stack_work(frames) + matrix_frame_work(frame),
+{
+    assert(frames.push(frame).drop_last() =~= frames);
+    assert(frames.push(frame).last() == frame);
+}
+
+spec fn matrix_active_work(matrix: Option<&ParametricLiaMatrix>) -> nat {
+    match matrix {
+        Some(q) => 3 * matrix_tree_size(*q),
+        None => 0,
+    }
+}
+
+proof fn lemma_matrix_invalid_context(frames: Seq<MatrixAdmissionFrame>, active: MatrixFacts)
+    requires
+        !active.0,
+    ensures
+        !matrix_context(frames, active).0,
+    decreases frames.len(),
+{
+    if frames.len() > 0 {
+        lemma_matrix_invalid_context(frames.drop_last(), matrix_apply_frame(frames.last(), active));
+    }
+}
+
+proof fn lemma_matrix_neg_context(frames: Seq<MatrixAdmissionFrame>, active: MatrixFacts)
+    ensures
+        matrix_context(frames, matrix_facts_neg(active)) == matrix_facts_neg(matrix_context(frames, active)),
+    decreases frames.len(),
+{
+    if frames.len() > 0 {
+        let frame = frames.last();
+        let fact = matrix_apply_frame(frame, active);
+        assert(matrix_apply_frame(frame, matrix_facts_neg(active)) == matrix_facts_neg(fact));
+        lemma_matrix_neg_context(frames.drop_last(), fact);
+    }
+}
+
+/// Evaluate the recursive summary using heap-backed continuation frames, so
+/// deeply nested matrices never recurse on the machine stack.
+fn matrix_admission_stats(root: &ParametricLiaMatrix) -> (stats: Option<MatrixAdmissionStats>)
+    ensures
+        match stats {
+            Some(info) => info.represents(matrix_stats(*root)),
+            None => !matrix_stats(*root).0,
+        },
+{
+    let mut frames: Vec<MatrixAdmissionFrame> = Vec::new();
+    let mut current = Some(root);
+    let mut value: Option<MatrixAdmissionStats> = None;
+    let mut saw_negation = false;
+    let ghost mut active = matrix_stats(*root);
+    loop
+        invariant
+            (if saw_negation { matrix_facts_neg(matrix_context(frames@, active)) }
+                else { matrix_context(frames@, active) }) == matrix_stats(*root),
+            forall|i: int| 0 <= i < frames@.len() ==> match #[trigger] frames@[i] {
+                MatrixAdmissionFrame::Right(stats, facts, _) => stats.represents(facts@),
+                _ => true,
+            },
+            match current {
+                Some(q) => active == matrix_stats(*q),
+                None => value.is_some() && value.unwrap().represents(active),
+            },
+        decreases matrix_stack_work(frames@) + matrix_active_work(current),
+    {
+        if let Some(q) = current {
+            match q {
+                ParametricLiaMatrix::Atom(ParametricLiaAtom::Cmp { .. }) => {
+                    current = None;
+                    value = Some(MatrixAdmissionStats {
+                        valid: true, pure: true, cuts: Some(1), period: Some(1),
+                    });
+                },
+                ParametricLiaMatrix::Atom(ParametricLiaAtom::Congr { modulus, .. }) => {
+                    if *modulus == 0 {
+                        proof { lemma_matrix_invalid_context(frames@, active); }
+                        return None;
+                    }
+                    let period = if *modulus <= MAX_LIA_ENUM_PERIOD { Some(*modulus) } else { None };
+                    current = None;
+                    value = Some(MatrixAdmissionStats {
+                        valid: *modulus > 0, pure: true, cuts: Some(0), period,
+                    });
+                },
+                ParametricLiaMatrix::Neg(p) => {
+                    proof {
+                        active = matrix_stats(**p);
+                        lemma_matrix_neg_context(frames@, active);
+                    }
+                    saw_negation = true;
+                    current = Some(p);
+                },
+                ParametricLiaMatrix::Conj(p, r) | ParametricLiaMatrix::Disj(p, r) => {
+                    let conjunctive = matches!(q, ParametricLiaMatrix::Conj(_, _));
+                    proof { active = matrix_stats(**p); }
+                    let frame = MatrixAdmissionFrame::Left(r, conjunctive);
+                    proof { lemma_matrix_push(frames@, frame, active); }
+                    frames.push(frame);
+                    current = Some(p);
+                },
+            }
+        } else {
+            let ghost previous = frames@;
+            let mut out = value.take().unwrap();
+            let Some(frame) = frames.pop() else {
+                out.pure = !saw_negation && out.pure;
+                return Some(out);
+            };
+            proof {
+                assert(frames@.push(frame) =~= previous);
+                lemma_matrix_push(frames@, frame, active);
+            }
+            match frame {
+                MatrixAdmissionFrame::Left(right, conjunctive) => {
+                    let frame = MatrixAdmissionFrame::Right(out, Ghost(active), conjunctive);
+                    proof {
+                        active = matrix_stats(*right);
+                        lemma_matrix_push(frames@, frame, active);
+                    }
+                    frames.push(frame);
+                    current = Some(right);
+                },
+                MatrixAdmissionFrame::Right(lhs, left_facts, conjunctive) => {
+                    let ghost a = left_facts@;
+                    value = Some(merge_matrix_stats(lhs, out, conjunctive, left_facts, Ghost(active)));
+                    proof { active = matrix_facts_bin(a, active, conjunctive); }
+                },
+            }
+        }
+    }
+}
+
+proof fn lemma_matrix_size_multiplication(cuts: int, period: int)
+    requires
+        cuts >= 0,
+        period >= 0,
+    ensures
+        cuts + 1 <= (cuts + 1) * (period + 1),
+        period + 1 <= (cuts + 1) * (period + 1),
+{
+    assert(cuts + 1 <= (cuts + 1) * (period + 1)
+        && period + 1 <= (cuts + 1) * (period + 1)) by (nonlinear_arith)
+        requires cuts >= 0, period >= 0;
+}
+
+fn check_matrix_admission(matrix: &ParametricLiaMatrix) -> (ok: bool)
+    ensures
+        ok == matrix_fits(*matrix),
+{
+    let Some(summary) = matrix_admission_stats(matrix) else {
+        return false;
+    };
+    if !summary.valid {
+        return false;
+    }
+    let Some(cuts) = summary.cuts else {
+        return false;
+    };
+    if summary.pure {
+        return true;
+    }
+    let Some(period) = summary.period else {
+        return false;
+    };
+    proof { lemma_matrix_size_multiplication(cuts as int, period as int); }
+    let Some(twice) = period.checked_mul(2) else {
+        return false;
+    };
+    if twice.checked_add(1).is_none() {
+        return false;
+    }
+    let Some(period_p1) = period.checked_add(1) else {
+        return false;
+    };
+    let Some(cuts_p1) = cuts.checked_add(1) else {
+        return false;
+    };
+    let Some(max_samples) = cuts_p1.checked_mul(period_p1) else {
+        return false;
+    };
+    let Some(bytes) = max_samples.checked_mul(std::mem::size_of::<ExactInt>()) else {
+        return false;
+    };
+    bytes <= isize::MAX as usize
+}
+
 pub closed spec fn lia_query_wf_spec(q: LiaExecutableQuery) -> bool
     decreases q,
 {
@@ -6831,6 +7877,115 @@ pub closed spec fn lia_query_wf_spec(q: LiaExecutableQuery) -> bool
             iv.well_formed_spec() && lia_query_wf_spec(*p) && lia_query_wf_spec(*r),
         LiaExecutableQuery::Until(iv, p, r) =>
             iv.well_formed_spec() && lia_query_wf_spec(*p) && lia_query_wf_spec(*r),
+    }
+}
+
+impl ParametricLiaMatrix {
+    pub fn is_wf(&self) -> (ok: bool)
+        ensures
+            ok == lia_query_wf_spec(LiaExecutableQuery::Parametric(*self)),
+    {
+        check_matrix_admission(self)
+    }
+}
+
+enum LiaAdmissionStep<'a> {
+    Continue,
+    Affine(&'a LiaQueryPlan),
+    Parametric(&'a ParametricLiaMatrix),
+    MalformedInterval,
+    Done,
+}
+
+spec fn pending_lia_admission(stack: Seq<&LiaExecutableQuery>) -> bool {
+    forall|i: int| 0 <= i < stack.len() ==> #[trigger] lia_query_wf_spec(*stack[i])
+}
+
+proof fn lemma_pending_lia_push(stack: Seq<&LiaExecutableQuery>, node: &LiaExecutableQuery)
+    ensures
+        pending_lia_admission(stack.push(node))
+            == (pending_lia_admission(stack) && lia_query_wf_spec(*node)),
+{
+    let next = stack.push(node);
+    if pending_lia_admission(next) {
+        assert(lia_query_wf_spec(*next[stack.len() as int]));
+        assert forall|i: int| 0 <= i < stack.len() implies #[trigger] lia_query_wf_spec(*stack[i]) by {
+            assert(stack[i] == next[i]);
+        };
+    }
+    if pending_lia_admission(stack) && lia_query_wf_spec(*node) {
+        assert forall|i: int| 0 <= i < next.len() implies #[trigger] lia_query_wf_spec(*next[i]) by {
+            if i < stack.len() {
+                assert(next[i] == stack[i]);
+            }
+        };
+    }
+}
+
+/// Refine the structural worklist independently of the two leaf policies.
+#[inline]
+fn lia_admission_step<'a>(stack: &mut Vec<&'a LiaExecutableQuery>) -> (step: LiaAdmissionStep<'a>)
+    ensures
+        match step {
+            LiaAdmissionStep::Continue => pending_lia_admission(old(stack)@)
+                == pending_lia_admission(final(stack)@),
+            LiaAdmissionStep::Affine(p) => pending_lia_admission(old(stack)@)
+                == (affine_summary(*p, Seq::empty()).ok && pending_lia_admission(final(stack)@)),
+            LiaAdmissionStep::Parametric(m) => pending_lia_admission(old(stack)@)
+                == (matrix_fits(*m) && pending_lia_admission(final(stack)@)),
+            LiaAdmissionStep::MalformedInterval => !pending_lia_admission(old(stack)@),
+            LiaAdmissionStep::Done => pending_lia_admission(old(stack)@),
+        },
+{
+    let ghost before = stack@;
+    let Some(node) = stack.pop() else {
+        return LiaAdmissionStep::Done;
+    };
+    proof {
+        assert(stack@.push(node) =~= before);
+        lemma_pending_lia_push(stack@, node);
+        reveal(lia_query_wf_spec);
+    }
+    match node {
+        LiaExecutableQuery::Affine(plan) => LiaAdmissionStep::Affine(plan),
+        LiaExecutableQuery::Parametric(matrix) => LiaAdmissionStep::Parametric(matrix),
+        LiaExecutableQuery::Neg(p) | LiaExecutableQuery::Adom(p) => {
+            proof { lemma_pending_lia_push(stack@, &**p); }
+            stack.push(p);
+            LiaAdmissionStep::Continue
+        },
+        LiaExecutableQuery::Conj(p, q) | LiaExecutableQuery::Disj(p, q) => {
+            proof {
+                lemma_pending_lia_push(stack@, &**q);
+                lemma_pending_lia_push(stack@.push(&**q), &**p);
+            }
+            stack.push(q);
+            stack.push(p);
+            LiaAdmissionStep::Continue
+        },
+        LiaExecutableQuery::Prev(iv, p)
+        | LiaExecutableQuery::Next(iv, p)
+        | LiaExecutableQuery::Once(iv, p)
+        | LiaExecutableQuery::Eventually(iv, p) => {
+            if !iv.is_well_formed() {
+                return LiaAdmissionStep::MalformedInterval;
+            }
+            proof { lemma_pending_lia_push(stack@, &**p); }
+            stack.push(p);
+            LiaAdmissionStep::Continue
+        },
+        LiaExecutableQuery::Since(iv, p, q) | LiaExecutableQuery::Until(iv, p, q) => {
+            if !iv.is_well_formed() {
+                return LiaAdmissionStep::MalformedInterval;
+            }
+            proof {
+                lemma_pending_lia_push(stack@, &**q);
+                lemma_pending_lia_push(stack@.push(&**q), &**p);
+            }
+            stack.push(q);
+            stack.push(p);
+            LiaAdmissionStep::Continue
+        },
     }
 }
 
@@ -7233,7 +8388,6 @@ pub fn compile_lia(f: &IntFormula) -> (res: Result<LiaCTRAPlan, LiaCompileError>
 
 /// Evaluate a certified Presburger CTRA plan on the horizon-local slice `[t_i - past, t_i + future]`
 /// (`CRV.evalLiaPlan`, `CRV.compileLIA_sound`, `CRV.IntFormula.int_horizon_locality`).
-#[verifier::external_body]
 pub fn eval_lia_plan(
     plan: &LiaCTRAPlan,
     trace: &IntIndexedTrace,
@@ -7248,7 +8402,8 @@ pub fn eval_lia_plan(
     ensures
         ans == eval_lia_plan_spec(*plan, *trace, anchor, env@),
 {
-    eval_lia_plan_impl(plan, trace, anchor, env)
+    try_eval_lia_plan(plan, trace, anchor, env)
+        .expect("eval_lia_plan precondition violated: trace, env, and plan must be well-formed with anchor < ts.len()")
 }
 
 /// Fallible checked entry point for evaluating a [`LiaCTRAPlan`] without panicking on
@@ -8369,16 +9524,6 @@ fn try_eval_lia_plan_impl(
     eval_lia_program(&plan.body, &window, local_idx, env).map_err(LiaEvalError::Compile)
 }
 
-fn eval_lia_plan_impl(
-    plan: &LiaCTRAPlan,
-    trace: &IntIndexedTrace,
-    anchor: usize,
-    env: &[ExactInt],
-) -> bool {
-    try_eval_lia_plan_impl(plan, trace, anchor, env)
-        .expect("eval_lia_plan precondition violated: trace, env, and plan must be well-formed with anchor < ts.len()")
-}
-
 /// Evaluate a certified [`LiaCTRAPlan`] at every anchor `0..trace.ts.len()` in one pass,
 /// validating `trace.is_wf()`, `plan.is_wf()`, and `env.len()` once at entry and matching
 /// per-anchor [`try_eval_lia_plan`] without repeating $O(n)$ full-trace validation per step.
@@ -8407,6 +9552,220 @@ pub fn try_eval_lia_plan_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternating_projection_needs_a_common_outer_counterexample() {
+        use ConstIntAffineExpr::{Add, Const, Smul, Var};
+        use LiaQueryPlan::{Atom, Conj, Disj, Neg, Project};
+        let trace = IntIndexedTrace::try_new(
+            vec![ExactRat::zero()], vec![IntSnapshot::default()], 0,
+        ).unwrap();
+        let and = |p, q| Conj(Box::new(p), Box::new(q));
+        let alternating = |q| Project(Box::new(Neg(Box::new(Project(Box::new(q))))));
+        let cmp = |op, lhs, rhs| Atom(ConstIntAtom::Cmp { op, lhs, rhs });
+        let literal = |x| Const(ExactInt::from_i64(x));
+        let lhs = Add(
+            Box::new(Smul(ExactInt::from_i64(3), Box::new(Var(0)))),
+            Box::new(Var(1)),
+        );
+        let band = and(cmp(CmpOp::Ge, lhs.clone(), literal(0)), cmp(CmpOp::Le, lhs, Var(2)));
+        let query = alternating(band.clone());
+        // Every residue modulo three has a representative in [0,x] iff x >= 2.
+        for x in -2..=4 {
+            for budget in [0, usize::MAX] {
+                let env = [ExactInt::from_i64(x)];
+                assert_eq!(query.eval_project(&trace, 0, &env, budget).unwrap().0, x < 2);
+            }
+        }
+        // The only counterexample is y = -8, outside the base residues.
+        let guard = Disj(
+            Box::new(cmp(CmpOp::Le, Var(1), literal(-9))),
+            Box::new(cmp(CmpOp::Ge, Var(1), literal(-7))),
+        );
+        let query = alternating(and(band, guard));
+        for budget in [0, usize::MAX] {
+            assert!(query.eval_project(&trace, 0, &[ExactInt::from_i64(2)], budget).unwrap().0);
+        }
+
+        // No cuts. A constraint free in z can still change the period in y.
+        let congr = |var, modulus, rem| QFIntFormula::Atom(ConstIntAtom::Congr {
+            expr: Var(var), modulus, rem: ExactInt::from_i64(rem),
+        });
+        let modular = QFIntFormula::Conj(
+            Box::new(congr(0, 3, 0)),
+            Box::new(QFIntFormula::Neg(Box::new(congr(1, 7, 6)))),
+        );
+        assert!(modular.decide_streamed_pair(true).unwrap().0);
+    }
+
+    #[test]
+    fn streamed_projection_preserves_outer_guards_residues_and_free_inputs() {
+        use ConstIntAffineExpr::{Add, Const, Smul, Var};
+        use LiaQueryPlan::{Atom, Conj, Disj, Project};
+        let trace = IntIndexedTrace::try_new(
+            vec![ExactRat::zero()], vec![IntSnapshot::default()], 0,
+        ).unwrap();
+        let and = |p, q| Conj(Box::new(p), Box::new(q));
+        let or = |p, q| Disj(Box::new(p), Box::new(q));
+        let pair = |q| Project(Box::new(Project(Box::new(q))));
+        let cmp = |op, lhs, rhs| Atom(ConstIntAtom::Cmp { op, lhs, rhs });
+        let literal = |x| Const(ExactInt::from_i64(x));
+        let lhs = Add(
+            Box::new(Smul(ExactInt::from_i64(-3), Box::new(Var(0)))),
+            Box::new(Var(1)),
+        );
+        // x <= -3*z + y <= x+1, with x supplied in the enclosing environment.
+        let band = and(
+            cmp(CmpOp::Ge, lhs.clone(), Var(2)),
+            cmp(CmpOp::Le, lhs, Add(Box::new(Var(2)), Box::new(literal(1)))),
+        );
+        let odd = Atom(ConstIntAtom::Congr {
+            expr: Var(0), modulus: 2, rem: ExactInt::one(),
+        });
+        let choice = or(odd, cmp(CmpOp::Eq, Var(0), literal(2)));
+        let query = pair(and(
+            cmp(CmpOp::Eq, Var(1), literal(-2)),
+            and(band, choice),
+        ));
+        let mut saw_true = false;
+        let mut saw_false = false;
+        for x in -12i64..=12 {
+            let env = [ExactInt::from_i64(x)];
+            // With y fixed to -2 and |x| <= 12, |z| > 5 cannot meet the band.
+            let expected = (-5i64..=5).any(|z| {
+                (x..=x + 1).contains(&(-3 * z - 2)) && (z.rem_euclid(2) == 1 || z == 2)
+            });
+            assert!(project_on_zero_slice(&query, &env).is_none());
+            for budget in [0, usize::MAX] {
+                assert_eq!(query.eval_project(&trace, 0, &env, budget).unwrap().0, expected,
+                    "x = {x}, budget = {budget}");
+            }
+            saw_true |= expected;
+            saw_false |= !expected;
+        }
+        assert!(saw_true && saw_false);
+
+        // A genuine period error must not be reinterpreted as storage pressure.
+        let huge = Smul(ExactInt::from_usize(MAX_LIA_ENUM_PERIOD + 1), Box::new(Var(0)));
+        let left = Add(Box::new(huge), Box::new(Var(1)));
+        let invalid = pair(and(
+            cmp(CmpOp::Ge, left.clone(), literal(-1)),
+            cmp(CmpOp::Le, left, literal(1)),
+        ));
+        assert!(project_on_zero_slice(&invalid, &[]).is_some());
+        assert_eq!(invalid.eval_project(&trace, 0, &[], 0),
+            Err(LiaCompileError::ModulusPeriodOverflow));
+    }
+
+    #[test]
+    fn zero_slice_certifies_witnesses_but_never_refutes_the_projection() {
+        let cmp = |op, rhs| LiaQueryPlan::Atom(ConstIntAtom::Cmp {
+            op,
+            lhs: ConstIntAffineExpr::Add(
+                Box::new(ConstIntAffineExpr::Smul(
+                    ExactInt::from_i64(-2),
+                    Box::new(ConstIntAffineExpr::Var(0)),
+                )),
+                Box::new(ConstIntAffineExpr::Var(2)),
+            ),
+            rhs: ConstIntAffineExpr::Const(ExactInt::from_i64(rhs)),
+        });
+        let both = |x,y| LiaQueryPlan::Conj(Box::new(x), Box::new(y));
+        let pair = |q| LiaQueryPlan::Project(Box::new(LiaQueryPlan::Project(Box::new(q))));
+        let run = |q| project_on_zero_slice(&pair(q), &[ExactInt::from_i64(3)]);
+        assert!(run(both(cmp(CmpOp::Ge, 1), cmp(CmpOp::Le, 2))).is_some());
+        assert!(run(cmp(CmpOp::Eq, 1)).is_some());
+        assert!(run(cmp(CmpOp::Eq, 2)).is_none());
+        assert!(run(both(cmp(CmpOp::Eq, 1), cmp(CmpOp::Ne, 1))).is_none());
+        assert!(run(both(cmp(CmpOp::Gt, 3), cmp(CmpOp::Le, 3))).is_none());
+        // The entire projection is satisfiable at y = 1. Its slice at y = 0 is empty.
+        let outside = LiaQueryPlan::Atom(ConstIntAtom::Cmp {
+            op: CmpOp::Eq,
+            lhs: ConstIntAffineExpr::Var(1),
+            rhs: ConstIntAffineExpr::Const(ExactInt::one()),
+        });
+        assert!(run(outside).is_none());
+        assert!(run(LiaQueryPlan::Tp(1)).is_none());
+    }
+
+    #[test]
+    fn unit_inequality_projection_requires_a_common_unbounded_direction() {
+        let cmp = |op| UnitIntFormula::Atom(UnitIntAtom::UnitCmp {
+            op,
+            g: ConstIntAffineExpr::Var(0),
+        });
+        let both = |x, y| UnitIntFormula::Conj(Box::new(cmp(x)), Box::new(cmp(y)));
+        let lower = both(CmpOp::Gt, CmpOp::Ge);
+        let upper = both(CmpOp::Le, CmpOp::Lt);
+        assert!(unit_has_unbounded_solution(&lower, MAX_LIA_ENUM_PERIOD));
+        assert!(unit_has_unbounded_solution(&upper, 7));
+        assert!(!unit_has_unbounded_solution(&lower, MAX_LIA_ENUM_PERIOD + 1));
+        assert!(!unit_has_unbounded_solution(&upper, 0));
+        assert!(!unit_has_unbounded_solution(&both(CmpOp::Ge, CmpOp::Lt), 7));
+        assert!(!unit_has_unbounded_solution(&cmp(CmpOp::Eq), 7));
+        let either = UnitIntFormula::Disj(Box::new(upper), Box::new(cmp(CmpOp::Ne)));
+        assert!(unit_has_unbounded_solution(&either, 3));
+        assert!(!unit_has_unbounded_solution(&UnitIntFormula::Neg(Box::new(either)), 3));
+        let congr = UnitIntFormula::Atom(UnitIntAtom::UnitCongr {
+            g: ConstIntAffineExpr::Var(0), m: 2, rem: ExactInt::one(),
+        });
+        assert!(!unit_has_unbounded_solution(&congr, 2));
+    }
+
+    #[test]
+    fn parametric_admission_caps_period_only_for_branching_matrices() {
+        let atom = |modulus| {
+            ParametricLiaMatrix::Atom(ParametricLiaAtom::Congr {
+                slope: None,
+                intercept: IntPoly::Const(ExactInt::zero()),
+                modulus,
+                rem: ExactInt::zero(),
+            })
+        };
+        let unary = |modulus| ParametricLiaMatrix::Neg(Box::new(atom(modulus)));
+        assert!(!atom(0).is_wf());
+        assert!(!unary(0).is_wf());
+        assert!(unary(MAX_LIA_ENUM_PERIOD).is_wf());
+        assert!(!unary(MAX_LIA_ENUM_PERIOD + 1).is_wf());
+
+        let a = atom(128);
+        let b = atom(129);
+        assert!(ParametricLiaMatrix::Conj(Box::new(a.clone()), Box::new(b.clone())).is_wf());
+        assert!(!ParametricLiaMatrix::Disj(Box::new(a), Box::new(b)).is_wf());
+
+        let huge = ParametricLiaMatrix::Conj(
+            Box::new(atom(usize::MAX)),
+            Box::new(atom(usize::MAX - 1)),
+        );
+        assert!(huge.is_wf());
+        assert!(!ParametricLiaMatrix::Neg(Box::new(huge)).is_wf());
+    }
+
+    #[test]
+    fn lia_admission_reports_the_first_malformed_child() {
+        let bad_modulus = LiaExecutableQuery::Affine(LiaQueryPlan::Atom(ConstIntAtom::Congr {
+            expr: ConstIntAffineExpr::Const(ExactInt::zero()),
+            modulus: 0,
+            rem: ExactInt::zero(),
+        }));
+        let bad_interval = LiaExecutableQuery::Prev(
+            Interval {
+                left: ExactRat::Small { num: 1, den: 0 },
+                left_open: false,
+                right: RightBound::Finite(ExactRat::zero()),
+                right_open: false,
+            },
+            Box::new(LiaExecutableQuery::Affine(LiaQueryPlan::Tp(0))),
+        );
+        let modulus_first = LiaExecutableQuery::Conj(
+            Box::new(bad_modulus.clone()),
+            Box::new(bad_interval.clone()),
+        );
+        assert_eq!(check_exec_abstract(&modulus_first), Err(LiaCompileError::InvalidModulus));
+        let interval_first =
+            LiaExecutableQuery::Conj(Box::new(bad_interval), Box::new(bad_modulus));
+        assert_eq!(check_exec_abstract(&interval_first), Err(LiaCompileError::MalformedInterval));
+    }
 
     #[test]
     fn clone_int_snapshot_isolates_mutations() {

@@ -1253,6 +1253,46 @@ fn root_clone_reversed(roots: &[ExactRat]) -> (res: Vec<ExactRat>)
     out
 }
 
+/// Return the original indices in nondecreasing rational-value order.
+pub(crate) fn sorted_root_indices(roots: &[ExactRat]) -> (ids: Vec<usize>)
+    requires
+        forall|p: int| 0 <= p < roots@.len() ==> (#[trigger] roots@[p]).wf(),
+    ensures
+        ids@.len() == roots@.len(),
+        forall|p: int| 0 <= p < ids@.len() ==> (#[trigger] ids@[p]) < roots@.len(),
+        forall|index: usize| index < roots@.len() ==> #[trigger] ids@.contains(index),
+        forall|p: int, q: int| 0 <= p < q < ids@.len() ==>
+            rat_le(roots@[(#[trigger] ids@[p]) as int].view_rat(), roots@[(#[trigger] ids@[q]) as int].view_rat()),
+{
+    let n = roots.len();
+    let mut ids = Vec::<usize>::with_capacity(n);
+    {
+        let mut scratch = Vec::<usize>::with_capacity(n);
+        let mut len = 0usize;
+        while len < n
+            invariant
+                len <= n,
+                ids@.len() == len,
+                scratch@.len() == len,
+                forall |p: int| 0 <= p < len ==> #[trigger] ids@[p] == p,
+            decreases n - len,
+        {
+            ids.push(len);
+            scratch.push(0);
+            len += 1;
+        }
+        root_sort_indices(roots, &mut ids, &mut scratch, 0, n);
+    }
+    proof {
+        assert forall |index: usize| index < roots@.len() implies #[trigger] ids@.contains(index) by {
+            assert(root_run_contains(ids@, 0, n as int, index as int));
+            let p = choose |p: int| 0 <= p < ids@.len() && (#[trigger] ids@[p]) == index;
+            assert(ids@[p] == index);
+        }
+    }
+    ids
+}
+
 fn sort_and_dedup_roots(roots: &[ExactRat]) -> (res: Vec<ExactRat>)
     requires
         forall|i: int| 0 <= i < roots@.len() ==> (#[trigger] roots@[i]).wf(),
@@ -1288,23 +1328,16 @@ fn sort_and_dedup_roots(roots: &[ExactRat]) -> (res: Vec<ExactRat>)
     }
 
     // Sort only indices; copy each distinct representative exactly once.
-    let mut ids = Vec::<usize>::with_capacity(n);
-    {
-        let mut scratch = Vec::<usize>::with_capacity(n);
-        let mut len = 0usize;
-        while len < n
-            invariant
-                len <= n,
-                ids@.len() == len,
-                scratch@.len() == len,
-                forall |p: int| 0 <= p < len ==> #[trigger] ids@[p] == p,
-            decreases n - len,
-        {
-            ids.push(len);
-            scratch.push(0);
-            len += 1;
+    let ids = sorted_root_indices(roots);
+    proof {
+        assert forall |k: int| 0 <= k < n implies
+            #[trigger] root_run_contains(ids@, 0, n as int, k) by {
+            assert(k as usize == k);
+            assert(ids@.contains(k as usize));
+            let p = choose |p: int| 0 <= p < ids@.len() && (#[trigger] ids@[p]) == k as usize;
+            assert(ids@[p] == k);
         }
-        root_sort_indices(roots, &mut ids, &mut scratch, 0, n);
+        assert(root_index_run(roots@, ids@, 0, n as int));
     }
 
     let mut pos = 0usize;

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import binding
 from driver import (WORK, build_index, migration, require_complete, require_defined,
-                    require_private_exec, trust_report)
+                    require_private_exec, require_trust_boundary, trust_report)
 
 SOURCE = """// 中文 and fake braces in comments should not shift the edits.
 verus! {
@@ -63,10 +63,26 @@ class BindingTests(unittest.TestCase):
 
     def test_missing_generator(self):
         inventory = binding.index(self.binary, self.src)
-        keys = {"test::A::bit", "test::A::run", "test::B::run"}
+        keys = {"test::A::bit", "test::A::run", "test::B::run", "test::trusted"}
         require_complete(inventory, keys)
         with self.assertRaisesRegex(binding.BindingError, "test::B::run"):
             require_complete(inventory, keys - {"test::B::run"})
+
+    def test_external_contract_is_mandatory_but_does_not_verify_the_body(self):
+        inventory = binding.index(self.binary, self.src)
+        trusted = {"test::trusted"}
+        with self.assertRaisesRegex(binding.BindingError, "test::trusted"):
+            require_complete(inventory, set(inventory) - trusted)
+        require_trust_boundary(inventory, trusted, trusted, trusted)
+        self.assertFalse(migration(inventory, trusted, set(), trusted))
+        with self.assertRaisesRegex(binding.BindingError, "unexpected external body"):
+            require_trust_boundary(inventory, trusted, set(), trusted)
+        inventory["test::trusted"]["external"] = False
+        require_trust_boundary(inventory, trusted, set(), trusted)
+        self.assertEqual(migration(inventory, trusted, set(), trusted), trusted)
+        inventory["test::trusted"]["verus"] = False
+        with self.assertRaisesRegex(binding.BindingError, "public generated"):
+            require_trust_boundary(inventory, trusted, set(), trusted)
 
     def test_opaque_spec_rejected_even_without_generator(self):
         inventory = binding.index(self.binary, self.src)

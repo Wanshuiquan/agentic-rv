@@ -247,6 +247,8 @@ private def emitRelations : MetaM Unit := do
     throwError "expected physical snapshot row projection"
   LeanVerus.emit "lia_compiler" "IntSnapshot" "relations_spec" "spec" source.toString
     "pub closed spec fn relations_spec(&self) -> Seq<(String, Vec<Vec<ExactInt>>)> {\n    self.relations@\n}"
+  LeanVerus.emit "lia_compiler" "IntSnapshot" "relations" "exec" source.toString
+    "pub fn relations(&self) -> (out: &[(String, Vec<Vec<ExactInt>>)])\n    ensures\n        out@ == self.relations_spec(),"
 
 private def emitSnapshot : MetaM Unit := do
   let .defnInfo decl ← getConstInfo ``snapshotContains | throwError "snapshot model missing"

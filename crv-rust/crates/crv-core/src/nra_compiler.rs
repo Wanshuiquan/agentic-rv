@@ -12,9 +12,12 @@ use vstd::prelude::*;
 
 use crate::compiler::{CompileError, ConstAffineAtom, ConstAffineExpr, QFLinearFormula};
 #[cfg(verus_keep_ghost)]
-use crate::compiler::{core_formula_min_env_spec, core_lra_real_env, env_rat_wf, eval_lra_formula_bounds, eval_lra_spec};
+use crate::compiler::{
+    core_formula_min_env_spec, core_lra_real_env, env_rat_wf, eval_lra_formula_bounds, eval_lra_spec,
+    lra_eval_tree_need, lra_formula_eval_tree, lra_need_max, lra_needs_max, lra_poly_need, lra_var_need,
+};
 #[cfg(verus_keep_ghost)]
-use crate::lra_rqc_philly::{core_formula_all_wf_spec, lra_formula_view};
+use crate::lra_rqc_philly::{core_formula_all_wf_spec, lra_formula_view, lra_poly_view, LraPoly};
 #[cfg(verus_keep_ghost)]
 use crate::trace::window_bounds;
 pub use crate::compiler::NraEvalError;
@@ -189,13 +192,273 @@ pub open spec fn nra_query_wf_spec(q: NraExecutableQuery) -> bool {
     core_formula_all_wf_spec(nra_query_formula_spec(q))
 }
 
+spec fn nra_qf_need_at(formula: QFPolyFormula, depth: nat) -> nat {
+    lra_eval_tree_need(lra_formula_eval_tree(lra_formula_view(nra_qf_formula_spec(formula))),
+        depth, usize::MAX as nat)
+}
+
+spec fn nra_qf_env_node_size(formula: &QFPolyFormula) -> nat {
+    nra_qf_wf_size(*formula)
+}
+
+spec fn nra_qf_env_pending(work: Seq<&QFPolyFormula>, depth: u128) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 {
+        0
+    } else {
+        lra_need_max(nra_qf_env_pending(work.drop_last(), depth), nra_qf_need_at(*work.last(), depth as nat))
+    }
+}
+
+proof fn lemma_nra_qf_env_push(work: Seq<&QFPolyFormula>, node: &QFPolyFormula, depth: u128)
+    ensures
+        nra_qf_env_pending(work.push(node), depth)
+            == lra_need_max(nra_qf_env_pending(work, depth), nra_qf_need_at(*node, depth as nat)),
+        nra_qf_wf_work_size(work.push(node)) == nra_qf_wf_work_size(work) + nra_qf_env_node_size(node),
+{
+    assert(work.push(node).drop_last() =~= work);
+    assert(work.push(node).last() == node);
+}
+
+impl QFPolyFormula {
+    pub(crate) fn min_env_len_at_u128(&self, depth: u128) -> (need: usize)
+        ensures
+            need == lra_eval_tree_need(
+                lra_formula_eval_tree(lra_formula_view(nra_qf_formula_spec(*self))),
+                depth as nat, usize::MAX as nat,
+            ),
+    {
+        let mut req = 0usize;
+        let mut work: Vec<&QFPolyFormula> = Vec::new();
+        work.push(self);
+        proof { lemma_nra_qf_env_push(Seq::empty(), self, depth); }
+        while work.len() > 0
+            invariant
+                lra_need_max(req as nat, nra_qf_env_pending(work@, depth)) == nra_qf_need_at(*self, depth as nat),
+            decreases nra_qf_wf_work_size(work@),
+        {
+            let ghost before = work@;
+            let node = work.pop().unwrap();
+            let ghost rest = work@;
+            proof {
+                assert(before =~= rest.push(node));
+                lemma_nra_qf_env_push(rest, node, depth);
+            }
+            match node {
+                QFPolyFormula::Atom(a) => {
+                    req = req.max(a.min_env_len_at_u128(depth));
+                }
+                QFPolyFormula::Neg(p) => {
+                    let p = &**p;
+                    work.push(p);
+                    proof {
+                        lemma_nra_qf_env_push(rest, p, depth);
+                    }
+                }
+                QFPolyFormula::Conj(p, q) | QFPolyFormula::Disj(p, q) => {
+                    let p = &**p;
+                    let q = &**q;
+                    work.push(q);
+                    work.push(p);
+                    proof {
+                        lemma_nra_qf_env_push(rest, q, depth);
+                        lemma_nra_qf_env_push(rest.push(q), p, depth);
+                    }
+                }
+            }
+        }
+        req
+    }
+}
+
+spec fn nra_qf_wf(node: QFPolyFormula) -> bool {
+    core_formula_all_wf_spec(nra_qf_formula_spec(node))
+}
+
+spec fn nra_qf_wf_size(node: QFPolyFormula) -> nat
+    decreases node,
+{
+    match node {
+        QFPolyFormula::Neg(p) => 1 + nra_qf_wf_size(*p),
+        QFPolyFormula::Conj(p, q)
+        | QFPolyFormula::Disj(p, q) => 1 + nra_qf_wf_size(*p) + nra_qf_wf_size(*q),
+        _ => 1,
+    }
+}
+
+spec fn nra_qf_wf_work_size(work: Seq<&QFPolyFormula>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { nra_qf_wf_work_size(work.drop_last()) + nra_qf_wf_size(*work.last()) }
+}
+
+spec fn nra_qf_wf_pending(work: Seq<&QFPolyFormula>) -> bool
+    decreases work.len(),
+{
+    if work.len() == 0 { true }
+    else { nra_qf_wf_pending(work.drop_last()) && nra_qf_wf(*work.last()) }
+}
+
+proof fn lemma_nra_qf_wf_push(work: Seq<&QFPolyFormula>, node: &QFPolyFormula)
+    ensures
+        nra_qf_wf_pending(work.push(node)) == (nra_qf_wf_pending(work) && nra_qf_wf(*node)),
+        nra_qf_wf_work_size(work.push(node)) == nra_qf_wf_work_size(work) + nra_qf_wf_size(*node),
+{
+    assert(work.push(node).drop_last() =~= work);
+    assert(work.push(node).last() == node);
+}
+
+fn nra_qf_wf_check(root: &QFPolyFormula) -> (b: bool)
+    ensures
+        b == nra_qf_wf(*root),
+{
+    let mut work: Vec<&QFPolyFormula> = Vec::new();
+    work.push(root);
+    proof { lemma_nra_qf_wf_push(Seq::empty(), root); }
+    while work.len() > 0
+        invariant nra_qf_wf_pending(work@) == nra_qf_wf(*root),
+        decreases nra_qf_wf_work_size(work@),
+    {
+        let ghost before = work@;
+        let node = work.pop().unwrap();
+        let ghost remaining = work@;
+        proof {
+            assert(before =~= remaining.push(node));
+            lemma_nra_qf_wf_push(remaining, node);
+        }
+        match node {
+            QFPolyFormula::Atom(a) => {
+                if !a.all_rats_wf() { return false; }
+            }
+            QFPolyFormula::Neg(p) => {
+                let p = &**p;
+                work.push(p);
+                proof { lemma_nra_qf_wf_push(remaining, p); }
+            }
+            QFPolyFormula::Conj(p, q)
+            | QFPolyFormula::Disj(p, q) => {
+                let p = &**p;
+                let q = &**q;
+                work.push(q);
+                work.push(p);
+                proof {
+                    lemma_nra_qf_wf_push(remaining, q);
+                    lemma_nra_qf_wf_push(remaining.push(q), p);
+                }
+            }
+        }
+    }
+    true
+}
+
+spec fn nra_query_wf_size(node: NraExecutableQuery) -> nat
+    decreases node,
+{
+    match node {
+        NraExecutableQuery::Neg(p)
+        | NraExecutableQuery::ExAdom(p)
+        | NraExecutableQuery::ExR(p) | NraExecutableQuery::Prev(_, p)
+        | NraExecutableQuery::Once(_, p)
+        | NraExecutableQuery::Next(_, p)
+        | NraExecutableQuery::Eventually(_, p) => 1 + nra_query_wf_size(*p),
+        NraExecutableQuery::Conj(p, q)
+        | NraExecutableQuery::Disj(p, q) | NraExecutableQuery::Since(_, p, q)
+        | NraExecutableQuery::Until(_, p, q) => 1 + nra_query_wf_size(*p) + nra_query_wf_size(*q),
+        _ => 1,
+    }
+}
+
+spec fn nra_query_wf_work_size(work: Seq<&NraExecutableQuery>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { nra_query_wf_work_size(work.drop_last()) + nra_query_wf_size(*work.last()) }
+}
+
+spec fn nra_query_wf_pending(work: Seq<&NraExecutableQuery>) -> bool
+    decreases work.len(),
+{
+    if work.len() == 0 { true }
+    else { nra_query_wf_pending(work.drop_last()) && nra_query_wf_spec(*work.last()) }
+}
+
+proof fn lemma_nra_query_wf_push(work: Seq<&NraExecutableQuery>, node: &NraExecutableQuery)
+    ensures
+        nra_query_wf_pending(work.push(node)) == (nra_query_wf_pending(work) && nra_query_wf_spec(*node)),
+        nra_query_wf_work_size(work.push(node)) == nra_query_wf_work_size(work) + nra_query_wf_size(*node),
+{
+    assert(work.push(node).drop_last() =~= work);
+    assert(work.push(node).last() == node);
+}
+
 /// Runtime well-formedness check verifying all rational constants and temporal intervals in `q`.
-#[verifier::external_body]
 pub fn nra_query_is_wf(q: &NraExecutableQuery) -> (b: bool)
     ensures
         b == nra_query_wf_spec(*q),
 {
-    q.is_wf()
+    let mut work: Vec<&NraExecutableQuery> = Vec::new();
+    work.push(q);
+    proof { lemma_nra_query_wf_push(Seq::empty(), q); }
+    while work.len() > 0
+        invariant nra_query_wf_pending(work@) == nra_query_wf_spec(*q),
+        decreases nra_query_wf_work_size(work@),
+    {
+        let ghost before = work@;
+        let node = work.pop().unwrap();
+        let ghost remaining = work@;
+        proof {
+            assert(before =~= remaining.push(node));
+            lemma_nra_query_wf_push(remaining, node);
+        }
+        match node {
+            NraExecutableQuery::PureQF(p) => {
+                if !nra_qf_wf_check(p) { return false; }
+            }
+            NraExecutableQuery::Rel { .. } | NraExecutableQuery::Tp(_) => {}
+            NraExecutableQuery::Neg(p)
+            | NraExecutableQuery::ExAdom(p)
+            | NraExecutableQuery::ExR(p) => {
+                let p = &**p;
+                work.push(p);
+                proof { lemma_nra_query_wf_push(remaining, p); }
+            }
+            NraExecutableQuery::Conj(p, q)
+            | NraExecutableQuery::Disj(p, q) => {
+                let p = &**p;
+                let q = &**q;
+                work.push(q);
+                work.push(p);
+                proof {
+                    lemma_nra_query_wf_push(remaining, q);
+                    lemma_nra_query_wf_push(remaining.push(q), p);
+                }
+            }
+            NraExecutableQuery::Prev(iv, p)
+            | NraExecutableQuery::Once(iv, p)
+            | NraExecutableQuery::Next(iv, p)
+            | NraExecutableQuery::Eventually(iv, p) => {
+                if !iv.is_well_formed() { return false; }
+                let p = &**p;
+                work.push(p);
+                proof { lemma_nra_query_wf_push(remaining, p); }
+            }
+            NraExecutableQuery::Since(iv, p, q)
+            | NraExecutableQuery::Until(iv, p, q) => {
+                if !iv.is_well_formed() { return false; }
+                let p = &**p;
+                let q = &**q;
+                work.push(q);
+                work.push(p);
+                proof {
+                    lemma_nra_query_wf_push(remaining, q);
+                    lemma_nra_query_wf_push(remaining.push(q), p);
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Trace-independent NRA CTRA plan paired with certified past and future horizon bounds
@@ -274,6 +537,235 @@ pub open spec fn eval_nra_plan_spec(
         )
 }
 
+spec fn nra_core_need_at(f: CoreFormula, depth: nat) -> nat {
+    lra_eval_tree_need(
+        lra_formula_eval_tree(lra_formula_view(f)), depth, usize::MAX as nat,
+    )
+}
+
+spec fn nra_query_need_at(q: NraExecutableQuery, depth: nat) -> nat {
+    nra_core_need_at(nra_query_formula_spec(q), depth)
+}
+
+spec fn nra_relation_arg_demands(args: Seq<usize>, depth: nat) -> Seq<nat> {
+    Seq::new(args.len(), |i: int| lra_var_need(args[i] as int, depth, usize::MAX as nat))
+}
+
+proof fn lemma_nra_relation_need(rel: String, args: Vec<usize>, depth: nat)
+    ensures
+        nra_core_need_at(CoreFormula::Rel { rel, args }, depth)
+            == lra_needs_max(nra_relation_arg_demands(args@, depth)),
+{
+    let idx = Seq::new(args@.len(), |i: int| args@[i] as int);
+    let params = Seq::new(idx.len(), |i: int| LraPoly::Var(idx[i]));
+    let demands = Seq::new(params.len(), |i: int| lra_poly_need(params[i], depth, usize::MAX as nat));
+    assert(idx.len() == args@.len() && params.len() == idx.len() && demands.len() == params.len());
+    assert forall |i: int| 0 <= i < demands.len() implies
+        #[trigger] demands[i] == nra_relation_arg_demands(args@, depth)[i] by {
+        assert(idx[i] == args@[i]);
+        assert(params[i] == LraPoly::Var(idx[i]));
+    }
+    assert(demands =~= nra_relation_arg_demands(args@, depth));
+}
+
+proof fn lemma_nra_demands_zero(demands: Seq<nat>)
+    requires
+        forall|i: int| 0 <= i < demands.len() ==> #[trigger] demands[i] == 0,
+    ensures
+        lra_needs_max(demands) == 0,
+    decreases demands.len(),
+{
+    if demands.len() > 0 {
+        assert(demands[0] == 0);
+        let tail = demands.drop_first();
+        assert forall|i: int| 0 <= i < tail.len() implies #[trigger] tail[i] == 0 by {
+            assert(tail[i] == demands[i + 1]);
+        }
+        lemma_nra_demands_zero(tail);
+    }
+}
+
+proof fn lemma_nra_poly_need_deep(poly: Poly, depth: nat)
+    requires
+        depth > usize::MAX,
+    ensures
+        lra_poly_need(lra_poly_view(poly), depth, usize::MAX as nat) == 0,
+    decreases poly,
+{
+    match poly {
+        Poly::Add(p, q) | Poly::Sub(p, q) | Poly::Mul(p, q) => {
+            lemma_nra_poly_need_deep(*p, depth);
+            lemma_nra_poly_need_deep(*q, depth);
+        },
+        _ => {},
+    }
+}
+
+proof fn lemma_nra_core_need_deep(f: CoreFormula, depth: nat)
+    requires
+        depth > usize::MAX,
+    ensures
+        nra_core_need_at(f, depth) == 0,
+    decreases f,
+{
+    match f {
+        CoreFormula::Atom(a) => {
+            lemma_nra_poly_need_deep(a.lhs, depth);
+            lemma_nra_poly_need_deep(a.rhs, depth);
+        },
+        CoreFormula::Rel { rel, args } => {
+            lemma_nra_relation_need(rel, args, depth);
+            let demands = nra_relation_arg_demands(args@, depth);
+            assert forall|i: int| 0 <= i < demands.len() implies #[trigger] demands[i] == 0 by {
+                assert(args@[i] < depth);
+            }
+            lemma_nra_demands_zero(demands);
+        },
+        CoreFormula::Tp(_) => {},
+        CoreFormula::Neg(p) | CoreFormula::Prev(_, p) | CoreFormula::Next(_, p)
+        | CoreFormula::Once(_, p) | CoreFormula::Eventually(_, p) => {
+            lemma_nra_core_need_deep(*p, depth);
+        },
+        CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q)
+        | CoreFormula::Since(_, p, q) | CoreFormula::Until(_, p, q) => {
+            lemma_nra_core_need_deep(*p, depth);
+            lemma_nra_core_need_deep(*q, depth);
+        },
+        CoreFormula::ExAdom(p) | CoreFormula::ExR(p) => {
+            lemma_nra_core_need_deep(*p, depth + 1);
+        },
+    }
+}
+
+fn nra_relation_min_env(args: &[usize], depth: u128) -> (need: usize)
+    ensures
+        need == lra_needs_max(nra_relation_arg_demands(args@, depth as nat)),
+{
+    let ghost demands = nra_relation_arg_demands(args@, depth as nat);
+    let mut req = 0usize;
+    let mut i = 0usize;
+    assert(demands.skip(0) =~= demands);
+    while i < args.len()
+        invariant
+            i <= args@.len(),
+            demands == nra_relation_arg_demands(args@, depth as nat),
+            lra_need_max(req as nat, lra_needs_max(demands.skip(i as int))) == lra_needs_max(demands),
+        decreases args@.len() - i,
+    {
+        let v = var_req_at_depth(args[i], depth);
+        proof {
+            let suffix = demands.skip(i as int);
+            assert(suffix.len() > 0);
+            assert(suffix[0] == v);
+            assert(suffix.drop_first() =~= demands.skip((i + 1) as int));
+        }
+        req = req.max(v);
+        i += 1;
+    }
+    req
+}
+
+spec fn nra_query_env_work_size(work: Seq<(&NraExecutableQuery, u128)>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { nra_query_env_work_size(work.drop_last()) + nra_query_wf_size(*work.last().0) }
+}
+
+spec fn nra_query_env_pending(work: Seq<(&NraExecutableQuery, u128)>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else {
+        lra_need_max(nra_query_env_pending(work.drop_last()),
+            nra_query_need_at(*work.last().0, work.last().1 as nat))
+    }
+}
+
+proof fn lemma_nra_query_env_push(work: Seq<(&NraExecutableQuery, u128)>, node: (&NraExecutableQuery, u128))
+    ensures
+        nra_query_env_pending(work.push(node))
+            == lra_need_max(nra_query_env_pending(work), nra_query_need_at(*node.0, node.1 as nat)),
+        nra_query_env_work_size(work.push(node)) == nra_query_env_work_size(work) + nra_query_wf_size(*node.0),
+{
+    assert(work.push(node).drop_last() =~= work);
+    assert(work.push(node).last() == node);
+}
+
+impl NraExecutableQuery {
+    pub fn min_env_len(&self) -> (need: usize)
+        ensures
+            need == nra_query_min_env_spec(*self),
+    {
+        let mut req = 0usize;
+        let mut work: Vec<(&NraExecutableQuery, u128)> = Vec::new();
+        work.push((self, 0));
+        proof { lemma_nra_query_env_push(Seq::empty(), (self, 0)); }
+        while work.len() > 0
+            invariant
+                lra_need_max(req as nat, nra_query_env_pending(work@)) == nra_query_min_env_spec(*self),
+            decreases nra_query_env_work_size(work@),
+        {
+            let ghost before = work@;
+            let (node, depth) = work.pop().unwrap();
+            let ghost rest = work@;
+            proof {
+                assert(before =~= rest.push((node, depth)));
+                lemma_nra_query_env_push(rest, (node, depth));
+            }
+            match node {
+                NraExecutableQuery::PureQF(qf) => {
+                    req = req.max(qf.min_env_len_at_u128(depth));
+                }
+                NraExecutableQuery::Rel { rel: _rel, args } => {
+                    proof { lemma_nra_relation_need(*_rel, *args, depth as nat); }
+                    req = req.max(nra_relation_min_env(args.as_slice(), depth));
+                }
+                NraExecutableQuery::Tp(v) => {
+                    req = req.max(var_req_at_depth(*v, depth));
+                }
+                NraExecutableQuery::Neg(p)
+                | NraExecutableQuery::Prev(_, p)
+                | NraExecutableQuery::Once(_, p)
+                | NraExecutableQuery::Next(_, p)
+                | NraExecutableQuery::Eventually(_, p) => {
+                    let p = &**p;
+                    work.push((p, depth));
+                    proof { lemma_nra_query_env_push(rest, (p, depth)); }
+                }
+                NraExecutableQuery::Conj(p, q)
+                | NraExecutableQuery::Disj(p, q)
+                | NraExecutableQuery::Since(_, p, q)
+                | NraExecutableQuery::Until(_, p, q) => {
+                    let p = &**p;
+                    let q = &**q;
+                    work.push((q, depth));
+                    work.push((p, depth));
+                    proof {
+                        lemma_nra_query_env_push(rest, (q, depth));
+                        lemma_nra_query_env_push(rest.push((q, depth)), (p, depth));
+                    }
+                }
+                NraExecutableQuery::ExAdom(p) | NraExecutableQuery::ExR(p) => {
+                    let p = &**p;
+                    let deeper = depth.saturating_add(1);
+                    work.push((p, deeper));
+                    proof {
+                        if depth == u128::MAX {
+                            assert(usize::BITS <= 64);
+                            lemma_nra_core_need_deep(nra_query_formula_spec(*p), depth as nat + 1);
+                            lemma_nra_core_need_deep(nra_query_formula_spec(*p), deeper as nat);
+                        }
+                        assert(nra_query_need_at(*p, deeper as nat) == nra_query_need_at(*p, depth as nat + 1));
+                        lemma_nra_query_env_push(rest, (p, deeper));
+                    }
+                }
+            }
+        }
+        req
+    }
+}
+
 pub open spec fn nra_query_min_env_spec(q: NraExecutableQuery) -> nat {
     core_formula_min_env_spec(nra_query_formula_spec(q))
 }
@@ -325,16 +817,91 @@ pub fn eval_nra_plan(
     eval_nra_plan_impl(plan, trace, anchor, env)
 }
 
+fn nra_plan_wf_check(plan: &NraCTRAPlan) -> (valid: bool)
+    ensures
+        valid == plan.wf(),
+{
+    let zero = ExactRat::zero();
+    nra_query_is_wf(&plan.body)
+        && exact_rat_is_wf(&plan.past)
+        && exact_rat_is_wf(&plan.future)
+        && !plan.past.lt_rat(&zero)
+        && !plan.future.lt_rat(&zero)
+}
+
+fn nra_eval_env_wf(env: &[ExactRat]) -> (valid: bool)
+    ensures
+        valid == env_rat_wf(env@),
+{
+    let mut i = 0usize;
+    while i < env.len()
+        invariant
+            i <= env@.len(),
+            forall|k: int| 0 <= k < i ==> (#[trigger] env@[k]).wf(),
+        decreases env@.len() - i,
+    {
+        if !exact_rat_is_wf(&env[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn prepare_nra_plan_eval(
+    plan: &NraCTRAPlan,
+    trace: &IndexedTrace,
+    anchor: usize,
+    env: &[ExactRat],
+) -> (prepared: Result<(IndexedTrace, usize), NraEvalError>)
+    ensures
+        match prepared {
+            Ok((window, local)) => {
+                let lo = anchor as int - local as int;
+                let hi = lo + window.ts_spec().len() as int;
+                plan.wf()
+                    && trace.wf_spec()
+                    && anchor < trace.ts_spec().len()
+                    && env_rat_wf(env@)
+                    && env@.len() >= nra_query_min_env_spec(plan.body_spec())
+                    && window.wf_spec()
+                    && local < window.ts_spec().len()
+                    && window_bounds(trace.ts_spec(), anchor as int, plan.past_spec(), plan.future_spec(), lo, hi)
+                    && window.ts_spec() =~= trace.ts_spec().subrange(lo, hi)
+                    && window.snapshots_spec() =~= trace.snapshots_spec().subrange(lo, hi)
+                    && window.base_idx_spec() as int == trace.base_idx_spec() as int + lo
+            },
+            Err(NraEvalError::MalformedTrace) =>
+                !trace.wf_spec() || anchor >= trace.ts_spec().len(),
+            Err(NraEvalError::MalformedEnv) =>
+                trace.wf_spec() && anchor < trace.ts_spec().len()
+                    && (!env_rat_wf(env@)
+                        || (plan.wf() && env@.len() < nra_query_min_env_spec(plan.body_spec()))),
+            Err(NraEvalError::InvalidPlan) =>
+                trace.wf_spec() && anchor < trace.ts_spec().len() && env_rat_wf(env@) && !plan.wf(),
+            Err(NraEvalError::Compile(_)) => false,
+        },
+{
+    if !trace.is_wf() || anchor >= trace.ts().len() {
+        return Err(NraEvalError::MalformedTrace);
+    }
+    if !nra_eval_env_wf(env) {
+        return Err(NraEvalError::MalformedEnv);
+    }
+    if !nra_plan_wf_check(plan) {
+        return Err(NraEvalError::InvalidPlan);
+    }
+    if env.len() < plan.body.min_env_len() {
+        return Err(NraEvalError::MalformedEnv);
+    }
+    Ok(trace.slice_trace(anchor, &plan.past, &plan.future))
+}
+
 } // verus!
 
 impl NraCTRAPlan {
     pub fn is_wf(&self) -> bool {
-        let zero = ExactRat::zero();
-        nra_query_is_wf(&self.body)
-            && exact_rat_is_wf(&self.past)
-            && exact_rat_is_wf(&self.future)
-            && !self.past.lt_rat(&zero)
-            && !self.future.lt_rat(&zero)
+        nra_plan_wf_check(self)
     }
 }
 
@@ -1246,24 +1813,6 @@ impl QFPolyFormula {
         }
     }
 
-    pub(crate) fn min_env_len_at_u128(&self, depth: u128) -> usize {
-        let mut req = 0usize;
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                QFPolyFormula::Atom(a) => {
-                    req = req.max(a.min_env_len_at_u128(depth));
-                }
-                QFPolyFormula::Neg(p) => stack.push(p),
-                QFPolyFormula::Conj(p, q) | QFPolyFormula::Disj(p, q) => {
-                    stack.push(q);
-                    stack.push(p);
-                }
-            }
-        }
-        req
-    }
-
     pub fn min_env_len(&self) -> usize {
         self.min_env_len_at_u128(0)
     }
@@ -1818,22 +2367,7 @@ impl QFPolyFormula {
     }
 
     pub fn all_rats_wf(&self) -> bool {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                QFPolyFormula::Atom(a) => {
-                    if !a.all_rats_wf() {
-                        return false;
-                    }
-                }
-                QFPolyFormula::Neg(p) => stack.push(p),
-                QFPolyFormula::Conj(p, q) | QFPolyFormula::Disj(p, q) => {
-                    stack.push(q);
-                    stack.push(p);
-                }
-            }
-        }
-        true
+        nra_qf_wf_check(self)
     }
 
     /// Checked Stage B symbolic NRA elimination returning `Err` if any coefficient is non-well-formed.
@@ -5890,78 +6424,8 @@ pub fn rqc_collapse_core(f: &CoreFormula) -> Result<CollapsedCoreFormula, RqcCol
 // ============================================================================
 
 impl NraExecutableQuery {
-    pub fn min_env_len(&self) -> usize {
-        let mut req = 0usize;
-        let mut stack = vec![(self, 0u128)];
-        while let Some((node, depth)) = stack.pop() {
-            match node {
-                NraExecutableQuery::PureQF(qf) => {
-                    req = req.max(qf.min_env_len_at_u128(depth));
-                }
-                NraExecutableQuery::Rel { args, .. } => {
-                    for &v in args {
-                        req = req.max(var_req_at_depth(v, depth));
-                    }
-                }
-                NraExecutableQuery::Tp(v) => {
-                    req = req.max(var_req_at_depth(*v, depth));
-                }
-                NraExecutableQuery::Neg(p)
-                | NraExecutableQuery::Prev(_, p)
-                | NraExecutableQuery::Once(_, p)
-                | NraExecutableQuery::Next(_, p)
-                | NraExecutableQuery::Eventually(_, p) => stack.push((p, depth)),
-                NraExecutableQuery::Conj(p, q)
-                | NraExecutableQuery::Disj(p, q)
-                | NraExecutableQuery::Since(_, p, q)
-                | NraExecutableQuery::Until(_, p, q) => {
-                    stack.push((q, depth));
-                    stack.push((p, depth));
-                }
-                NraExecutableQuery::ExAdom(p) | NraExecutableQuery::ExR(p) => {
-                    stack.push((p, depth.saturating_add(1)));
-                }
-            }
-        }
-        req
-    }
-
     pub fn is_wf(&self) -> bool {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                NraExecutableQuery::PureQF(p) => {
-                    if !p.all_rats_wf() {
-                        return false;
-                    }
-                }
-                NraExecutableQuery::Rel { .. } | NraExecutableQuery::Tp(_) => {}
-                NraExecutableQuery::Neg(p)
-                | NraExecutableQuery::ExAdom(p)
-                | NraExecutableQuery::ExR(p) => stack.push(p),
-                NraExecutableQuery::Conj(p, q) | NraExecutableQuery::Disj(p, q) => {
-                    stack.push(q);
-                    stack.push(p);
-                }
-                NraExecutableQuery::Prev(iv, p)
-                | NraExecutableQuery::Once(iv, p)
-                | NraExecutableQuery::Next(iv, p)
-                | NraExecutableQuery::Eventually(iv, p) => {
-                    if !iv.is_well_formed() {
-                        return false;
-                    }
-                    stack.push(p);
-                }
-                NraExecutableQuery::Since(iv, p, q) | NraExecutableQuery::Until(iv, p, q) => {
-                    if !iv.is_well_formed() {
-                        return false;
-                    }
-                    stack.push(q);
-                    stack.push(p);
-                }
-            }
-        }
-        true
+        nra_query_is_wf(self)
     }
 }
 
@@ -7246,19 +7710,7 @@ fn eval_nra_plan_impl(
     anchor: usize,
     env: &[ExactRat],
 ) -> Result<bool, NraEvalError> {
-    if !trace.is_wf() || anchor >= trace.ts.len() {
-        return Err(NraEvalError::MalformedTrace);
-    }
-    if !env.iter().all(exact_rat_is_wf) {
-        return Err(NraEvalError::MalformedEnv);
-    }
-    if !plan.is_wf() {
-        return Err(NraEvalError::InvalidPlan);
-    }
-    if env.len() < plan.body.min_env_len() {
-        return Err(NraEvalError::MalformedEnv);
-    }
-    let (window, local_idx) = trace.slice_trace(anchor, &plan.past, &plan.future);
+    let (window, local_idx) = prepare_nra_plan_eval(plan, trace, anchor, env)?;
     let adom = window.active_domain_values();
     let mut env_mut = env.to_vec();
     eval_bool_nra_query(&plan.body, &window, &adom, local_idx, &mut env_mut)

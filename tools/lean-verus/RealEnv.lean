@@ -50,9 +50,11 @@ inductive Tree where
   | unary (binder valid : Bool) (p : Tree)
   | binary (valid : Bool) (p q : Tree)
 
+def relArgsWf (args : List Polynomial) : Bool := args.all Polynomial.wf
+
 def Tree.wf : Tree → Bool
   | .atom l r => l.wf && r.wf
-  | .rel args => args.all Polynomial.wf
+  | .rel args => relArgsWf args
   | .tp _ => true
   | .matrix m => m.wf
   | .unary _ valid p => p.wf && valid
@@ -218,11 +220,8 @@ private partial def lower (scope : Scope) (cap : Option Expr) (e : Expr) : MetaM
     expect args[3]! (← mkAppM ``HAdd.hAdd #[args[4]!, toExpr (1 : Nat)])
     unless (← var scope addition[4]!) == "depth" do throwError "expected increment of depth"
     return "binderDepth"
-  if e.isAppOfArity ``List.all 3 then
-    expect args[0]! (mkConst ``Polynomial)
-    let list ← var scope args[1]!
-    expect args[2]! (mkConst ``Polynomial.wf)
-    return "forall|k: int| 0 <= k < " ++ list ++ ".len() ==> #[trigger] lra_poly_wf(" ++ list ++ "[k])"
+  if e.isAppOfArity ``relArgsWf 1 then
+    return "lra_rel_args_wf(" ++ (← var scope args[0]!) ++ ")"
   if e.isAppOfArity ``List.foldr 5 then
     let mapped ← appArgs args[4]! ``List.map 4
     expect args[0]! (mkConst ``Nat)
@@ -305,8 +304,23 @@ private def compileWrapper (source : Name) (target ty argument projection : Stri
     (if exact then ", 0, (usize::MAX as nat) + 1" else if need then ", 0, usize::MAX as nat" else "") ++ ")
 }")
 
+private def compileRelArgsWf : MetaM Unit := do
+  let source := ``relArgsWf
+  let .defnInfo info ← getConstInfo source | throwError "expected relation argument validity definition"
+  lambdaTelescope info.value fun xs rhs => do
+    unless xs.size == 1 do throwError "unexpected relation argument parameters"
+    let args ← appArgs rhs ``List.all 3
+    expect args[0]! (mkConst ``Polynomial)
+    expect args[1]! xs[0]!
+    expect args[2]! (mkConst ``Polynomial.wf)
+  emitSpec "lra_rel_args_wf" source
+    "(args: Seq<LraPoly>) -> bool {
+    forall|k: int| 0 <= k < args.len() ==> lra_poly_wf(#[trigger] args[k])
+}"
+
 run_meta do
   genVarNeed
+  compileRelArgsWf
   for w in [Worker.polyNeed, .matrixNeed, .matrixWf, .treeNeed, .treeWf] do compileWorker w
   compileWrapper ``sourceNeed "core_formula_min_env_spec" "CoreFormula" "f"
     "lra_formula_eval_tree(lra_formula_view(f))" true
@@ -316,6 +330,10 @@ run_meta do
     "lra_formula_eval_tree(lra_formula_view(f))" true true
   compileWrapper ``queryNeed "lra_query_min_env_spec" "ExecutableQuery" "q" "lra_query_eval_tree(q)" true
   compileWrapper ``queryWf "lra_query_wf_spec" "ExecutableQuery" "q" "lra_query_eval_tree(q)" false
+  LeanVerus.emit "compiler" "" "lra_query_is_wf" "exec" (``queryWf).toString
+    "pub fn lra_query_is_wf(q: &ExecutableQuery) -> (b: bool)
+    ensures
+        b == lra_query_wf_spec(*q),"
   emitSpec "lra_need_max" ``Nat.max "(a: nat, b: nat) -> nat {
     if a < b { b } else { a }
 }"

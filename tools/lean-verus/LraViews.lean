@@ -153,12 +153,15 @@ private def polyOperation (checkIndex : Bool) : MetaM Unit := do
 
 /-! ## Structural formula checks -/
 
+def atomPartsWf (l r : RV.Poly (Sum Int Unit)) : Bool :=
+  polyWf l && polyWf r
+
 def atomPolyWf (a : RV.ArithAtom Int) : Bool :=
   let (_, l, r) := CRV.arithAtomParts a
-  polyWf (l.rename Sum.inl) && polyWf (r.rename Sum.inl)
+  atomPartsWf (l.rename Sum.inl) (r.rename Sum.inl)
 
 theorem atomPolyWf_ofLean (a : RV.ArithAtom Int) : atomPolyWf a = true := by
-  cases a <;> simp [atomPolyWf, CRV.arithAtomParts, polyWf_ofLean]
+  cases a <;> simp [atomPolyWf, atomPartsWf, CRV.arithAtomParts, polyWf_ofLean]
 
 private def liftIndex {V : Type} (ix : V → Int) : Option V → Int
   | none => 0
@@ -306,6 +309,21 @@ private def emitFormulaCheck (indices : Bool) : MetaM Unit := do
     s!"pub open spec fn {user}(f: LraFormula) -> bool\n" ++
     "    decreases f,\n{\n    match f {\n" ++ String.intercalate "\n" arms ++ "\n    }\n}"
 
+private def emitRuntimePolyWf : MetaM Unit := do
+  expectBody ``atomPartsWf fun xs body => do
+    unless xs.size == 2 do throwError "unexpected arithmetic atom representation"
+    let check (p : Expr) := mkApp (mkConst ``polyWf) p
+    let expected := mkApp2 (mkConst ``Bool.and) (check xs[0]!) (check xs[1]!)
+    unless ← isDefEq body expected do throwError "unexpected arithmetic atom validity model {body}"
+  LeanVerus.emit "formula" "Poly" "all_rats_wf" "exec" (``polyWf).toString
+    "pub fn all_rats_wf(&self) -> (b: bool)
+    ensures
+        b == lra_poly_wf(lra_poly_view(*self)),"
+  LeanVerus.emit "formula" "ArithAtom" "all_rats_wf" "exec" (``atomPartsWf).toString
+    "pub fn all_rats_wf(&self) -> (b: bool)
+    ensures
+        b == (lra_poly_wf(lra_poly_view(self.lhs)) && lra_poly_wf(lra_poly_view(self.rhs))),"
+
 run_meta do
   let allowed := [``propext, ``Classical.choice, ``Quot.sound]
   for decl in [``boundedHorizon, ``polyWf_ofLean, ``polyIndicesFit, ``rangeTarget_variable,
@@ -317,6 +335,7 @@ run_meta do
   emitBoundedHorizon
   emitCollapse
   polyOperation false
+  emitRuntimePolyWf
   polyOperation true
   emitFormulaCheck false
   emitFormulaCheck true

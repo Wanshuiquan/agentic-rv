@@ -73,3 +73,27 @@ def check_sort_change(records, work):
         if forward == reverse or actual[key]["code"] != "\n".join((head, reverse, forward)):
             raise binding.BindingError(f"{key}: membership change did not reach the contract")
     print("Lean sortDedup membership change propagated to both Verus contracts")
+
+
+def check_fallible_change(records, work):
+    # Both orders are valid mathematical conjunctions. The assumed Rust
+    # contract is byte-locked, so even this harmless change must be visible.
+    source = HERE / "RealEval.lean"
+    first = "(need ≤ supplied → checkedResult need supplied answer = some answer)"
+    second = "(supplied < need → checkedResult need supplied answer = none)"
+    ok = "fun h => ite_eq_left h"
+    short = "fun h => ite_eq_right (Nat.not_le.mpr h)"
+    changed = source.read_text().replace(
+        f"{first} ∧\n    {second}", f"{second} ∧\n    {first}"
+    ).replace(f"⟨{ok}, {short}⟩", f"⟨{short}, {ok}⟩")
+    with tempfile.TemporaryDirectory(dir=work) as folder:
+        (Path(folder) / source.name).write_text(changed)
+        text = subprocess.check_output(["lean", source.name], cwd=folder, text=True)
+    actual = binding.unique(binding.read_output(text, "modified RealEval.lean"))
+    key = "compiler::try_eval_plan"
+    original = records[key]["code"]
+    header, success, failure = original.split("\n        (plan.wf()")
+    expected = "\n        (plan.wf()".join((header, failure, success))
+    if expected == original or actual[key]["code"] != expected:
+        raise binding.BindingError("the Lean result split did not reach the external contract")
+    print("Lean environment split change propagated to read-only LRA contract")

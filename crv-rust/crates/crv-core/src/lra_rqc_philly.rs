@@ -8,10 +8,13 @@ use std::fmt;
 use vstd::prelude::*;
 
 use crate::compiler::{CTRAPlan, CompileError, ExecutableQuery};
-use crate::compiler::{ConstAffineAtom, ConstAffineExpr, NraEvalError, QueryPlan};
+use crate::compiler::{
+    ConstAffineAtom, ConstAffineExpr, NraEvalError, ParametricMatrix, QueryPlan, lra_query_is_wf,
+};
 #[cfg(verus_keep_ghost)]
 use crate::compiler::{
-    core_formula_exact_env_spec, core_formula_min_env_spec, env_rat_wf, eval_lra_spec, eval_plan_spec, lra_query_min_env_spec,
+    LraEvalTree, lra_affine_eval_tree, lra_eval_tree_need, lra_matrix_need, lra_need_max, lra_needs_max,
+    lra_poly_need, lra_query_eval_tree, lra_var_need, core_formula_exact_env_spec, core_formula_min_env_spec, env_rat_wf, eval_lra_spec, eval_plan_spec, lra_query_min_env_spec,
 };
 use crate::formula::{ArithAtom, CoreFormula, Poly};
 use crate::interval::Interval;
@@ -19,11 +22,11 @@ use crate::interval::Interval;
 use crate::interval::RightBound;
 use crate::num::ExactRat;
 #[cfg(verus_keep_ghost)]
-use crate::num::{rat_eq, rat_le, rat_lt, rat_wf};
+use crate::num::{rat_add, rat_eq, rat_le, rat_lt, rat_mul, rat_sub, rat_wf};
 use crate::rqc::CmpOp;
-use crate::trace::{IndexedTrace, exact_rat_is_wf};
+use crate::trace::{IndexedTrace, Snapshot, exact_rat_is_wf};
 #[cfg(verus_keep_ghost)]
-use crate::trace::{snapshot_contains_rat, trace_active_domain_contains};
+use crate::trace::{snapshot_contains_rat, snapshot_wf_spec, trace_active_domain_contains};
 
 verus! {
 
@@ -363,9 +366,7 @@ pub proof fn lemma_event_times_in_snapshot_slice(
 
 impl LraPhillyCollapsedPlan {
     pub fn is_wf(&self) -> bool {
-        self.plan.is_wf()
-            && self.requires_times_in_data_domain == self.sep_tp
-            && self.body().min_env_len() <= self.min_env_len
+        lra_philly_plan_is_wf(self)
     }
 }
 
@@ -1607,12 +1608,23 @@ pub fn is_no_ex_r(f: &CoreFormula) -> (result: bool)
 }
 
 /// Check constant-coefficient linearity in every real binder.
-#[verifier::external_body] /* STAGE3_FILL_EXEC_BODY; Lean: CRV::hasLinearExRTargets */
-#[allow(unused_variables)]
 pub fn has_linear_ex_r_targets(f: &CoreFormula) -> (result: bool)
-    ensures result == has_linear_ex_r_targets_spec(*f),
+    ensures
+        result == has_linear_ex_r_targets_spec(*f),
 {
-    has_linear_ex_r_targets_impl(f)
+    proof {
+        assert(lra_linear_under_mask(*f, Seq::empty())
+            == lra_formula_linear_at(lra_formula_view(*f), -1));
+    }
+    if !check_lra_binder_scope(f, LraBinderCheck::Constants) {
+        proof {
+            if lra_linear_under_mask(*f, Seq::empty()) {
+                lemma_lra_linearity_constants_wf(*f, Seq::empty());
+            }
+        }
+        return false;
+    }
+    check_lra_binder_scope(f, LraBinderCheck::Linearity)
 }
 
 spec fn lra_tp_real_binder(binders: Seq<bool>, index: int) -> bool {
@@ -1689,34 +1701,49 @@ proof fn lemma_lra_tp_mask(f: CoreFormula, binders: Seq<bool>, is_real: spec_fn(
     }
 }
 
-spec fn lra_tp_pending(work: Seq<(&CoreFormula, usize)>, binders: Seq<bool>) -> bool
+#[derive(Clone, Copy)]
+enum LraBinderCheck {
+    Constants,
+    Linearity,
+    Timepoints,
+}
+
+spec fn lra_binder_check(f: CoreFormula, mask: Seq<bool>, check: LraBinderCheck) -> bool {
+    match check {
+        LraBinderCheck::Constants => lra_formula_constants_wf(f),
+        LraBinderCheck::Linearity => lra_linear_under_mask(f, mask),
+        LraBinderCheck::Timepoints => lra_tp_under_mask(f, mask),
+    }
+}
+
+spec fn lra_binder_pending(work: Seq<(&CoreFormula, usize)>, binders: Seq<bool>, check: LraBinderCheck) -> bool
     decreases work.len(),
 {
     if work.len() == 0 {
         true
     } else {
-        lra_tp_under_mask(*work.last().0, binders.take(work.last().1 as int))
-            && lra_tp_pending(work.drop_last(), binders)
+        lra_binder_check(*work.last().0, binders.take(work.last().1 as int), check)
+            && lra_binder_pending(work.drop_last(), binders, check)
     }
 }
 
-spec fn lra_tp_work_size(work: Seq<(&CoreFormula, usize)>) -> nat
+spec fn lra_binder_work_size(work: Seq<(&CoreFormula, usize)>) -> nat
     decreases work.len(),
 {
     if work.len() == 0 {
         0
     } else {
-        lra_no_ex_r_formula_size(*work.last().0) + lra_tp_work_size(work.drop_last())
+        lra_no_ex_r_formula_size(*work.last().0) + lra_binder_work_size(work.drop_last())
     }
 }
 
-proof fn lemma_lra_tp_push(
-    work: Seq<(&CoreFormula, usize)>, task: (&CoreFormula, usize), binders: Seq<bool>,
+proof fn lemma_lra_binder_push(
+    work: Seq<(&CoreFormula, usize)>, task: (&CoreFormula, usize), binders: Seq<bool>, check: LraBinderCheck,
 )
     ensures
-        lra_tp_pending(work.push(task), binders)
-            == (lra_tp_under_mask(*task.0, binders.take(task.1 as int)) && lra_tp_pending(work, binders)),
-        lra_tp_work_size(work.push(task)) == lra_no_ex_r_formula_size(*task.0) + lra_tp_work_size(work),
+        lra_binder_pending(work.push(task), binders, check)
+            == (lra_binder_check(*task.0, binders.take(task.1 as int), check) && lra_binder_pending(work, binders, check)),
+        lra_binder_work_size(work.push(task)) == lra_no_ex_r_formula_size(*task.0) + lra_binder_work_size(work),
 {
     assert(work.push(task).drop_last() =~= work);
 }
@@ -1726,8 +1753,8 @@ spec fn lra_tp_ordered_depths(work: Seq<(&CoreFormula, usize)>, max_depth: int) 
         && (forall|i: int, j: int| 0 <= i < j < work.len() ==> (#[trigger] work[i]).1 <= (#[trigger] work[j]).1)
 }
 
-proof fn lemma_lra_tp_shared_mask(
-    work: Seq<(&CoreFormula, usize)>, before: Seq<bool>, after: Seq<bool>, depth: int,
+proof fn lemma_lra_binder_shared_mask(
+    work: Seq<(&CoreFormula, usize)>, before: Seq<bool>, after: Seq<bool>, depth: int, check: LraBinderCheck,
 )
     requires
         0 <= depth <= before.len(),
@@ -1735,7 +1762,7 @@ proof fn lemma_lra_tp_shared_mask(
         before.take(depth) == after.take(depth),
         forall|i: int| 0 <= i < work.len() ==> (#[trigger] work[i]).1 <= depth,
     ensures
-        lra_tp_pending(work, before) == lra_tp_pending(work, after),
+        lra_binder_pending(work, before, check) == lra_binder_pending(work, after, check),
     decreases work.len(),
 {
     if work.len() > 0 {
@@ -1752,7 +1779,7 @@ proof fn lemma_lra_tp_shared_mask(
         assert forall|i: int| 0 <= i < tail.len() implies (#[trigger] tail[i]).1 <= depth by {
             assert(tail[i] == work[i]);
         };
-        lemma_lra_tp_shared_mask(tail, before, after, depth);
+        lemma_lra_binder_shared_mask(tail, before, after, depth, check);
     }
 }
 
@@ -1784,26 +1811,36 @@ pub fn has_no_bound_real_lra_tp(f: &CoreFormula) -> (result: bool)
     ensures
         result == has_no_bound_real_lra_tp_spec(*f),
 {
+    proof {
+        let empty_mask = |v: int| false;
+        lemma_lra_tp_mask(*f, Seq::empty(), empty_mask);
+    }
+    check_lra_binder_scope(f, LraBinderCheck::Timepoints)
+}
+
+fn check_lra_binder_scope(f: &CoreFormula, check: LraBinderCheck) -> (result: bool)
+    requires check is Linearity ==> lra_formula_constants_wf(*f),
+    ensures result == lra_binder_check(*f, Seq::empty(), check),
+{
     let mut work: Vec<(&CoreFormula, usize)> = Vec::new();
     let mut binders: Vec<bool> = Vec::new();
     work.push((f, 0));
     proof {
         assert(binders@ =~= Seq::<bool>::empty());
         assert(binders@.take(0) =~= binders@);
-        let empty_mask = |v: int| false;
-        lemma_lra_tp_mask(*f, binders@, empty_mask);
-        assert(lra_tp_under_mask(*f, binders@) == has_no_bound_real_lra_tp_spec(*f));
         let empty_work = Seq::<(&CoreFormula, usize)>::empty();
         assert(work@ =~= empty_work.push((f, 0)));
-        assert(lra_tp_pending(empty_work, binders@));
-        lemma_lra_tp_push(empty_work, (f, 0), binders@);
+        assert(lra_binder_pending(empty_work, binders@, check));
+        lemma_lra_binder_push(empty_work, (f, 0), binders@, check);
+        lemma_lra_pending_constants_push(empty_work, f, 0);
         lemma_lra_tp_ordered_push(empty_work, (f, 0));
     }
     while work.len() > 0
         invariant
             lra_tp_ordered_depths(work@, binders@.len() as int),
-            lra_tp_pending(work@, binders@) == has_no_bound_real_lra_tp_spec(*f),
-        decreases lra_tp_work_size(work@),
+            check is Linearity ==> lra_pending_constants_wf(work@),
+            lra_binder_pending(work@, binders@, check) == lra_binder_check(*f, Seq::empty(), check),
+        decreases lra_binder_work_size(work@),
     {
         let ghost prior_work = work@;
         let ghost prior_mask = binders@;
@@ -1821,7 +1858,8 @@ pub fn has_no_bound_real_lra_tp(f: &CoreFormula) -> (result: bool)
                 assert(remaining[i] == prior_work[i]);
                 assert(remaining[j] == prior_work[j]);
             };
-            lemma_lra_tp_push(remaining, (node, depth), prior_mask);
+            lemma_lra_binder_push(remaining, (node, depth), prior_mask, check);
+            lemma_lra_pending_constants_push(remaining, node, depth);
         }
         // Every still-pending node uses a prefix no longer than this node's.
         binders.truncate(depth);
@@ -1829,15 +1867,30 @@ pub fn has_no_bound_real_lra_tp(f: &CoreFormula) -> (result: bool)
         proof {
             assert(scope =~= prior_mask.take(depth as int));
             assert(scope.take(depth as int) =~= scope);
-            lemma_lra_tp_shared_mask(remaining, prior_mask, scope, depth as int);
+            lemma_lra_binder_shared_mask(remaining, prior_mask, scope, depth as int, check);
         }
         match node {
             CoreFormula::Tp(index) => {
-                if *index < depth && binders[depth - 1 - *index] {
+                if matches!(check, LraBinderCheck::Timepoints) && *index < depth && binders[depth - 1 - *index] {
                     return false;
                 }
             },
-            CoreFormula::Atom(_) | CoreFormula::Rel { .. } => {},
+            CoreFormula::Atom(atom) => {
+                match check {
+                    LraBinderCheck::Constants => {
+                        if !lra_poly_constants_wf(&atom.lhs) || !lra_poly_constants_wf(&atom.rhs) {
+                            return false;
+                        }
+                    },
+                    LraBinderCheck::Linearity => {
+                        if !lra_atom_linear_under_mask(atom, binders.as_slice(), node) {
+                            return false;
+                        }
+                    },
+                    LraBinderCheck::Timepoints => {},
+                }
+            },
+            CoreFormula::Rel { .. } => {},
             CoreFormula::Neg(p)
             | CoreFormula::Prev(_, p)
             | CoreFormula::Once(_, p)
@@ -1846,7 +1899,9 @@ pub fn has_no_bound_real_lra_tp(f: &CoreFormula) -> (result: bool)
                 let p = &**p;
                 work.push((p, depth));
                 proof {
-                    lemma_lra_tp_push(remaining, (p, depth), scope);
+                    lemma_lra_mask_linear_unary(*node, *p, scope);
+                    lemma_lra_binder_push(remaining, (p, depth), scope, check);
+                    lemma_lra_pending_constants_push(remaining, p, depth);
                     lemma_lra_tp_ordered_push(remaining, (p, depth));
                 }
             },
@@ -1856,10 +1911,13 @@ pub fn has_no_bound_real_lra_tp(f: &CoreFormula) -> (result: bool)
                 let child_depth = binders.len();
                 work.push((p, child_depth));
                 proof {
+                    assert(binders@ =~= scope.push(matches!(*node, CoreFormula::ExR(_))));
+                    lemma_lra_mask_linear_binder(*p, scope, matches!(*node, CoreFormula::ExR(_)));
                     assert(binders@.take(depth as int) =~= scope.take(depth as int));
-                    lemma_lra_tp_shared_mask(remaining, scope, binders@, depth as int);
+                    lemma_lra_binder_shared_mask(remaining, scope, binders@, depth as int, check);
                     assert(binders@.take(child_depth as int) =~= binders@);
-                    lemma_lra_tp_push(remaining, (p, child_depth), binders@);
+                    lemma_lra_binder_push(remaining, (p, child_depth), binders@, check);
+                    lemma_lra_pending_constants_push(remaining, p, child_depth);
                     lemma_lra_tp_ordered_push(remaining, (p, child_depth));
                 }
             },
@@ -1872,9 +1930,12 @@ pub fn has_no_bound_real_lra_tp(f: &CoreFormula) -> (result: bool)
                 work.push((q, depth));
                 work.push((p, depth));
                 proof {
-                    lemma_lra_tp_push(remaining, (q, depth), scope);
+                    lemma_lra_mask_linear_binary(*node, *p, *q, scope);
+                    lemma_lra_binder_push(remaining, (q, depth), scope, check);
+                    lemma_lra_pending_constants_push(remaining, q, depth);
+                    lemma_lra_pending_constants_push(remaining.push((q, depth)), p, depth);
                     lemma_lra_tp_ordered_push(remaining, (q, depth));
-                    lemma_lra_tp_push(remaining.push((q, depth)), (p, depth), scope);
+                    lemma_lra_binder_push(remaining.push((q, depth)), (p, depth), scope, check);
                     lemma_lra_tp_ordered_push(remaining.push((q, depth)), (p, depth));
                 }
             },
@@ -1949,10 +2010,1342 @@ pub fn compile_lra_philly_rqc(
     compile_lra_philly_rqc_impl(sep_tp, f)
 }
 
+#[derive(Copy, Clone)]
+enum LraPolyOp {
+    Add,
+    Sub,
+    Mul,
+}
+
+spec fn lra_real_apply(op: LraPolyOp, a: real, b: real) -> real {
+    match op {
+        LraPolyOp::Add => a + b,
+        LraPolyOp::Sub => a - b,
+        LraPolyOp::Mul => a * b,
+    }
+}
+
+fn lra_rat_apply(op: LraPolyOp, a: &ExactRat, b: &ExactRat) -> (r: ExactRat)
+    requires a.wf(), b.wf(),
+    ensures
+        r.wf(),
+        lra_rat_value(r.view_rat()) == lra_real_apply(op, lra_rat_value(a.view_rat()), lra_rat_value(b.view_rat())),
+{
+    let r = match op {
+        LraPolyOp::Add => a.add(b),
+        LraPolyOp::Sub => a.sub(b),
+        LraPolyOp::Mul => a.mul(b),
+    };
+    proof {
+        let x = a.view_rat();
+        let y = b.view_rat();
+        let z = r.view_rat();
+        let u = x.0 as real / x.1 as real;
+        let v = y.0 as real / y.1 as real;
+        let w = z.0 as real / z.1 as real;
+        match op {
+            LraPolyOp::Add => {
+                assert(w == u + v) by (nonlinear_arith)
+                    requires u == x.0 as real / x.1 as real,
+                        v == y.0 as real / y.1 as real,
+                        w == z.0 as real / z.1 as real,
+                        x.1 > 0, y.1 > 0, z.1 > 0,
+                        z.0 * (x.1 * y.1) == (x.0 * y.1 + y.0 * x.1) * z.1;
+            },
+            LraPolyOp::Sub => {
+                assert(w == u - v) by (nonlinear_arith)
+                    requires u == x.0 as real / x.1 as real,
+                        v == y.0 as real / y.1 as real,
+                        w == z.0 as real / z.1 as real,
+                        x.1 > 0, y.1 > 0, z.1 > 0,
+                        z.0 * (x.1 * y.1) == (x.0 * y.1 - y.0 * x.1) * z.1;
+            },
+            LraPolyOp::Mul => {
+                assert(w == u * v) by (nonlinear_arith)
+                    requires u == x.0 as real / x.1 as real,
+                        v == y.0 as real / y.1 as real,
+                        w == z.0 as real / z.1 as real,
+                        x.1 > 0, y.1 > 0, z.1 > 0,
+                        z.0 * (x.1 * y.1) == (x.0 * y.0) * z.1;
+            },
+        }
+    }
+    r
+}
+
+fn lra_rat_is_zero(q: &ExactRat) -> (b: bool)
+    requires q.wf(),
+    ensures b == (lra_rat_value(q.view_rat()) == 0real),
+{
+    let b = q.is_zero();
+    proof {
+        let q = q.view_rat();
+        assert(q.0 as real / q.1 as real == 0real <==> q.0 == 0)
+            by (nonlinear_arith) requires q.1 > 0;
+    }
+    b
+}
+
+
+proof fn lemma_lra_value_zero_one()
+    ensures
+        lra_rat_value((0int, 1int)) == 0real,
+        lra_rat_value((1int, 1int)) == 1real,
+{
+    assert(0real / 1real == 0real && 1real / 1real == 1real) by (nonlinear_arith);
+}
+
+enum LinearAtom {
+    Free(ArithAtom),
+    Unit(CmpOp, Poly),
+}
+
+spec fn lra_linear_atom_model(atom: LinearAtom) -> LraLinearAtom {
+    match atom {
+        LinearAtom::Free(a) => LraLinearAtom::Free(a.op, lra_poly_view(a.lhs), lra_poly_view(a.rhs)),
+        LinearAtom::Unit(op, b) => LraLinearAtom::Unit(op, lra_poly_view(b)),
+    }
+}
+
+fn lra_inverse_nonzero(q: &ExactRat) -> (inverse: Option<ExactRat>)
+    requires q.wf(), lra_rat_value(q.view_rat()) != 0real,
+    ensures
+        inverse.is_some(),
+        inverse.unwrap().wf(),
+        lra_rat_value(inverse.unwrap().view_rat()) == 1real / lra_rat_value(q.view_rat()),
+{
+    let ghost a = q.view_rat();
+    proof {
+        assert(a.0 as real / a.1 as real == 0real <==> a.0 == 0)
+            by (nonlinear_arith) requires a.1 > 0;
+    }
+    let one = ExactRat::one();
+    let result = one.div_checked(q);
+    proof {
+        assert(result.is_some());
+        let b = result.unwrap().view_rat();
+        assert(b.0 * a.0 == a.1 * b.1);
+        assert(b.0 as real / b.1 as real == 1real / (a.0 as real / a.1 as real))
+            by (nonlinear_arith)
+                requires a.1 > 0, b.1 > 0, a.0 != 0, b.0 * a.0 == a.1 * b.1;
+    }
+    result
+}
+
+fn extract_linear_atom(atom: &ArithAtom, target: usize) -> (res: Option<LinearAtom>)
+    ensures
+        (match res { Some(r) => Some(lra_linear_atom_model(r)), None => None })
+            == lra_extract_linear_atom(atom.op, lra_poly_view(atom.lhs), lra_poly_view(atom.rhs), target as int),
+{
+    let (left_slope, lhs) = lra_fold_poly(&atom.lhs, Some(target))?;
+    let (right_slope, rhs) = lra_fold_poly(&atom.rhs, Some(target))?;
+    let slope = lra_rat_apply(LraPolyOp::Sub, &left_slope, &right_slope);
+    if lra_rat_is_zero(&slope) {
+        Some(LinearAtom::Free(ArithAtom { op: atom.op, lhs, rhs }))
+    } else {
+        let cmp = if slope.lt_rat(&ExactRat::zero()) { atom.op.rev() } else { atom.op };
+        proof {
+            let a = slope.view_rat();
+            assert((a.0 as real / a.1 as real) < 0real <==> a.0 < 0)
+                by (nonlinear_arith) requires a.1 > 0;
+        }
+        let inverse = lra_inverse_nonzero(&slope)?;
+        let rhs = lra_build_poly(LraPolyOp::Sub, rhs, lhs);
+        Some(LinearAtom::Unit(cmp, lra_build_poly(LraPolyOp::Mul, Poly::Const(inverse), rhs)))
+    }
+}
+
+type LraPolyValue = (ExactRat, Poly);
+#[cfg(verus_keep_ghost)]
+type LraPolyModelValue = (real, LraPoly);
+
+spec fn lra_value_model(value: LraPolyValue) -> Option<LraPolyModelValue> {
+    Some((lra_rat_value(value.0.view_rat()), lra_poly_view(value.1)))
+}
+
+spec fn lra_option_model(value: Option<LraPolyValue>) -> Option<LraPolyModelValue> {
+    match value { Some(v) => lra_value_model(v), None => None }
+}
+
+spec fn lra_poly_rebuild(op: LraPolyOp, a: LraPoly, b: LraPoly) -> LraPoly {
+    match op {
+        LraPolyOp::Add => LraPoly::Add(Box::new(a), Box::new(b)),
+        LraPolyOp::Sub => LraPoly::Sub(Box::new(a), Box::new(b)),
+        LraPolyOp::Mul => LraPoly::Mul(Box::new(a), Box::new(b)),
+    }
+}
+
+fn lra_build_poly(op: LraPolyOp, a: Poly, b: Poly) -> (res: Poly)
+    ensures lra_poly_view(res) == lra_poly_rebuild(op, lra_poly_view(a), lra_poly_view(b)),
+{
+    match op {
+        LraPolyOp::Add => Poly::Add(Box::new(a), Box::new(b)),
+        LraPolyOp::Sub => Poly::Sub(Box::new(a), Box::new(b)),
+        LraPolyOp::Mul => Poly::Mul(Box::new(a), Box::new(b)),
+    }
+}
+
+// None requests evaluation as a syntactic constant. A real binder index
+// requests the slope and the residual polynomial after removing that index.
+spec fn lra_poly_mode(p: LraPoly, target: Option<usize>) -> Option<LraPolyModelValue> {
+    match target {
+        Some(i) => lra_extract_linear_poly(p, i as int),
+        None => match lra_poly_constant(p) {
+            Some(q) => Some((0real, LraPoly::Const(q))),
+            None => None,
+        },
+    }
+}
+
+spec fn lra_combine_model(
+    op: LraPolyOp, a: Option<LraPolyModelValue>, b: Option<LraPolyModelValue>, target: Option<usize>,
+) -> Option<LraPolyModelValue> {
+    match (a, b) {
+        (Some((a, lhs)), Some((b, rhs))) => if target.is_none() {
+            match (lhs, rhs) {
+                (LraPoly::Const(x), LraPoly::Const(y)) =>
+                    Some((0real, LraPoly::Const(lra_real_apply(op, x, y)))),
+                _ => None,
+            }
+        } else {
+            match op {
+                LraPolyOp::Add | LraPolyOp::Sub =>
+                    Some((lra_real_apply(op, a, b), lra_poly_rebuild(op, lhs, rhs))),
+                LraPolyOp::Mul => if a == 0real {
+                    if b == 0real {
+                        Some((0real, lra_poly_rebuild(op, lhs, rhs)))
+                    } else {
+                        match lra_poly_constant(lhs) {
+                            Some(q) => Some((q * b, lra_poly_rebuild(op, LraPoly::Const(q), rhs))),
+                            None => None,
+                        }
+                    }
+                } else if b == 0real {
+                    match lra_poly_constant(rhs) {
+                        Some(q) => Some((a * q, lra_poly_rebuild(op, lhs, LraPoly::Const(q)))),
+                        None => None,
+                    }
+                } else {
+                    None
+                },
+            }
+        },
+        _ => None,
+    }
+}
+
+proof fn lemma_lra_poly_decompose(a: Poly, b: Poly, op: LraPolyOp, target: Option<usize>)
+    ensures
+        lra_poly_mode(lra_poly_rebuild(op, lra_poly_view(a), lra_poly_view(b)), target)
+            == lra_combine_model(op, lra_poly_mode(lra_poly_view(a), target),
+                lra_poly_mode(lra_poly_view(b), target), target),
+{
+    match op {
+        LraPolyOp::Add => {},
+        LraPolyOp::Sub => {},
+        LraPolyOp::Mul => {},
+    }
+}
+
+enum LraPolyStep<'a> {
+    Visit(&'a Poly),
+    Combine(LraPolyOp),
+}
+
+spec fn lra_poly_size(node: Poly) -> nat
+    decreases node,
+{
+    match node {
+        Poly::Add(a, b) | Poly::Sub(a, b) | Poly::Mul(a, b) => 2 + lra_poly_size(*a) + lra_poly_size(*b),
+        _ => 1,
+    }
+}
+
+spec fn lra_poly_work_size(work: Seq<LraPolyStep>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else {
+        lra_poly_work_size(work.drop_last()) + match work.last() {
+            LraPolyStep::Visit(node) => lra_poly_size(*node),
+            LraPolyStep::Combine(_) => 1,
+        }
+    }
+}
+
+spec fn lra_work_ready(work: Seq<LraPolyStep>, values: nat) -> bool
+    decreases work.len(),
+{
+    if work.len() == 0 {
+        values == 1
+    } else {
+        match work.last() {
+            LraPolyStep::Visit(_) => lra_work_ready(work.drop_last(), values + 1),
+            LraPolyStep::Combine(_) => values >= 2 && lra_work_ready(work.drop_last(), (values - 1) as nat),
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+type LraPolyModels = Seq<Option<LraPolyModelValue>>;
+
+spec fn lra_work_result(work: Seq<LraPolyStep>, values: LraPolyModels, target: Option<usize>)
+    -> Option<LraPolyModelValue>
+    decreases work.len(),
+{
+    if work.len() == 0 {
+        if values.len() == 1 { values[0] } else { None }
+    } else {
+        let tail = work.drop_last();
+        match work.last() {
+            LraPolyStep::Visit(node) => lra_work_result(tail, values.push(lra_poly_mode(lra_poly_view(*node), target)), target),
+            LraPolyStep::Combine(op) => if values.len() >= 2 {
+                let v = lra_combine_model(op, values[values.len() - 2], values.last(), target);
+                lra_work_result(tail, values.drop_last().drop_last().push(v), target)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+spec fn lra_value_models(values: Seq<LraPolyValue>) -> LraPolyModels {
+    values.map_values(|v: LraPolyValue| lra_value_model(v))
+}
+
+proof fn lemma_lra_work_failure(work: Seq<LraPolyStep>, values: LraPolyModels, target: Option<usize>, failure: int)
+    requires
+        lra_work_ready(work, values.len()),
+        0 <= failure < values.len(),
+        values[failure].is_none(),
+    ensures lra_work_result(work, values, target).is_none(),
+    decreases work.len(),
+{
+    if work.len() > 0 {
+        let tail = work.drop_last();
+        match work.last() {
+            LraPolyStep::Visit(node) => {
+                let v = values.push(lra_poly_mode(lra_poly_view(*node), target));
+                lemma_lra_work_failure(tail, v, target, failure);
+            },
+            LraPolyStep::Combine(op) => {
+                let v = lra_combine_model(op, values[values.len() - 2], values.last(), target);
+                let next = values.drop_last().drop_last().push(v);
+                if failure >= values.len() - 2 {
+                    assert(v.is_none());
+                    lemma_lra_work_failure(tail, next, target, next.len() - 1);
+                } else {
+                    lemma_lra_work_failure(tail, next, target, failure);
+                }
+            },
+        }
+    }
+}
+
+proof fn lemma_lra_work_expand(
+    work: Seq<LraPolyStep>, a: &Poly, b: &Poly, op: LraPolyOp,
+    values: LraPolyModels, target: Option<usize>,
+)
+    requires lra_work_ready(work, values.len() + 1),
+    ensures
+        lra_work_ready(work.push(LraPolyStep::Combine(op)).push(LraPolyStep::Visit(b)).push(LraPolyStep::Visit(a)), values.len()),
+        lra_work_result(
+            work.push(LraPolyStep::Combine(op)).push(LraPolyStep::Visit(b)).push(LraPolyStep::Visit(a)),
+            values, target,
+        ) == lra_work_result(work, values.push(lra_poly_mode(
+            lra_poly_rebuild(op, lra_poly_view(*a), lra_poly_view(*b)), target,
+        )), target),
+        lra_poly_work_size(work.push(LraPolyStep::Combine(op)).push(LraPolyStep::Visit(b)).push(LraPolyStep::Visit(a)))
+            == lra_poly_work_size(work) + 1 + lra_poly_size(*a) + lra_poly_size(*b),
+{
+    let combine = work.push(LraPolyStep::Combine(op));
+    let right = combine.push(LraPolyStep::Visit(b));
+    let left = right.push(LraPolyStep::Visit(a));
+    assert(combine.drop_last() =~= work);
+    assert(right.drop_last() =~= combine);
+    assert(left.drop_last() =~= right);
+    let va = values.push(lra_poly_mode(lra_poly_view(*a), target));
+    let vb = va.push(lra_poly_mode(lra_poly_view(*b), target));
+    assert(vb.drop_last().drop_last() =~= values);
+    lemma_lra_poly_decompose(*a, *b, op, target);
+    reveal_with_fuel(lra_work_ready, 4);
+    reveal_with_fuel(lra_work_result, 4);
+    reveal_with_fuel(lra_poly_work_size, 4);
+}
+
+fn lra_combine_poly(op: LraPolyOp, left: LraPolyValue, right: LraPolyValue, target: Option<usize>)
+    -> (res: Option<LraPolyValue>)
+    requires left.0.wf(), right.0.wf(),
+    ensures
+        match res {
+            Some(value) => value.0.wf() && (target.is_none() ==> match value.1 { Poly::Const(q) => q.wf(), _ => false }),
+            None => true,
+        },
+        lra_option_model(res)
+            == lra_combine_model(op, lra_value_model(left), lra_value_model(right), target),
+    decreases if target.is_some() { 1nat } else { 0nat }, 0nat,
+{
+    proof { lemma_lra_value_zero_one(); }
+    let (a, lhs) = left;
+    let (b, rhs) = right;
+    if target.is_none() {
+        if let (Poly::Const(x), Poly::Const(y)) = (&lhs, &rhs) {
+            if exact_rat_is_wf(x) && exact_rat_is_wf(y) {
+                return Some((ExactRat::zero(), Poly::Const(lra_rat_apply(op, x, y))));
+            }
+        }
+        return None;
+    }
+    match op {
+        LraPolyOp::Add | LraPolyOp::Sub => Some((lra_rat_apply(op, &a, &b), lra_build_poly(op, lhs, rhs))),
+        LraPolyOp::Mul => if lra_rat_is_zero(&a) {
+            if lra_rat_is_zero(&b) {
+                Some((a, lra_build_poly(op, lhs, rhs)))
+            } else {
+                let c = lra_fold_poly(&lhs, None)?;
+                if let Poly::Const(q) = &c.1 {
+                    Some((lra_rat_apply(op, q, &b), lra_build_poly(op, c.1, rhs)))
+                } else {
+                    proof { assert(false); }
+                    None
+                }
+            }
+        } else if lra_rat_is_zero(&b) {
+            let c = lra_fold_poly(&rhs, None)?;
+            if let Poly::Const(q) = &c.1 {
+                Some((lra_rat_apply(op, &a, q), lra_build_poly(op, lhs, c.1)))
+            } else {
+                proof { assert(false); }
+                None
+            }
+        } else {
+            None
+        },
+    }
+}
+
+fn lra_fold_poly(p: &Poly, target: Option<usize>) -> (res: Option<LraPolyValue>)
+    ensures
+        match res {
+            Some(value) => value.0.wf() && (target.is_none() ==> match value.1 { Poly::Const(q) => q.wf(), _ => false }),
+            None => true,
+        },
+        lra_option_model(res) == lra_poly_mode(lra_poly_view(*p), target),
+    decreases if target.is_some() { 1nat } else { 0nat }, 1nat,
+{
+    let mut work = Vec::new();
+    let mut values: Vec<LraPolyValue> = Vec::new();
+    work.push(LraPolyStep::Visit(p));
+    proof {
+        lemma_lra_value_zero_one();
+        assert(work@ =~= seq![LraPolyStep::Visit(p)]);
+        assert(work@.drop_last() =~= Seq::<LraPolyStep>::empty());
+        assert(lra_value_models(values@) =~= Seq::<Option<LraPolyModelValue>>::empty());
+        let next = lra_value_models(values@).push(lra_poly_mode(lra_poly_view(*p), target));
+        assert(next.len() == 1);
+        assert(next[0] == lra_poly_mode(lra_poly_view(*p), target));
+        reveal_with_fuel(lra_work_ready, 2);
+        reveal_with_fuel(lra_work_result, 2);
+    }
+    while work.len() > 0
+        invariant
+            lra_work_ready(work@, values@.len()),
+            lra_work_result(work@, lra_value_models(values@), target) == lra_poly_mode(lra_poly_view(*p), target),
+            forall|i: int| 0 <= i < values@.len() ==> (#[trigger] values@[i]).0.wf()
+                && (target.is_none() ==> match values@[i].1 { Poly::Const(q) => q.wf(), _ => false }),
+        decreases lra_poly_work_size(work@),
+    {
+        let ghost prior_work = work@;
+        let ghost prior_values = values@;
+        let ghost models = lra_value_models(prior_values);
+        let step = work.pop().unwrap();
+        assert(work@ =~= prior_work.drop_last());
+        let ghost resting = work@;
+        let result = match step {
+            LraPolyStep::Visit(node) => {
+                let (op, a, b) = match node {
+                    Poly::Const(q) => {
+                        if !exact_rat_is_wf(q) {
+                            assert(lra_poly_mode(lra_poly_view(*node), target).is_none());
+                            proof { lemma_lra_work_failure(resting, models.push(None), target, models.len() as int); }
+                            return None;
+                        }
+                        let v = (ExactRat::zero(), Poly::Const(q.clone_rat()));
+                        proof { lemma_lra_value_zero_one(); }
+                        assert(lra_value_model(v) == lra_poly_mode(lra_poly_view(*node), target));
+                        values.push(v);
+                        assert(lra_value_models(values@) =~= models.push(lra_value_model(v)));
+                        continue;
+                    },
+                    Poly::Var(i) => {
+                        let Some(t) = target else {
+                            assert(lra_poly_mode(lra_poly_view(*node), target).is_none());
+                            proof { lemma_lra_work_failure(resting, models.push(None), target, models.len() as int); }
+                            return None;
+                        };
+                        let v = if *i == t {
+                            (ExactRat::one(), Poly::Const(ExactRat::zero()))
+                        } else {
+                            (ExactRat::zero(), Poly::Var(*i))
+                        };
+                        proof { lemma_lra_value_zero_one(); }
+                        assert(lra_value_model(v) == lra_poly_mode(lra_poly_view(*node), target));
+                        values.push(v);
+                        assert(lra_value_models(values@) =~= models.push(lra_value_model(v)));
+                        continue;
+                    },
+                    Poly::Add(a, b) => (LraPolyOp::Add, &**a, &**b),
+                    Poly::Sub(a, b) => (LraPolyOp::Sub, &**a, &**b),
+                    Poly::Mul(a, b) => (LraPolyOp::Mul, &**a, &**b),
+                };
+                work.push(LraPolyStep::Combine(op));
+                work.push(LraPolyStep::Visit(b));
+                work.push(LraPolyStep::Visit(a));
+                proof { lemma_lra_work_expand(resting, a, b, op, models, target); }
+                assert(lra_poly_view(*node) == lra_poly_rebuild(op, lra_poly_view(*a), lra_poly_view(*b)));
+                assert(lra_poly_size(*node) == 2 + lra_poly_size(*a) + lra_poly_size(*b));
+                continue;
+            },
+            LraPolyStep::Combine(op) => {
+                assert(lra_work_ready(prior_work, prior_values.len()));
+                let rhs = values.pop().unwrap();
+                let lhs = values.pop().unwrap();
+                let result = lra_combine_poly(op, lhs, rhs, target);
+                if let Some(v) = result {
+                    v
+                } else {
+                    assert(lra_combine_model(op, models[models.len() - 2], models.last(), target).is_none());
+                    let ghost failed = models.drop_last().drop_last().push(None);
+                    proof { lemma_lra_work_failure(resting, failed, target, failed.len() - 1); }
+                    return None;
+                }
+            },
+        };
+        let ghost earlier = values@;
+        values.push(result);
+        assert(lra_value_models(earlier) =~= models.drop_last().drop_last());
+        assert(lra_value_models(values@) =~= lra_value_models(earlier).push(lra_value_model(result)));
+    }
+    assert(values@.len() == 1);
+    values.pop()
+}
+
+spec fn lra_linearity_target(mask: Seq<bool>, i: int) -> bool {
+    i == -1 || lra_tp_real_binder(mask, i)
+}
+
+spec fn lra_linear_under_mask(f: CoreFormula, mask: Seq<bool>) -> bool {
+    forall|i: int| lra_linearity_target(mask, i) ==>
+        #[trigger] lra_formula_linear_at(lra_formula_view(f), i)
+}
+
+proof fn lemma_lra_linearity_shift(mask: Seq<bool>, b: bool, i: int)
+    requires lra_linearity_target(mask, i),
+    ensures lra_linearity_target(mask.push(b), lra_lift_target(i)),
+{
+    if i != -1 {
+        assert(mask.push(b)[mask.push(b).len() - 1 - (i + 1)] == mask[mask.len() - 1 - i]);
+    }
+}
+
+proof fn lemma_lra_mask_linear_binder(f: CoreFormula, mask: Seq<bool>, b: bool)
+    ensures
+        lra_linear_under_mask(if b { CoreFormula::ExR(Box::new(f)) } else { CoreFormula::ExAdom(Box::new(f)) }, mask)
+            == lra_linear_under_mask(f, mask.push(b)),
+{
+    let outer = if b { CoreFormula::ExR(Box::new(f)) } else { CoreFormula::ExAdom(Box::new(f)) };
+    let inner = lra_formula_view(f);
+    if lra_linear_under_mask(outer, mask) {
+        assert(lra_formula_linear_at(lra_formula_view(outer), -1));
+        assert forall|i: int| lra_linearity_target(mask.push(b), i) implies
+            #[trigger] lra_formula_linear_at(inner, i) by {
+            if i == 0 {
+                assert(b);
+            } else {
+                let j = if i == -1 { -1 } else { i - 1 };
+                if i > 0 {
+                    assert(mask.push(b)[mask.push(b).len() - 1 - i] == mask[mask.len() - 1 - j]);
+                }
+                assert(lra_linearity_target(mask, j));
+                assert(lra_lift_target(j) == i);
+                assert(lra_formula_linear_at(lra_formula_view(outer), j));
+            }
+        };
+    }
+    if lra_linear_under_mask(f, mask.push(b)) {
+        if b {
+            assert(lra_linearity_target(mask.push(b), 0));
+            assert(lra_formula_linear_at(inner, 0));
+        }
+        assert forall|i: int| lra_linearity_target(mask, i) implies
+            #[trigger] lra_formula_linear_at(lra_formula_view(outer), i) by {
+            lemma_lra_linearity_shift(mask, b, i);
+            assert(lra_formula_linear_at(inner, lra_lift_target(i)));
+        };
+    }
+}
+
+proof fn lemma_lra_mask_linear_unary(f: CoreFormula, child: CoreFormula, mask: Seq<bool>)
+    requires match f {
+        CoreFormula::Neg(p) | CoreFormula::Prev(_, p) | CoreFormula::Once(_, p)
+        | CoreFormula::Next(_, p) | CoreFormula::Eventually(_, p) => *p == child,
+        _ => false,
+    },
+    ensures lra_linear_under_mask(f, mask) == lra_linear_under_mask(child, mask),
+{
+    if lra_linear_under_mask(f, mask) {
+        assert forall|i: int| lra_linearity_target(mask, i) implies
+            #[trigger] lra_formula_linear_at(lra_formula_view(child), i) by {
+            assert(lra_formula_linear_at(lra_formula_view(f), i));
+        };
+    }
+    if lra_linear_under_mask(child, mask) {
+        assert forall|i: int| lra_linearity_target(mask, i) implies
+            #[trigger] lra_formula_linear_at(lra_formula_view(f), i) by {
+            assert(lra_formula_linear_at(lra_formula_view(child), i));
+        };
+    }
+}
+
+proof fn lemma_lra_mask_linear_binary(f: CoreFormula, p: CoreFormula, q: CoreFormula, mask: Seq<bool>)
+    requires match f {
+        CoreFormula::Conj(a, b) | CoreFormula::Disj(a, b)
+        | CoreFormula::Since(_, a, b) | CoreFormula::Until(_, a, b) => *a == p && *b == q,
+        _ => false,
+    },
+    ensures
+        lra_linear_under_mask(f, mask)
+            == (lra_linear_under_mask(p, mask) && lra_linear_under_mask(q, mask)),
+{
+    if lra_linear_under_mask(f, mask) {
+        assert forall|i: int| lra_linearity_target(mask, i) implies
+            #[trigger] lra_formula_linear_at(lra_formula_view(p), i) by {
+            assert(lra_formula_linear_at(lra_formula_view(f), i));
+        };
+        assert forall|i: int| lra_linearity_target(mask, i) implies
+            #[trigger] lra_formula_linear_at(lra_formula_view(q), i) by {
+            assert(lra_formula_linear_at(lra_formula_view(f), i));
+        };
+    }
+    if lra_linear_under_mask(p, mask) && lra_linear_under_mask(q, mask) {
+        assert forall|i: int| lra_linearity_target(mask, i) implies
+            #[trigger] lra_formula_linear_at(lra_formula_view(f), i) by {
+            assert(lra_formula_linear_at(lra_formula_view(p), i));
+            assert(lra_formula_linear_at(lra_formula_view(q), i));
+        };
+    }
+}
+
+// Without a target, extraction rejects exactly malformed rational constants.
+proof fn lemma_lra_poly_sentinel(p: Poly)
+    ensures
+        lra_extract_linear_poly(lra_poly_view(p), -1)
+            == if lra_poly_wf(lra_poly_view(p)) { Some((0real, lra_poly_view(p))) } else { None },
+    decreases p,
+{
+    match p {
+        Poly::Add(p, q) | Poly::Sub(p, q) | Poly::Mul(p, q) => {
+            lemma_lra_poly_sentinel(*p);
+            lemma_lra_poly_sentinel(*q);
+        },
+        _ => {},
+    }
+}
+
+spec fn lra_pending_poly_wf(work: Seq<&Poly>) -> bool {
+    forall|i: int| 0 <= i < work.len() ==> #[trigger] lra_poly_wf(lra_poly_view(*work[i]))
+}
+
+proof fn lemma_lra_pending_poly_push(work: Seq<&Poly>, p: &Poly)
+    ensures
+        lra_pending_poly_wf(work.push(p))
+            == (lra_pending_poly_wf(work) && lra_poly_wf(lra_poly_view(*p))),
+{
+    if lra_pending_poly_wf(work.push(p)) {
+        assert(lra_poly_wf(lra_poly_view(*work.push(p).last())));
+        assert forall|i: int| 0 <= i < work.len() implies #[trigger] lra_poly_wf(lra_poly_view(*work[i])) by {
+            assert(work[i] == work.push(p)[i]);
+            assert(lra_poly_wf(lra_poly_view(*work.push(p)[i])));
+        };
+    }
+}
+
+spec fn lra_poly_check_size(work: Seq<&Poly>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { lra_poly_check_size(work.drop_last()) + lra_poly_size(*work.last()) }
+}
+
+proof fn lemma_lra_poly_check_size_push(work: Seq<&Poly>, p: &Poly)
+    ensures lra_poly_check_size(work.push(p)) == lra_poly_check_size(work) + lra_poly_size(*p),
+{
+    assert(work.push(p).drop_last() =~= work);
+}
+
+fn lra_poly_constants_wf(p: &Poly) -> (ok: bool)
+    ensures ok == lra_poly_wf(lra_poly_view(*p)),
+{
+    let mut work = Vec::new();
+    work.push(p);
+    proof {
+        lemma_lra_pending_poly_push(Seq::empty(), p);
+    }
+    while work.len() > 0
+        invariant lra_pending_poly_wf(work@) == lra_poly_wf(lra_poly_view(*p)),
+        decreases lra_poly_check_size(work@),
+    {
+        let ghost prior_work = work@;
+        let node = work.pop().unwrap();
+        let ghost rest = work@;
+        proof {
+            assert(prior_work =~= rest.push(node));
+            lemma_lra_pending_poly_push(rest, node);
+            lemma_lra_poly_check_size_push(rest, node);
+            assert(lra_poly_size(*node) > 0);
+        }
+        match node {
+            Poly::Const(q) => {
+                if !exact_rat_is_wf(q) {
+                    return false;
+                }
+            },
+            Poly::Var(_) => {},
+            Poly::Add(a, b) | Poly::Sub(a, b) | Poly::Mul(a, b) => {
+                let a = &**a;
+                let b = &**b;
+                work.push(b);
+                work.push(a);
+                proof {
+                    lemma_lra_pending_poly_push(rest, b);
+                    lemma_lra_pending_poly_push(rest.push(b), a);
+                    lemma_lra_poly_check_size_push(rest, b);
+                    lemma_lra_poly_check_size_push(rest.push(b), a);
+                }
+            },
+        }
+    }
+    true
+}
+
+spec fn lra_formula_constants_wf(f: CoreFormula) -> bool
+    decreases f,
+{
+    match f {
+        CoreFormula::Atom(a) => lra_poly_wf(lra_poly_view(a.lhs)) && lra_poly_wf(lra_poly_view(a.rhs)),
+        CoreFormula::Rel { .. } | CoreFormula::Tp(_) => true,
+        CoreFormula::Neg(p) | CoreFormula::Prev(_, p) | CoreFormula::Once(_, p)
+        | CoreFormula::Next(_, p) | CoreFormula::Eventually(_, p)
+        | CoreFormula::ExR(p) | CoreFormula::ExAdom(p) => lra_formula_constants_wf(*p),
+        CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q)
+        | CoreFormula::Since(_, p, q) | CoreFormula::Until(_, p, q) =>
+            lra_formula_constants_wf(*p) && lra_formula_constants_wf(*q),
+    }
+}
+
+proof fn lemma_lra_linearity_constants_wf(f: CoreFormula, mask: Seq<bool>)
+    requires lra_linear_under_mask(f, mask),
+    ensures lra_formula_constants_wf(f),
+    decreases f,
+{
+    match f {
+        CoreFormula::Atom(a) => {
+            assert(lra_linearity_target(mask, -1));
+            assert(lra_formula_linear_at(lra_formula_view(f), -1));
+            lemma_lra_poly_sentinel(a.lhs);
+            lemma_lra_poly_sentinel(a.rhs);
+        },
+        CoreFormula::Neg(p) | CoreFormula::Prev(_, p) | CoreFormula::Once(_, p)
+        | CoreFormula::Next(_, p) | CoreFormula::Eventually(_, p) => {
+            lemma_lra_mask_linear_unary(f, *p, mask);
+            lemma_lra_linearity_constants_wf(*p, mask);
+        },
+        CoreFormula::ExR(p) | CoreFormula::ExAdom(p) => {
+            let b = matches!(f, CoreFormula::ExR(_));
+            lemma_lra_mask_linear_binder(*p, mask, b);
+            lemma_lra_linearity_constants_wf(*p, mask.push(b));
+        },
+        CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q)
+        | CoreFormula::Since(_, p, q) | CoreFormula::Until(_, p, q) => {
+            lemma_lra_mask_linear_binary(f, *p, *q, mask);
+            lemma_lra_linearity_constants_wf(*p, mask);
+            lemma_lra_linearity_constants_wf(*q, mask);
+        },
+        _ => {},
+    }
+}
+
+spec fn lra_pending_constants_wf(work: Seq<(&CoreFormula, usize)>) -> bool {
+    forall|i: int| 0 <= i < work.len() ==> #[trigger] lra_formula_constants_wf(*work[i].0)
+}
+
+proof fn lemma_lra_pending_constants_push(work: Seq<(&CoreFormula, usize)>, node: &CoreFormula, depth: usize)
+    ensures
+        lra_pending_constants_wf(work.push((node, depth)))
+            == (lra_pending_constants_wf(work) && lra_formula_constants_wf(*node)),
+{
+    if lra_pending_constants_wf(work.push((node, depth))) {
+        assert(lra_formula_constants_wf(*work.push((node, depth)).last().0));
+        assert forall|i: int| 0 <= i < work.len() implies #[trigger] lra_formula_constants_wf(*work[i].0) by {
+            assert(work[i] == work.push((node, depth))[i]);
+            assert(lra_formula_constants_wf(*work.push((node, depth))[i].0));
+        };
+    }
+}
+
+fn lra_atom_linear_under_mask(a: &ArithAtom, mask: &[bool], _node: &CoreFormula) -> (ok: bool)
+    requires *_node == CoreFormula::Atom(*a), lra_formula_constants_wf(*_node),
+    ensures ok == lra_linear_under_mask(*_node, mask@),
+{
+    proof {
+        lemma_lra_poly_sentinel(a.lhs);
+        lemma_lra_poly_sentinel(a.rhs);
+    }
+    assert(lra_formula_linear_at(lra_formula_view(*_node), -1));
+    let n = mask.len();
+    let mut i = 0;
+    while i < n
+        invariant
+            i <= n == mask@.len(),
+            *_node == CoreFormula::Atom(*a),
+            lra_formula_linear_at(lra_formula_view(*_node), -1),
+            forall|j: int| 0 <= j < i && lra_linearity_target(mask@, j) ==>
+                #[trigger] lra_formula_linear_at(lra_formula_view(*_node), j),
+        decreases n - i,
+    {
+        if mask[n - 1 - i] {
+            assert(lra_linearity_target(mask@, i as int));
+            if lra_fold_poly(&a.lhs, Some(i)).is_none() || lra_fold_poly(&a.rhs, Some(i)).is_none() {
+                assert(!lra_formula_linear_at(lra_formula_view(*_node), i as int));
+                return false;
+            }
+            assert(lra_formula_linear_at(lra_formula_view(*_node), i as int));
+        }
+        i += 1;
+    }
+    assert forall|j: int| lra_linearity_target(mask@, j) implies
+        #[trigger] lra_formula_linear_at(lra_formula_view(*_node), j) by {
+        if j != -1 {
+            assert(0 <= j < i);
+        }
+    };
+    true
+}
+
+fn lra_philly_env_is_wf(env: &[ExactRat]) -> (ok: bool)
+    ensures ok == env_rat_wf(env@),
+{
+    let mut i = 0;
+    while i < env.len()
+        invariant
+            i <= env@.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] env@[j]).wf(),
+        decreases env@.len() - i,
+    {
+        if !exact_rat_is_wf(&env[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+spec fn lra_snapshot_row_contains(row: Seq<ExactRat>, point: (int, int)) -> bool {
+    exists|k: int| 0 <= k < row.len() && rat_eq((#[trigger] row[k]).view_rat(), point)
+}
+
+fn lra_snapshot_row_has_timepoint(row: &[ExactRat], point: &ExactRat) -> (found: bool)
+    requires
+        point.wf(),
+        forall|k: int| 0 <= k < row@.len() ==> (#[trigger] row@[k]).wf(),
+    ensures
+        found == lra_snapshot_row_contains(row@, point.view_rat()),
+{
+    let mut k = 0;
+    while k < row.len()
+        invariant
+            k <= row@.len(),
+            point.wf(),
+            forall|m: int| 0 <= m < row@.len() ==> (#[trigger] row@[m]).wf(),
+            forall|m: int| 0 <= m < k ==> !rat_eq((#[trigger] row@[m]).view_rat(), point.view_rat()),
+        decreases row@.len() - k,
+    {
+        if row[k].eq_rat(point) {
+            assert(rat_eq(row@[k as int].view_rat(), point.view_rat()));
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+spec fn lra_snapshot_relation_contains(rows: Seq<Vec<ExactRat>>, point: (int, int)) -> bool {
+    exists|j: int| 0 <= j < rows.len() && #[trigger] lra_snapshot_row_contains(rows[j]@, point)
+}
+
+fn lra_snapshot_relation_has_timepoint(rows: &[Vec<ExactRat>], point: &ExactRat) -> (found: bool)
+    requires
+        point.wf(),
+        forall|j: int, k: int| 0 <= j < rows@.len() && 0 <= k < rows@[j]@.len()
+            ==> (#[trigger] rows@[j]@[k]).wf(),
+    ensures
+        found == lra_snapshot_relation_contains(rows@, point.view_rat()),
+{
+    let mut j = 0;
+    while j < rows.len()
+        invariant
+            j <= rows@.len(),
+            point.wf(),
+            forall|m: int, k: int| 0 <= m < rows@.len() && 0 <= k < rows@[m]@.len()
+                ==> (#[trigger] rows@[m]@[k]).wf(),
+            forall|m: int| 0 <= m < j ==> !#[trigger] lra_snapshot_row_contains(rows@[m]@, point.view_rat()),
+        decreases rows@.len() - j,
+    {
+        let row = rows[j].as_slice();
+        if lra_snapshot_row_has_timepoint(row, point) {
+            assert(lra_snapshot_row_contains(rows@[j as int]@, point.view_rat()));
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn lra_snapshot_has_timepoint(s: &Snapshot, point: &ExactRat) -> (found: bool)
+    requires
+        point.wf(),
+        snapshot_wf_spec(*s),
+    ensures
+        found == snapshot_contains_rat(*s, point.view_rat()),
+{
+    let relations = s.relations();
+    let mut i = 0;
+    let ghost q = point.view_rat();
+    while i < relations.len()
+        invariant
+            relations@ == s.relations_spec(),
+            point.view_rat() == q,
+            i <= relations@.len(),
+            point.wf(),
+            snapshot_wf_spec(*s),
+            forall|m: int| 0 <= m < i ==> !#[trigger] lra_snapshot_relation_contains(relations@[m].1@, q),
+        decreases relations@.len() - i,
+    {
+        let rows = relations[i].1.as_slice();
+        proof {
+            assert forall|j: int, k: int| 0 <= j < rows@.len() && 0 <= k < rows@[j]@.len()
+                implies (#[trigger] rows@[j]@[k]).wf() by {
+                assert(relations@[i as int].1@[j]@[k].wf());
+            }
+        }
+        if lra_snapshot_relation_has_timepoint(rows, point) {
+            proof {
+                assert(lra_snapshot_relation_contains(rows@, q));
+                let j = choose|j: int| 0 <= j < rows@.len()
+                    && #[trigger] lra_snapshot_row_contains(rows@[j]@, q);
+                let k = choose|k: int| 0 <= k < rows@[j]@.len()
+                    && rat_eq((#[trigger] rows@[j]@[k]).view_rat(), q);
+                assert(relations@[i as int].1@[j]@[k].wf());
+                assert(snapshot_contains_rat(*s, q));
+            }
+            return true;
+        }
+        i += 1;
+    }
+    proof {
+        if snapshot_contains_rat(*s, q) {
+            let (i, j, k) = choose|i: int, j: int, k: int|
+                0 <= i < relations@.len()
+                && 0 <= j < relations@[i].1@.len()
+                && 0 <= k < relations@[i].1@[j]@.len()
+                && (#[trigger] relations@[i].1@[j]@[k]).wf()
+                && rat_eq(relations@[i].1@[j]@[k].view_rat(), q);
+            assert(lra_snapshot_row_contains(relations@[i].1@[j]@, q));
+            assert(lra_snapshot_relation_contains(relations@[i].1@, q));
+            assert(false);
+        }
+    }
+    false
+}
+
+fn lra_philly_event_times_in_snapshots(trace: &IndexedTrace) -> (ok: bool)
+    requires trace.wf_spec(),
+    ensures ok == lra_event_times_in_snapshot_spec(*trace),
+{
+    let snapshots = trace.snapshots();
+    let base = trace.base_idx();
+    let mut i = 0;
+    while i < snapshots.len()
+        invariant
+            trace.wf_spec(),
+            snapshots@ == trace.snapshots_spec(),
+            i <= snapshots@.len(),
+            base == trace.base_idx_spec(),
+            forall|j: int| 0 <= j < i ==>
+                #[trigger] snapshot_contains_rat(snapshots@[j], (base as int + j, 1)),
+        decreases snapshots@.len() - i,
+    {
+        let timepoint = ExactRat::from_i128((base + i) as i128);
+        assert(snapshot_wf_spec(snapshots@[i as int]));
+        if !lra_snapshot_has_timepoint(&snapshots[i], &timepoint) {
+            proof {
+                assert(!snapshot_contains_rat(snapshots@[i as int], (base as int + i, 1)));
+                assert(!lra_event_times_in_snapshot_spec(*trace));
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+enum LraArityNode<'a> {
+    Query(&'a ExecutableQuery),
+    Affine(&'a QueryPlan),
+    Matrix(&'a ParametricMatrix),
+    Expr(&'a ConstAffineExpr),
+    Poly(&'a Poly),
+    Args(&'a [ConstAffineExpr], usize),
+}
+
+type LraArityFrame<'a> = (LraArityNode<'a>, u128, Ghost<nat>);
+
+enum LraArityStep<'a> {
+    TooShort,
+    Done,
+    One(LraArityFrame<'a>),
+    Two(LraArityFrame<'a>, LraArityFrame<'a>),
+}
+
+spec fn lra_arity_poly_weight(p: LraPoly) -> nat
+    decreases p,
+{
+    match p {
+        LraPoly::Add(p, q) | LraPoly::Sub(p, q) | LraPoly::Mul(p, q) =>
+            1 + lra_arity_poly_weight(*p) + lra_arity_poly_weight(*q),
+        _ => 1,
+    }
+}
+
+spec fn lra_arity_args_weight(args: Seq<LraPoly>) -> nat
+    decreases args.len(),
+{
+    if args.len() == 0 { 1 }
+    else { 1 + lra_arity_poly_weight(args[0]) + lra_arity_args_weight(args.drop_first()) }
+}
+
+spec fn lra_arity_matrix_weight(m: ParametricMatrix) -> nat
+    decreases m,
+{
+    match m {
+        ParametricMatrix::Atom(a) =>
+            1 + lra_arity_poly_weight(lra_poly_view(a.bound)) + match a.slope {
+                Some(p) => lra_arity_poly_weight(lra_poly_view(p)),
+                None => 0,
+            },
+        ParametricMatrix::Neg(p) => 1 + lra_arity_matrix_weight(*p),
+        ParametricMatrix::Conj(p, q) | ParametricMatrix::Disj(p, q) =>
+            1 + lra_arity_matrix_weight(*p) + lra_arity_matrix_weight(*q),
+    }
+}
+
+spec fn lra_arity_tree_weight(tree: LraEvalTree) -> nat
+    decreases tree,
+{
+    match tree {
+        LraEvalTree::Atom(_, p, q) => 1 + lra_arity_poly_weight(p) + lra_arity_poly_weight(q),
+        LraEvalTree::Rel(_, args) => 1 + lra_arity_args_weight(args),
+        LraEvalTree::Tp(_) => 1,
+        LraEvalTree::Matrix(m) => 1 + lra_arity_matrix_weight(m),
+        LraEvalTree::Unary(_, p) => 1 + lra_arity_tree_weight(*p),
+        LraEvalTree::Binary(_, p, q) => 1 + lra_arity_tree_weight(*p) + lra_arity_tree_weight(*q),
+    }
+}
+
+spec fn lra_arity_arg_view(args: Seq<ConstAffineExpr>, start: int) -> Seq<LraPoly> {
+    Seq::new((args.len() - start) as nat, |i: int| lra_affine_poly_view(args[start + i]))
+}
+
+spec fn lra_arity_weight(frame: LraArityFrame) -> nat {
+    match frame.0 {
+        LraArityNode::Query(q) => 4 * lra_arity_tree_weight(lra_query_eval_tree(*q)) + 1,
+        LraArityNode::Affine(p) => 2 * lra_arity_tree_weight(lra_affine_eval_tree(*p)) + 1,
+        LraArityNode::Matrix(m) => lra_arity_matrix_weight(*m),
+        LraArityNode::Expr(e) => lra_arity_poly_weight(lra_affine_poly_view(*e)),
+        LraArityNode::Poly(p) => lra_arity_poly_weight(lra_poly_view(*p)),
+        LraArityNode::Args(args, i) => lra_arity_args_weight(lra_arity_arg_view(args@, i as int)),
+    }
+}
+
+spec fn lra_arity_required(frame: LraArityFrame) -> nat {
+    let (node, _, depth) = frame;
+    let d = depth@;
+    let cap = usize::MAX as nat;
+    match node {
+        LraArityNode::Query(q) => lra_eval_tree_need(lra_query_eval_tree(*q), d, cap),
+        LraArityNode::Affine(p) => lra_eval_tree_need(lra_affine_eval_tree(*p), d, cap),
+        LraArityNode::Matrix(m) => lra_matrix_need(*m, d, cap),
+        LraArityNode::Expr(e) => lra_poly_need(lra_affine_poly_view(*e), d, cap),
+        LraArityNode::Poly(p) => lra_poly_need(lra_poly_view(*p), d, cap),
+        LraArityNode::Args(args, i) => {
+            let tail = lra_arity_arg_view(args@, i as int);
+            lra_needs_max(Seq::new(tail.len(), |j: int| lra_poly_need(tail[j], d, cap)))
+        },
+    }
+}
+
+spec fn lra_arity_frame_valid(frame: LraArityFrame) -> bool {
+    lra_arity_depth_valid(frame.1, frame.2@) && match frame.0 {
+        LraArityNode::Args(args, i) => i <= args@.len(),
+        _ => true,
+    }
+}
+
+spec fn lra_arity_depth_valid(runtime: u128, exact: nat) -> bool {
+    if exact > usize::MAX {
+        runtime as int == usize::MAX as int + 1
+    } else {
+        runtime as nat == exact
+    }
+}
+
+fn lra_arity_bind(depth: u128, _exact: Ghost<nat>) -> (next: (u128, Ghost<nat>))
+    requires lra_arity_depth_valid(depth, _exact@),
+    ensures lra_arity_depth_valid(next.0, next.1@), next.1@ == _exact@ + 1,
+{
+    (if depth > usize::MAX as u128 { depth } else { depth + 1 }, Ghost(_exact@ + 1))
+}
+
+fn lra_arity_var_fits(v: usize, depth: u128, _exact: Ghost<nat>, limit: usize) -> (fits: bool)
+    requires lra_arity_depth_valid(depth, _exact@),
+    ensures fits == (lra_var_need(v as int, _exact@, usize::MAX as nat) <= limit),
+{
+    if (v as u128) < depth || limit == usize::MAX {
+        true
+    } else {
+        (v as u128) - depth < limit as u128
+    }
+}
+
+spec fn lra_arity_step_valid(frame: LraArityFrame, limit: usize, step: LraArityStep) -> bool {
+    match step {
+        LraArityStep::TooShort => lra_arity_required(frame) > limit,
+        LraArityStep::Done => lra_arity_required(frame) <= limit,
+        LraArityStep::One(p) =>
+            lra_arity_frame_valid(p)
+                && lra_arity_weight(p) < lra_arity_weight(frame)
+                && (lra_arity_required(frame) <= limit <==> lra_arity_required(p) <= limit),
+        LraArityStep::Two(p, q) =>
+            lra_arity_frame_valid(p) && lra_arity_frame_valid(q)
+                && lra_arity_weight(p) + lra_arity_weight(q) < lra_arity_weight(frame)
+                && (lra_arity_required(frame) <= limit <==>
+                    lra_arity_required(p) <= limit && lra_arity_required(q) <= limit),
+    }
+}
+
+fn lra_arity_args_step<'a>(
+    args: &'a [ConstAffineExpr], i: usize, depth: u128, exact: Ghost<nat>, _limit: usize,
+) -> (step: LraArityStep<'a>)
+    requires i <= args@.len(), lra_arity_depth_valid(depth, exact@),
+    ensures lra_arity_step_valid((LraArityNode::Args(args, i), depth, exact), _limit, step),
+{
+    use LraArityNode as Node;
+    if i == args.len() {
+        return LraArityStep::Done;
+    }
+    let head = (Node::Expr(&args[i]), depth, exact);
+    let next = (Node::Args(args, i + 1), depth, exact);
+    proof {
+        let before = lra_arity_arg_view(args@, i as int);
+        let after = lra_arity_arg_view(args@, i as int + 1);
+        assert(after =~= before.drop_first());
+        assert(before[0] == lra_affine_poly_view(args@[i as int]));
+        let cap = usize::MAX as nat;
+        let before_n = Seq::new(before.len(), |k: int| lra_poly_need(before[k], exact@, cap));
+        let after_n = Seq::new(after.len(), |k: int| lra_poly_need(after[k], exact@, cap));
+        assert(after_n =~= before_n.drop_first());
+        assert(before_n[0] == lra_poly_need(before[0], exact@, cap));
+        assert(lra_arity_weight(head) == lra_arity_poly_weight(before[0]));
+        assert(lra_arity_weight(next) == lra_arity_args_weight(after));
+        assert(lra_arity_required(head) == before_n[0]);
+        assert(lra_arity_arg_view(args@, (i + 1) as int) == after);
+        assert(lra_arity_required(next) == lra_needs_max(after_n));
+        assert(lra_needs_max(before_n) == lra_need_max(before_n[0], lra_needs_max(after_n)));
+    }
+    LraArityStep::Two(head, next)
+}
+
+#[verifier::spinoff_prover]
+fn lra_arity_children<'a>(frame: LraArityFrame<'a>, limit: usize) -> (step: LraArityStep<'a>)
+    requires lra_arity_frame_valid(frame),
+    ensures lra_arity_step_valid(frame, limit, step),
+{
+    use LraArityNode as Node;
+    use LraArityStep::{Done, One, TooShort, Two};
+    let (node, depth, exact) = frame;
+    match node {
+        Node::Query(q) => return match q {
+            ExecutableQuery::Affine(p) => One((Node::Affine(p), depth, exact)),
+            ExecutableQuery::Parametric(m) => One((Node::Matrix(m), depth, exact)),
+            ExecutableQuery::Adom(p) => { let deeper = lra_arity_bind(depth, exact); One((Node::Query(p), deeper.0, deeper.1)) },
+            ExecutableQuery::Neg(p) | ExecutableQuery::Prev(_, p) | ExecutableQuery::Once(_, p)
+            | ExecutableQuery::Next(_, p) | ExecutableQuery::Eventually(_, p) => One((Node::Query(p), depth, exact)),
+            ExecutableQuery::Conj(p, q) | ExecutableQuery::Disj(p, q)
+            | ExecutableQuery::Since(_, p, q) | ExecutableQuery::Until(_, p, q) =>
+                Two((Node::Query(p), depth, exact), (Node::Query(q), depth, exact)),
+        },
+        Node::Affine(p) => return match p {
+            QueryPlan::Atom(a) => Two((Node::Expr(&a.lhs), depth, exact), (Node::Expr(&a.rhs), depth, exact)),
+            QueryPlan::Rel { args, .. } => {
+                let body = args.as_slice();
+                proof {
+                    let ps = Seq::new(args@.len(), |k: int| lra_affine_poly_view(args@[k]));
+                    assert(lra_arity_arg_view(body@, 0) =~= ps);
+                }
+                return One((Node::Args(body, 0), depth, exact));
+            },
+            QueryPlan::Tp(idx) =>
+                if lra_arity_var_fits(*idx, depth, exact, limit) { Done } else { TooShort },
+            QueryPlan::Adom(p) | QueryPlan::Project(p) => { let deeper = lra_arity_bind(depth, exact); One((Node::Affine(p), deeper.0, deeper.1)) },
+            QueryPlan::Neg(p) | QueryPlan::Prev(_, p) | QueryPlan::Once(_, p)
+            | QueryPlan::Next(_, p) | QueryPlan::Eventually(_, p) => One((Node::Affine(p), depth, exact)),
+            QueryPlan::Conj(p, q) | QueryPlan::Disj(p, q)
+            | QueryPlan::Since(_, p, q) | QueryPlan::Until(_, p, q) =>
+                Two((Node::Affine(p), depth, exact), (Node::Affine(q), depth, exact)),
+        },
+        Node::Matrix(m) => return match m {
+            ParametricMatrix::Atom(a) => match &a.slope {
+                Some(p) => Two((Node::Poly(p), depth, exact), (Node::Poly(&a.bound), depth, exact)),
+                None => One((Node::Poly(&a.bound), depth, exact)),
+            },
+            ParametricMatrix::Neg(p) => One((Node::Matrix(p), depth, exact)),
+            ParametricMatrix::Conj(p, q) | ParametricMatrix::Disj(p, q) =>
+                Two((Node::Matrix(p), depth, exact), (Node::Matrix(q), depth, exact)),
+        },
+        Node::Expr(e) => return match e {
+            ConstAffineExpr::Const(_c) => {
+                assert(lra_poly_need(lra_const_view(*_c), exact@, usize::MAX as nat) == 0);
+                return Done;
+            },
+            ConstAffineExpr::Var(idx) =>
+                if lra_arity_var_fits(*idx, depth, exact, limit) { Done } else { TooShort },
+            ConstAffineExpr::Add(p, q) | ConstAffineExpr::Sub(p, q) =>
+                Two((Node::Expr(p), depth, exact), (Node::Expr(q), depth, exact)),
+            ConstAffineExpr::Smul(_c, p) => {
+                assert(lra_poly_need(lra_const_view(*_c), exact@, usize::MAX as nat) == 0);
+                return One((Node::Expr(p), depth, exact));
+            },
+        },
+        Node::Poly(p) => return match p {
+            Poly::Const(_) => Done,
+            Poly::Var(idx) => if lra_arity_var_fits(*idx, depth, exact, limit) { Done } else { TooShort },
+            Poly::Add(p, q) | Poly::Sub(p, q) | Poly::Mul(p, q) =>
+                Two((Node::Poly(p), depth, exact), (Node::Poly(q), depth, exact)),
+        },
+        Node::Args(args, i) => lra_arity_args_step(args, i, depth, exact, limit),
+    }
+}
+
+spec fn lra_arity_work_weight(work: Seq<LraArityFrame>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { lra_arity_work_weight(work.drop_last()) + lra_arity_weight(work.last()) }
+}
+
+spec fn lra_arity_work_ok(work: Seq<LraArityFrame>, limit: usize) -> bool
+    decreases work.len(),
+{
+    if work.len() == 0 { true }
+    else { lra_arity_work_ok(work.drop_last(), limit) && lra_arity_required(work.last()) <= limit }
+}
+
+spec fn lra_arity_valid_work(work: Seq<LraArityFrame>) -> bool
+    decreases work.len(),
+{
+    if work.len() == 0 { true }
+    else { lra_arity_valid_work(work.drop_last()) && lra_arity_frame_valid(work.last()) }
+}
+
+proof fn lemma_lra_arity_push(work: Seq<LraArityFrame>, f: LraArityFrame, limit: usize)
+    ensures
+        lra_arity_work_weight(work.push(f)) == lra_arity_work_weight(work) + lra_arity_weight(f),
+        lra_arity_work_ok(work.push(f), limit) == (lra_arity_work_ok(work, limit) && lra_arity_required(f) <= limit),
+        lra_arity_valid_work(work.push(f)) == (lra_arity_valid_work(work) && lra_arity_frame_valid(f)),
+{
+    assert(work.push(f).drop_last() =~= work);
+}
+
+fn lra_arity_fits(q: &ExecutableQuery, limit: usize) -> (fits: bool)
+    ensures fits == (lra_query_min_env_spec(*q) <= limit),
+{
+    let mut work = Vec::new();
+    let first = (LraArityNode::Query(q), 0u128, Ghost(0nat));
+    work.push(first);
+    proof {
+        lemma_lra_arity_push(Seq::empty(), first, limit);
+    }
+    while work.len() > 0
+        invariant
+            lra_arity_valid_work(work@),
+            lra_arity_work_ok(work@, limit) == (lra_query_min_env_spec(*q) <= limit),
+        decreases lra_arity_work_weight(work@),
+    {
+        let ghost prior = work@;
+        let f = work.pop().unwrap();
+        let ghost rest = work@;
+        proof {
+            assert(prior =~= rest.push(f));
+            lemma_lra_arity_push(rest, f, limit);
+        }
+        let step = lra_arity_children(f, limit);
+        match step {
+            LraArityStep::TooShort => return false,
+            LraArityStep::Done => {
+                assert(lra_arity_weight(f) > 0);
+            },
+            LraArityStep::One(p) => {
+                work.push(p);
+                proof { lemma_lra_arity_push(rest, p, limit); }
+            },
+            LraArityStep::Two(p, q) => {
+                work.push(q);
+                work.push(p);
+                proof {
+                    lemma_lra_arity_push(rest, q, limit);
+                    lemma_lra_arity_push(rest.push(q), p, limit);
+                }
+            },
+        }
+    }
+    true
+}
+
+fn lra_philly_plan_is_wf(plan: &LraPhillyCollapsedPlan) -> (ok: bool)
+    ensures ok == lra_philly_plan_wf_spec(*plan),
+{
+    let base = plan.plan();
+    let body = base.body();
+    let past = base.past();
+    let future = base.future();
+    let zero = ExactRat::zero();
+    if !lra_query_is_wf(body)
+        || !exact_rat_is_wf(past)
+        || !exact_rat_is_wf(future)
+        || past.lt_rat(&zero)
+        || future.lt_rat(&zero)
+    {
+        return false;
+    }
+    if plan.requires_times_in_data_domain() != plan.sep_tp() {
+        return false;
+    }
+    lra_arity_fits(body, plan.min_env_len())
+}
+
 /// Evaluate the certified plan on the anchor's horizon-local window.
 /// When separation is enabled, each event's global index must appear in its snapshot.
-#[verifier::external_body] /* STAGE3_FILL_EXEC_BODY; Lean: CRV::evalLraPhillyPlan, CRV::compileLraPhillyRqc_sound */
-#[allow(unused_variables)]
 pub fn try_eval_lra_philly_plan(
     plan: &LraPhillyCollapsedPlan,
     trace: &IndexedTrace,
@@ -1965,7 +3358,30 @@ pub fn try_eval_lra_philly_plan(
             None => Ok(eval_lra_philly_plan_spec(*plan, *trace, anchor, env@)),
         },
 {
-    try_eval_lra_philly_plan_impl(plan, trace, anchor, env)
+    if !trace.is_wf() || anchor >= trace.ts().len() {
+        return Err(LraPhillyRqcError::MalformedTrace);
+    }
+    if !lra_philly_env_is_wf(env) {
+        return Err(LraPhillyRqcError::MalformedEnv);
+    }
+    if !lra_philly_plan_is_wf(plan) {
+        return Err(LraPhillyRqcError::InvalidPlan);
+    }
+    if env.len() < plan.min_env_len() {
+        return Err(LraPhillyRqcError::MalformedEnv);
+    }
+    if plan.requires_times_in_data_domain() && !lra_philly_event_times_in_snapshots(trace) {
+        return Err(LraPhillyRqcError::TimesNotInDataDomain);
+    }
+
+    let result = crate::compiler::try_eval_plan(&plan.plan, trace, anchor, env);
+    match result {
+        Ok(b) => Ok(b),
+        Err(NraEvalError::MalformedTrace) => Err(LraPhillyRqcError::MalformedTrace),
+        Err(NraEvalError::MalformedEnv) => Err(LraPhillyRqcError::MalformedEnv),
+        Err(NraEvalError::InvalidPlan) => Err(LraPhillyRqcError::InvalidPlan),
+        Err(NraEvalError::Compile(err)) => Err(LraPhillyRqcError::Compile(err)),
+    }
 }
 
 } // verus!
@@ -2095,60 +3511,6 @@ fn rebuild_formula(branch: FormulaBranch<'_, CoreFormula>) -> CoreFormula {
     }
 }
 
-fn check_scoped_formula(
-    f: &CoreFormula,
-    mut check: impl FnMut(&CoreFormula, &[bool]) -> bool,
-) -> bool {
-    enum Step<'a> {
-        Visit(&'a CoreFormula),
-        PopBinder,
-    }
-
-    let mut work = vec![Step::Visit(f)];
-    // Outermost to innermost. True marks a real binder.
-    let mut binders = Vec::new();
-    while let Some(step) = work.pop() {
-        match step {
-            Step::PopBinder => {
-                binders.pop();
-            }
-            Step::Visit(node) => match formula_branch(node) {
-                Some(FormulaBranch::Unary(op, body)) => {
-                    if op.is_binder() {
-                        binders.push(matches!(op, Unary::ExR));
-                        work.push(Step::PopBinder);
-                    }
-                    work.push(Step::Visit(body));
-                }
-                Some(FormulaBranch::Binary(_, lhs, rhs)) => {
-                    work.push(Step::Visit(rhs));
-                    work.push(Step::Visit(lhs));
-                }
-                None => {
-                    if !check(node, &binders) {
-                        return false;
-                    }
-                }
-            },
-        }
-    }
-    true
-}
-
-fn has_linear_ex_r_targets_impl(f: &CoreFormula) -> bool {
-    // At the sentinel target (-1), extraction succeeds exactly when the
-    // constants are well formed, including in subtrees with no real binder.
-    f.all_rats_wf()
-        && check_scoped_formula(f, |node, binders| match node {
-            CoreFormula::Atom(atom) => {
-                binders.iter().rev().enumerate().all(|(target, &is_real)| {
-                    !is_real || extract_linear_atom(atom, target).is_some()
-                })
-            }
-            _ => true,
-        })
-}
-
 #[derive(Clone, Copy)]
 enum PolyOp {
     Add,
@@ -2192,57 +3554,6 @@ fn fold_poly<T, E>(
         }
     }
     Ok(values.pop().unwrap())
-}
-
-fn extract_linear_poly(p: &Poly, target: usize) -> Option<(ExactRat, Poly)> {
-    fold_poly(
-        p,
-        |leaf| match leaf {
-            Poly::Const(q) if !exact_rat_is_wf(q) => Err(()),
-            Poly::Var(v) if *v == target => Ok((ExactRat::one(), Poly::Const(ExactRat::zero()))),
-            _ => Ok((ExactRat::zero(), leaf.clone())),
-        },
-        |op, (a, lhs), (b, rhs)| match op {
-            PolyOp::Add => Ok((a.add(&b), lhs.add(rhs))),
-            PolyOp::Sub => Ok((a.sub(&b), lhs.sub(rhs))),
-            PolyOp::Mul if a.is_zero() && b.is_zero() => Ok((a, lhs.mul(rhs))),
-            PolyOp::Mul if a.is_zero() => {
-                let q = lhs.poly_constant().ok_or(())?;
-                Ok((q.mul(&b), Poly::Const(q).mul(rhs)))
-            }
-            PolyOp::Mul if b.is_zero() => {
-                let q = rhs.poly_constant().ok_or(())?;
-                Ok((a.mul(&q), lhs.mul(Poly::Const(q))))
-            }
-            PolyOp::Mul => Err(()),
-        },
-    )
-    .ok()
-}
-
-enum LinearAtom {
-    Free(ArithAtom),
-    Unit(CmpOp, Poly),
-}
-
-fn extract_linear_atom(atom: &ArithAtom, target: usize) -> Option<LinearAtom> {
-    let (left_slope, lhs) = extract_linear_poly(&atom.lhs, target)?;
-    let (right_slope, rhs) = extract_linear_poly(&atom.rhs, target)?;
-    let slope = left_slope.sub(&right_slope);
-    if slope.is_zero() {
-        Some(LinearAtom::Free(ArithAtom::new(atom.op, lhs, rhs)))
-    } else {
-        let cmp = if slope.lt_rat(&ExactRat::zero()) {
-            atom.op.rev()
-        } else {
-            atom.op
-        };
-        let inverse = ExactRat::one().div_checked(&slope)?;
-        Some(LinearAtom::Unit(
-            cmp,
-            Poly::Const(inverse).mul(rhs.sub(lhs)),
-        ))
-    }
 }
 
 fn truth_formula(value: bool) -> CoreFormula {
@@ -2518,7 +3829,7 @@ fn eliminate_one_ex_r(f: &CoreFormula, sep_tp: bool) -> PhillyResult<CoreFormula
 }
 
 fn check_collapse_inputs(sep_tp: bool, f: &CoreFormula) -> PhillyResult<()> {
-    if !has_linear_ex_r_targets_impl(f) {
+    if !has_linear_ex_r_targets(f) {
         return Err(LraPhillyRqcError::NonLinearExRTarget);
     }
     if !sep_tp && !has_no_bound_real_lra_tp(f) {
@@ -2713,48 +4024,6 @@ fn compile_lra_philly_rqc_impl(
     })
 }
 
-fn event_times_in_snapshots(trace: &IndexedTrace) -> bool {
-    trace.snapshots().iter().enumerate().all(|(i, snapshot)| {
-        let timepoint = ExactRat::from_i128((trace.base_idx() + i) as i128);
-        snapshot.relations().iter().any(|(_, tuples)| {
-            tuples
-                .iter()
-                .flatten()
-                .any(|value| value.eq_rat(&timepoint))
-        })
-    })
-}
-
-fn try_eval_lra_philly_plan_impl(
-    plan: &LraPhillyCollapsedPlan,
-    trace: &IndexedTrace,
-    anchor: usize,
-    env: &[ExactRat],
-) -> PhillyResult<bool> {
-    if !trace.is_wf() || anchor >= trace.ts().len() {
-        return Err(LraPhillyRqcError::MalformedTrace);
-    }
-    if !env.iter().all(exact_rat_is_wf) {
-        return Err(LraPhillyRqcError::MalformedEnv);
-    }
-    if !plan.is_wf() {
-        return Err(LraPhillyRqcError::InvalidPlan);
-    }
-    if env.len() < plan.min_env_len() {
-        return Err(LraPhillyRqcError::MalformedEnv);
-    }
-    if plan.requires_times_in_data_domain() && !event_times_in_snapshots(trace) {
-        return Err(LraPhillyRqcError::TimesNotInDataDomain);
-    }
-
-    crate::compiler::try_eval_plan(&plan.plan, trace, anchor, env).map_err(|err| match err {
-        NraEvalError::MalformedTrace => LraPhillyRqcError::MalformedTrace,
-        NraEvalError::MalformedEnv => LraPhillyRqcError::MalformedEnv,
-        NraEvalError::InvalidPlan => LraPhillyRqcError::InvalidPlan,
-        NraEvalError::Compile(err) => LraPhillyRqcError::Compile(err),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2808,6 +4077,23 @@ mod tests {
             .collect();
 
         IndexedTrace::from_parts(vec![rat(0), rat(1), rat(2)], snapshots, 10).unwrap()
+    }
+
+    #[test]
+    fn exact_target_linearity_preserves_cancellation_and_scope() {
+        let q = |num, den| Poly::Const(ExactRat::new(num, den));
+        let cancelled = q(1, 3)
+            .mul(Poly::Var(0))
+            .add(q(1, 5).mul(Poly::Var(0)))
+            .sub(q(8, 15).mul(Poly::Var(0)));
+        assert!(has_linear_ex_r_targets(&ex_r(atom(
+            CmpOp::Eq,
+            cancelled.mul(Poly::Var(1)),
+            constant(0),
+        ))));
+        let product = || atom(CmpOp::Eq, Poly::Var(0).mul(Poly::Var(1)), constant(0));
+        assert!(has_linear_ex_r_targets(&conj(adom(product()), product())));
+        assert!(!has_linear_ex_r_targets(&conj(adom(product()), ex_r(product()))));
     }
 
     #[test]
@@ -3020,6 +4306,27 @@ mod tests {
             compile_lra_philly_rqc(true, &unbounded),
             Err(Compile(CompileError::UnboundedHorizon))
         );
+    }
+
+    #[test]
+    fn philly_environment_check_handles_saturation_and_scoped_relation_arguments() {
+        let v = ConstAffineExpr::Var;
+        let relation = QueryPlan::Rel {
+            rel: "R".into(),
+            args: vec![v(0), v(5)],
+        };
+        let query = ExecutableQuery::Affine(QueryPlan::Project(Box::new(relation)));
+        assert!(lra_arity_fits(&query, 5));
+        assert!(!lra_arity_fits(&query, 4));
+        let matrix = ExecutableQuery::Parametric(ParametricMatrix::Atom(
+            crate::compiler::ParametricAtom {
+                bound: Poly::Var(0),
+                slope: Some(Poly::Var(usize::MAX)),
+                op: CmpOp::Eq,
+            },
+        ));
+        assert!(lra_arity_fits(&matrix, usize::MAX));
+        assert!(!lra_arity_fits(&matrix, usize::MAX - 1));
     }
 
     #[test]
