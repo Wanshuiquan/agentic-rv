@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import patch
 
 import binding
-from driver import WORK, build_index, migration, require_complete, require_defined, trust_report
+from driver import (WORK, build_index, migration, require_complete, require_defined,
+                    require_private_exec, trust_report)
 
 SOURCE = """// 中文 and fake braces in comments should not shift the edits.
 verus! {
@@ -106,6 +107,36 @@ class BindingTests(unittest.TestCase):
         self.assertIn("当前共 1 个，其中公开或受限公开 0 个，私有 1 个", rows[2])
         with self.assertRaisesRegex(binding.BindingError, "unsupported target"):
             self.plan(record("trusted", "pub fn trusted(x: bool) -> (b: bool)", ""))
+
+    def test_registered_private_exec_preserves_body_and_visibility(self):
+        source = SOURCE.replace("pub fn trusted", "fn trusted").replace("#[verifier::external_body]", "")
+        self.file.write_text(source)
+        code = "fn trusted(x: bool) -> (b: bool)\n    ensures b == x,"
+        row = record("trusted", code, "")
+        with self.assertRaisesRegex(binding.BindingError, "invalid generated"):
+            list(binding.read_output(json.dumps(row), "fixture"))
+        with self.assertRaisesRegex(binding.BindingError, "unsupported target"):
+            self.plan(row)
+        keys = {"test::trusted"}
+        with patch("binding.PRIVATE_EXEC", keys), patch("driver.PRIVATE_EXEC", keys):
+            records = binding.unique(binding.read_output(json.dumps(row), "fixture"))
+            inventory = binding.index(self.binary, self.src)
+            require_private_exec(inventory, records)
+            with self.assertRaisesRegex(binding.BindingError, "checked private exec"):
+                require_private_exec(inventory, {})
+            self.assertFalse(self.plan(row))
+            changed = dict(row, code=code.replace("b == x", "b <==> x"))
+            self.assertEqual(self.plan(changed)[self.file][1].decode(),
+                             source.replace("b == x", "b <==> x"))
+            for vis in ("pub ", "pub(crate) "):
+                with self.assertRaisesRegex(binding.BindingError, "unsupported target"):
+                    self.plan(dict(row, code=vis + code))
+            self.file.write_text(SOURCE)
+            with self.assertRaisesRegex(binding.BindingError, "unsupported target"):
+                self.plan(row)
+            self.file.write_text(SOURCE.replace("pub fn trusted", "fn trusted"))
+            with self.assertRaisesRegex(binding.BindingError, "checked private exec"):
+                require_private_exec(binding.index(self.binary, self.src), records)
 
     def test_round_trip(self):
         spec = record("bit", "pub open spec fn bit(x: bool) -> bool { x }", kind="spec")

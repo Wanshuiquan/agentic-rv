@@ -54,3 +54,22 @@ def check_order_change(records, work):
     if expected == original or actual[key]["code"] != expected:
         raise binding.BindingError("the Lean comparison change did not reach the Verus contract")
     print("Lean ordering equation change propagated to Verus")
+
+
+def check_sort_change(records, work):
+    # Swapping the two sides of the equivalence must exchange the two
+    # containment obligations at both specializations.
+    source = HERE / "SortDedup.lean"
+    changed = source.read_text().replace(
+        "x ∈ xs ↔ x ∈ CRV.sortDedup xs", "x ∈ CRV.sortDedup xs ↔ x ∈ xs"
+    ).replace("CRV.mem_sortDedup.symm", "CRV.mem_sortDedup")
+    with tempfile.TemporaryDirectory(dir=work) as folder:
+        (Path(folder) / source.name).write_text(changed)
+        text = subprocess.check_output(["lean", source.name], cwd=folder, text=True)
+    actual = binding.unique(binding.read_output(text, "modified SortDedup.lean"))
+    for key in ("lia_rqc::sort_and_dedup_ints", "rqc::sort_and_dedup_roots"):
+        original = records[key]["code"]
+        head, forward, reverse = original.rsplit("\n", 2)
+        if forward == reverse or actual[key]["code"] != "\n".join((head, reverse, forward)):
+            raise binding.BindingError(f"{key}: membership change did not reach the contract")
+    print("Lean sortDedup membership change propagated to both Verus contracts")

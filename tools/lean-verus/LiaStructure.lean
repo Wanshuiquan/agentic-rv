@@ -328,6 +328,8 @@ run_meta do
     unless unexpected.isEmpty do throwError "unexpected axioms in {decl}: {unexpected}"
   emitRecursive ``CRV.IntFormula.NoExZ ``CRV.IntFormula "no_ex_z_view" "f" "IntFormulaBinderView" false formulaLayout
   wrapper ``CRV.IntFormula.NoExZ "is_no_ex_z_spec" "no_ex_z_view" false
+  LeanVerus.emit "lia_rqc_philly" "" "is_no_ex_z" "exec" (``CRV.IntFormula.NoExZ).toString
+    "pub fn is_no_ex_z(f: &IntFormula) -> (res: bool)\n    ensures\n        res == is_no_ex_z_spec(*f),"
   emitMask
   emitRecursive ``CRV.IntPoly.NoVarIn ``CRV.IntPoly "int_poly_no_var_in" "p" "IntPolyLinearityView" true polyLayout
   emitRecursive ``CRV.intPolyConstant ``CRV.IntPoly "int_poly_is_constant" "p" "IntPolyLinearityView" false polyLayout true
@@ -336,6 +338,8 @@ run_meta do
   wrapper ``CRV.IntFormula.LinearInExZ "is_linear_in_ex_z_spec" "linear_in_ex_z_view" true
   emitRecursive ``CRV.IntFormula.NoBoundExZTpAux ``CRV.IntFormula "no_bound_ex_z_tp_view" "f" "IntFormulaBinderView" true formulaLayout
   wrapper ``CRV.IntFormula.NoBoundExZTp "has_no_bound_ex_z_tp_spec" "no_bound_ex_z_tp_view" true
+  LeanVerus.emit "lia_rqc_philly" "" "has_no_bound_ex_z_tp" "exec" (``CRV.IntFormula.NoBoundExZTp).toString
+    "pub fn has_no_bound_ex_z_tp(f: &IntFormula) -> (res: bool)\n    ensures\n        res == has_no_bound_ex_z_tp_spec(*f),"
   emitRecursive ``CRV.LiaQueryPlan.NoProject ``CRV.LiaQueryPlan "lia_query_project_free" "q" "LiaQueryProjectView" false queryLayout
   emitProjectWrapper
 

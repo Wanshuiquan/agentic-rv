@@ -1615,13 +1615,272 @@ pub fn has_linear_ex_r_targets(f: &CoreFormula) -> (result: bool)
     has_linear_ex_r_targets_impl(f)
 }
 
-/// Check that no Tp references a variable bound by a real quantifier.
-#[verifier::external_body] /* STAGE3_FILL_EXEC_BODY; Lean: CRV::noBoundRealLraTp */
-#[allow(unused_variables)]
-pub fn has_no_bound_real_lra_tp(f: &CoreFormula) -> (result: bool)
-    ensures result == has_no_bound_real_lra_tp_spec(*f),
+spec fn lra_tp_real_binder(binders: Seq<bool>, index: int) -> bool {
+    0 <= index < binders.len() && binders[binders.len() - 1 - index]
+}
+
+spec fn lra_tp_under_mask(f: CoreFormula, binders: Seq<bool>) -> bool
+    decreases f,
 {
-    has_no_bound_real_lra_tp_impl(f)
+    match f {
+        CoreFormula::Atom(_) | CoreFormula::Rel { .. } => true,
+        CoreFormula::Tp(index) => !lra_tp_real_binder(binders, index as int),
+        CoreFormula::Neg(p)
+        | CoreFormula::Prev(_, p)
+        | CoreFormula::Once(_, p)
+        | CoreFormula::Next(_, p)
+        | CoreFormula::Eventually(_, p) => lra_tp_under_mask(*p, binders),
+        CoreFormula::ExAdom(p) => lra_tp_under_mask(*p, binders.push(false)),
+        CoreFormula::ExR(p) => lra_tp_under_mask(*p, binders.push(true)),
+        CoreFormula::Conj(p, q)
+        | CoreFormula::Disj(p, q)
+        | CoreFormula::Since(_, p, q)
+        | CoreFormula::Until(_, p, q) => lra_tp_under_mask(*p, binders) && lra_tp_under_mask(*q, binders),
+    }
+}
+
+// Relate the shared outermost-first mask to the generated de Bruijn predicate.
+proof fn lemma_lra_tp_mask(f: CoreFormula, binders: Seq<bool>, is_real: spec_fn(int) -> bool)
+    requires
+        forall|v: int| #[trigger] lra_tp_real_binder(binders, v) == is_real(v),
+    ensures
+        lra_tp_under_mask(f, binders) == lra_no_bound_real_tp(lra_formula_view(f), is_real),
+    decreases f,
+{
+    match f {
+        CoreFormula::Atom(_) | CoreFormula::Rel { .. } => {},
+        CoreFormula::Tp(v) => {
+            assert(lra_tp_real_binder(binders, v as int) == is_real(v as int));
+        },
+        CoreFormula::Neg(p)
+        | CoreFormula::Prev(_, p)
+        | CoreFormula::Once(_, p)
+        | CoreFormula::Next(_, p)
+        | CoreFormula::Eventually(_, p) => lemma_lra_tp_mask(*p, binders, is_real),
+        CoreFormula::ExAdom(p) => {
+            let extended = binders.push(false);
+            let shifted = |v: int| v > 0 && is_real(v - 1);
+            assert forall|v: int| #[trigger] lra_tp_real_binder(extended, v) == shifted(v) by {
+                if 0 < v < extended.len() {
+                    assert(extended[extended.len() - 1 - v] == binders[binders.len() - v]);
+                    assert(lra_tp_real_binder(binders, v - 1) == is_real(v - 1));
+                }
+            };
+            lemma_lra_tp_mask(*p, extended, shifted);
+        },
+        CoreFormula::ExR(p) => {
+            let extended = binders.push(true);
+            let shifted = |v: int| v == 0 || (v > 0 && is_real(v - 1));
+            assert forall|v: int| #[trigger] lra_tp_real_binder(extended, v) == shifted(v) by {
+                if 0 < v < extended.len() {
+                    assert(extended[extended.len() - 1 - v] == binders[binders.len() - v]);
+                    assert(lra_tp_real_binder(binders, v - 1) == is_real(v - 1));
+                }
+            };
+            lemma_lra_tp_mask(*p, extended, shifted);
+        },
+        CoreFormula::Conj(p, q)
+        | CoreFormula::Disj(p, q)
+        | CoreFormula::Since(_, p, q)
+        | CoreFormula::Until(_, p, q) => {
+            lemma_lra_tp_mask(*p, binders, is_real);
+            lemma_lra_tp_mask(*q, binders, is_real);
+        },
+    }
+}
+
+spec fn lra_tp_pending(work: Seq<(&CoreFormula, usize)>, binders: Seq<bool>) -> bool
+    decreases work.len(),
+{
+    if work.len() == 0 {
+        true
+    } else {
+        lra_tp_under_mask(*work.last().0, binders.take(work.last().1 as int))
+            && lra_tp_pending(work.drop_last(), binders)
+    }
+}
+
+spec fn lra_tp_work_size(work: Seq<(&CoreFormula, usize)>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 {
+        0
+    } else {
+        lra_no_ex_r_formula_size(*work.last().0) + lra_tp_work_size(work.drop_last())
+    }
+}
+
+proof fn lemma_lra_tp_push(
+    work: Seq<(&CoreFormula, usize)>, task: (&CoreFormula, usize), binders: Seq<bool>,
+)
+    ensures
+        lra_tp_pending(work.push(task), binders)
+            == (lra_tp_under_mask(*task.0, binders.take(task.1 as int)) && lra_tp_pending(work, binders)),
+        lra_tp_work_size(work.push(task)) == lra_no_ex_r_formula_size(*task.0) + lra_tp_work_size(work),
+{
+    assert(work.push(task).drop_last() =~= work);
+}
+
+spec fn lra_tp_ordered_depths(work: Seq<(&CoreFormula, usize)>, max_depth: int) -> bool {
+    (forall|i: int| 0 <= i < work.len() ==> (#[trigger] work[i]).1 <= max_depth)
+        && (forall|i: int, j: int| 0 <= i < j < work.len() ==> (#[trigger] work[i]).1 <= (#[trigger] work[j]).1)
+}
+
+proof fn lemma_lra_tp_shared_mask(
+    work: Seq<(&CoreFormula, usize)>, before: Seq<bool>, after: Seq<bool>, depth: int,
+)
+    requires
+        0 <= depth <= before.len(),
+        depth <= after.len(),
+        before.take(depth) == after.take(depth),
+        forall|i: int| 0 <= i < work.len() ==> (#[trigger] work[i]).1 <= depth,
+    ensures
+        lra_tp_pending(work, before) == lra_tp_pending(work, after),
+    decreases work.len(),
+{
+    if work.len() > 0 {
+        let d = work.last().1 as int;
+        assert(d <= depth);
+        assert(before.take(d) =~= after.take(d)) by {
+            assert forall|i: int| 0 <= i < d implies before[i] == after[i] by {
+                assert(before.take(depth)[i] == before[i]);
+                assert(after.take(depth)[i] == after[i]);
+                assert(before.take(depth)[i] == after.take(depth)[i]);
+            };
+        };
+        let tail = work.drop_last();
+        assert forall|i: int| 0 <= i < tail.len() implies (#[trigger] tail[i]).1 <= depth by {
+            assert(tail[i] == work[i]);
+        };
+        lemma_lra_tp_shared_mask(tail, before, after, depth);
+    }
+}
+
+proof fn lemma_lra_tp_ordered_push(
+    work: Seq<(&CoreFormula, usize)>, task: (&CoreFormula, usize),
+)
+    requires
+        lra_tp_ordered_depths(work, task.1 as int),
+    ensures
+        lra_tp_ordered_depths(work.push(task), task.1 as int),
+{
+    let next = work.push(task);
+    assert forall|i: int| 0 <= i < next.len() implies (#[trigger] next[i]).1 <= task.1 by {
+        if i < work.len() {
+            assert(next[i] == work[i]);
+        }
+    };
+    assert forall|i: int, j: int| 0 <= i < j < next.len() implies
+        (#[trigger] next[i]).1 <= (#[trigger] next[j]).1 by {
+        assert(next[i] == work[i]);
+        if j < work.len() {
+            assert(next[j] == work[j]);
+        }
+    };
+}
+
+/// Check that no Tp references a variable bound by a real quantifier.
+pub fn has_no_bound_real_lra_tp(f: &CoreFormula) -> (result: bool)
+    ensures
+        result == has_no_bound_real_lra_tp_spec(*f),
+{
+    let mut work: Vec<(&CoreFormula, usize)> = Vec::new();
+    let mut binders: Vec<bool> = Vec::new();
+    work.push((f, 0));
+    proof {
+        assert(binders@ =~= Seq::<bool>::empty());
+        assert(binders@.take(0) =~= binders@);
+        let empty_mask = |v: int| false;
+        lemma_lra_tp_mask(*f, binders@, empty_mask);
+        assert(lra_tp_under_mask(*f, binders@) == has_no_bound_real_lra_tp_spec(*f));
+        let empty_work = Seq::<(&CoreFormula, usize)>::empty();
+        assert(work@ =~= empty_work.push((f, 0)));
+        assert(lra_tp_pending(empty_work, binders@));
+        lemma_lra_tp_push(empty_work, (f, 0), binders@);
+        lemma_lra_tp_ordered_push(empty_work, (f, 0));
+    }
+    while work.len() > 0
+        invariant
+            lra_tp_ordered_depths(work@, binders@.len() as int),
+            lra_tp_pending(work@, binders@) == has_no_bound_real_lra_tp_spec(*f),
+        decreases lra_tp_work_size(work@),
+    {
+        let ghost prior_work = work@;
+        let ghost prior_mask = binders@;
+        let (node, depth) = work.pop().unwrap();
+        let ghost remaining = work@;
+        proof {
+            assert(prior_work =~= remaining.push((node, depth)));
+            assert(depth <= prior_mask.len());
+            assert forall|i: int| 0 <= i < remaining.len() implies (#[trigger] remaining[i]).1 <= depth by {
+                assert(remaining[i] == prior_work[i]);
+                assert(prior_work[remaining.len() as int] == (node, depth));
+            };
+            assert forall|i: int, j: int| 0 <= i < j < remaining.len() implies
+                (#[trigger] remaining[i]).1 <= (#[trigger] remaining[j]).1 by {
+                assert(remaining[i] == prior_work[i]);
+                assert(remaining[j] == prior_work[j]);
+            };
+            lemma_lra_tp_push(remaining, (node, depth), prior_mask);
+        }
+        // Every still-pending node uses a prefix no longer than this node's.
+        binders.truncate(depth);
+        let ghost scope = binders@;
+        proof {
+            assert(scope =~= prior_mask.take(depth as int));
+            assert(scope.take(depth as int) =~= scope);
+            lemma_lra_tp_shared_mask(remaining, prior_mask, scope, depth as int);
+        }
+        match node {
+            CoreFormula::Tp(index) => {
+                if *index < depth && binders[depth - 1 - *index] {
+                    return false;
+                }
+            },
+            CoreFormula::Atom(_) | CoreFormula::Rel { .. } => {},
+            CoreFormula::Neg(p)
+            | CoreFormula::Prev(_, p)
+            | CoreFormula::Once(_, p)
+            | CoreFormula::Next(_, p)
+            | CoreFormula::Eventually(_, p) => {
+                let p = &**p;
+                work.push((p, depth));
+                proof {
+                    lemma_lra_tp_push(remaining, (p, depth), scope);
+                    lemma_lra_tp_ordered_push(remaining, (p, depth));
+                }
+            },
+            CoreFormula::ExAdom(p) | CoreFormula::ExR(p) => {
+                let p = &**p;
+                binders.push(matches!(node, CoreFormula::ExR(_)));
+                let child_depth = binders.len();
+                work.push((p, child_depth));
+                proof {
+                    assert(binders@.take(depth as int) =~= scope.take(depth as int));
+                    lemma_lra_tp_shared_mask(remaining, scope, binders@, depth as int);
+                    assert(binders@.take(child_depth as int) =~= binders@);
+                    lemma_lra_tp_push(remaining, (p, child_depth), binders@);
+                    lemma_lra_tp_ordered_push(remaining, (p, child_depth));
+                }
+            },
+            CoreFormula::Conj(p, q)
+            | CoreFormula::Disj(p, q)
+            | CoreFormula::Since(_, p, q)
+            | CoreFormula::Until(_, p, q) => {
+                let p = &**p;
+                let q = &**q;
+                work.push((q, depth));
+                work.push((p, depth));
+                proof {
+                    lemma_lra_tp_push(remaining, (q, depth), scope);
+                    lemma_lra_tp_ordered_push(remaining, (q, depth));
+                    lemma_lra_tp_push(remaining.push((q, depth)), (p, depth), scope);
+                    lemma_lra_tp_ordered_push(remaining.push((q, depth)), (p, depth));
+                }
+            },
+        }
+    }
+    true
 }
 
 /// Bottom-up Philly active-domain RQC collapse for LRA.
@@ -1874,13 +2133,6 @@ fn check_scoped_formula(
         }
     }
     true
-}
-
-fn has_no_bound_real_lra_tp_impl(f: &CoreFormula) -> bool {
-    check_scoped_formula(f, |node, binders| match node {
-        CoreFormula::Tp(v) if *v < binders.len() => !binders[binders.len() - 1 - v],
-        _ => true,
-    })
 }
 
 fn has_linear_ex_r_targets_impl(f: &CoreFormula) -> bool {
@@ -2269,7 +2521,7 @@ fn check_collapse_inputs(sep_tp: bool, f: &CoreFormula) -> PhillyResult<()> {
     if !has_linear_ex_r_targets_impl(f) {
         return Err(LraPhillyRqcError::NonLinearExRTarget);
     }
-    if !sep_tp && !has_no_bound_real_lra_tp_impl(f) {
+    if !sep_tp && !has_no_bound_real_lra_tp(f) {
         return Err(LraPhillyRqcError::BoundRealTpRequiresTimesInDomain);
     }
     Ok(())
@@ -2836,6 +3088,29 @@ mod tests {
             rqc_collapse_lra_philly(false, &needs_lift),
             Err(BinderIndexOverflow)
         );
+    }
+
+    #[test]
+    fn bound_real_tp_tracks_deep_binders_and_restores_sibling_scope() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                const DEPTH: usize = 16_384;
+                let nested = |index| {
+                    let mut f = CoreFormula::Tp(index);
+                    for i in 0..DEPTH {
+                        f = if i % 2 == 0 { adom(f) } else { ex_r(f) };
+                    }
+                    f
+                };
+                assert!(has_no_bound_real_lra_tp(&nested(0)));
+                assert!(!has_no_bound_real_lra_tp(&nested(DEPTH - 1)));
+                let free = conj(nested(DEPTH), CoreFormula::Tp(DEPTH - 1));
+                assert!(has_no_bound_real_lra_tp(&free));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

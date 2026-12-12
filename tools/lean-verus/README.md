@@ -2,7 +2,7 @@
 
 编译器读取 Lean 检查过的定义和定理类型，按登记的 Rust 类型、方法和借用规则生成 Verus 声明。它能生成完整的 `spec fn` 和带有合约的 `exec`、`proof fn` 接口。Rust 实现、Verus 证明体和循环不变量留在 [crv-core](../../crv-rust/crates/crv-core/src) 中。Cargo 和 Verus 共用同一份可执行代码。规格翻译只用本地规则，不调用 LLM 或外部服务。
 
-[覆盖清单](COVERAGE.md) 给出每个已接入符号的 Lean 来源，以及逐模块的分母。普通 Rust 函数、已有 `external_body` 和无解释规格单独计数。主表只统计公开与受限公开声明。外部函数变动表另计私有执行函数。索引器不展开其他宏，不会给私有函数生成替换槽。
+[覆盖清单](COVERAGE.md) 给出每个已接入符号的 Lean 来源，以及逐模块的分母。普通 Rust 函数、已有 `external_body` 和无解释规格单独计数。主表只统计公开与受限公开声明。外部函数变动表另计私有执行函数。索引器不展开其他宏。四个私有执行合约在 [baseline.py](baseline.py) 中逐名登记，绑定器会拒绝其他私有目标、可见性变化，以及将已登记函数改回外部实现。
 
 目前覆盖所有已索引、非外部且有定义的公开 Verus 规格、执行函数合约和证明函数合约。登记的直接来源分为原工程、工具内的 Lean 模型与定理、Lean 库声明。工具内的模型负责表示约定、错误优先级等工程语义。每一类都可能用到手写的翻译规则。
 
@@ -14,7 +14,7 @@
 
 ## 数值层的验证范围
 
-[覆盖清单](COVERAGE.md#外部函数变动) 对照 `562408c` 时的 45 个外部函数，分别列出同名实现、新增外部函数和无法确认去向的符号。16 个公开数值实现已通过检查。加入两个私有转换函数后，`crv-core` 还剩 25 个公开和 6 个私有外部函数。[TRUSTED.md](../../crv-rust/TRUSTED.md) 记录每项假设和外部类型规格。
+[覆盖清单](COVERAGE.md#外部函数变动) 对照 `562408c` 时的 45 个外部函数，分别列出同名实现、新增外部函数和无法确认去向的符号。截至 `8d7d766`，16 个公开数值实现已通过检查。加入两个私有转换函数后，当时有 25 个公开和 6 个私有外部函数。[TRUSTED.md](../../crv-rust/TRUSTED.md) 记录每项假设和外部类型规格。
 
 - [整数实现](../../crv-rust/crates/crv-core/src/int_num.rs) 保留 `i128` 快路径。大数使用带符号、小端的 32 位数位。Verus 检查进位、借位、逐行乘法和长除法。正除数时，负被除数也满足 `a = d * q + r` 和 `0 ≤ r < d`。除数能转成 `usize` 时按字做除余，多字除数先跳过短于除数的高位前缀。
 - [有理数实现](../../crv-rust/crates/crv-core/src/num.rs) 保留同分母捷径。构造和四则运算使用欧几里得算法约分。内部证明检查正分母、交叉乘积等式和互素性。[Rational.lean](Rational.lean) 也覆盖原始分母非法时的比较规则。四则运算的合约只适用于合法输入。
@@ -30,6 +30,18 @@
 - LRA 的常规环境长度按 `usize::MAX` 饱和。Philly 编译器在转换前用 `core_formula_exact_env_spec` 计算精确需求。变量下标至多为 `usize::MAX`，因此需求上界为 `usize::MAX + 1`。Verus 检查了边界 `Tp(usize::MAX)` 的两种长度。
 - `IndexedTrace::active_domain_values` 在一次遍历中按有理数值全局去重。后置条件保证合法性、无重复、来源及覆盖，返回顺序由测试检查。逐项查重的最坏比较次数随输入元素个数呈平方增长，未证明 Rust 的复杂度界。
 
+## 排序、快照和量词检查
+
+与 `8d7d766` 相比，以下 7 个原外部实现都有 Lean 生成合约并通过 Verus 检查。`crv-core` 还剩 22 个公开和 2 个私有外部函数。私有项为上文两个原生数值转换函数。
+
+- [SortDedup.lean](SortDedup.lean) 在整数和有理数上实例化同一定理，使用 [CRV.sortDedup](../../formalization/crv-lean/CrvBlock3/SortedCells.lean) 的长度、严格有序和成员等价定理。两个私有排序函数都保证按值双向包含。有理数要求正分母，按照交叉乘积比较。实现稳定归并原始下标，等值时保留最早的输入表示。这一选择由 [差分测试](../../crv-rust/crates/crv-core/tests/sort_snapshot_refinement.rs) 和私有单元测试检查。
+- [Big.lean](Big.lean) 的 `cloneRep_view` 生成两种快照克隆的 `res == *s` 合约。`Snapshot` 和 `IntSnapshot` 通过 `Arc` 共享只读关系。空快照需要一次堆分配，克隆成本为常数。对共享副本首次写入时，普通 Rust 的 `Arc::make_mut` 会复制关系数据。切片后的读写隔离由测试覆盖。
+- [LiaStructure.lean](LiaStructure.lean) 和 [LraViews.lean](LraViews.lean) 生成 `is_no_ex_z`、`has_no_bound_ex_z_tp` 和 `has_no_bound_real_lra_tp` 的合约。遍历使用显式栈，检查 `Tp` 时按深度复用同一组绑定标记。测试覆盖兄弟分支的作用域恢复，以及 128 KiB 栈上的 16,384 层公式。
+
+归并使用两组线性大小的下标缓冲区。非降序输入可以跳过归并。严格降序输入可直接反向读取，遇到相等项则回到稳定归并。这两种有序情形和全等输入只需 O(n) 次比较。接近降序的输入可能先扫描较长前缀。
+
+[SortDedup.lean](SortDedup.lean) 中的 `sortDedupComparisonBudget` 证明了抽象比较次数上界。归并两个总长为 n 的非空段，先比较一次边界，实际合并至多再比较 n − 1 次。按两半递归，每层合计至多 n 次。若前置扫描和最终去重各至多比较 n 次，则总计至多 n × (⌈log₂ n⌉ + 2) 次。零长度时预算为零。该证明未把 Rust 的每一次调用与预算模型形式化关联。Verus 检查功能合约和终止性。实际耗时还受分配开销和数位长度影响。
+
 ## 使用
 
 在仓库根目录运行。默认命令只检查源码，临时产物在根目录的 `.tmp/lean-verus/`。
@@ -40,7 +52,7 @@
 | `./tools/lean-verus/run.sh check` | 生成、解析并比较生产声明及覆盖清单。出现差异时输出 diff 并返回非零。 |
 | `./tools/lean-verus/run.sh write` | 通过签名和范围检查后，原位更新受管理的声明和清单。保留执行体与证明体。 |
 | `./tools/lean-verus/run.sh test` | 运行 check、覆盖完整性检查、Lean 输入变更测试、Rust 解析测试和 Python 绑定测试。 |
-| `./tools/lean-verus/run.sh verify` | 运行 test、`cargo verus verify -p crv-core`、六个错误实现的反例测试和 `cargo test -p crv-core`。 |
+| `./tools/lean-verus/run.sh verify` | 运行 test、`cargo verus verify -p crv-core`、十三个错误实现的反例测试和 `cargo test -p crv-core`。 |
 
 Linux 环境需要 Bash、Python 3.10+、Elan、[项目指定的 Lean](../../formalization/crv-lean/lean-toolchain)、Rust 2024 工具链、Cargo 和仓库的共享 Mathlib 构建缓存。先按根目录 [AGENTS.md](../../AGENTS.md) 准备 `formalization/.lake/packages`。Rust 索引器有独立的 [Cargo.lock](index/Cargo.lock)，首次构建可能需要下载依赖。已有缓存时可以设 `CARGO_NET_OFFLINE=true`。验证还需仓库 [Rust 环境](../../crv-rust/README.md) 的 Verus、Z3 和路径依赖。脚本优先使用 `dependency/verus-0.2026.09.20-x86-linux`。
 
@@ -58,9 +70,9 @@ ensures
 
 系数为零时，常量判定必须与比较结果一致。非零时，比较方向取决于系数的符号，阈值必须等于 B/A。规格通过整数交叉乘积表示等式，允许同一有理数使用不同分母。[NumericSignSplitModel.lean](NumericSignSplitModel.lean) 在正分母前提下证明了该关系的 Lean 模型等价于原函数，并复用了原有实数语义定理。这个证明没有覆盖生成的 Rust 文本或 `BigRat` 的实际内存表示。
 
-[test_source.py](test_source.py) 在隔离副本中把 Lean 模型 `Interval.wf` 中左右边界判定的 `∧` 改为 `∨`，重新编译这个模块，并要求生成的 Verus 表达式从 `&&` 变成 `||`。另一项测试在 Lean 中把有理数比较的“小于”分支改写为交换左右参数的“大于”，并检查生成合约中对应分支的运算符及投影下标。各 Lean 入口还在编译时检查不支持的实例、缺少的构造器、布尔优先级等情况。
+[test_source.py](test_source.py) 在隔离副本中把 Lean 模型 `Interval.wf` 中左右边界判定的 `∧` 改为 `∨`，重新编译这个模块，并要求生成的 Verus 表达式从 `&&` 变成 `||`。另一项测试在 Lean 中把有理数比较的“小于”分支改写为交换左右参数的“大于”，并检查生成合约中对应分支的运算符及投影下标。交换 Lean 排序成员等价式的左右两侧时，整数和有理数的两条包含断言也必须交换顺序。各 Lean 入口还在编译时检查不支持的实例、缺少的构造器、布尔优先级等情况。
 
-[verify.sh](verify.sh) 在临时工作区中分别删掉负系数时的比较翻转、让 `horizon_max` 总取左值、让快照检查接受非法值、颠倒整数小于比较、把整数加法的大数路径改成减法、把有理数乘法的大数路径改为返回相反数。每个变体必须改变源文件并在指定的生成后置条件处被 Verus 拒绝。编译失败或任意其他错误不能代替该检查。日志保存在 `verify.log`、`mutant-*.log` 和 `tests.log`。
+[verify.sh](verify.sh) 在临时工作区中分别删掉负系数时的比较翻转、让 `horizon_max` 总取左值、让快照检查接受非法值、颠倒整数小于比较、把整数加法的大数路径改成减法、把有理数乘法的大数路径改为返回相反数。另有七项检查分别给两种排序的输出加入额外值、让两种克隆丢弃关系数据，以及让三种量词检查接受违规公式。每个变体必须改变源文件并在指定的生成后置条件处被 Verus 拒绝。编译失败或任意其他错误不能代替该检查。日志保存在 `verify.log`、`mutant-*.log` 和 `tests.log`。
 
 ## 接入新声明
 
@@ -69,7 +81,7 @@ ensures
 3. 执行 `interfaces` 预览。对已有代码，生成的签名必须匹配可见性、参数名、借用、返回绑定和类型。新函数可从预览中取出接口，在对应的 `verus!` 块中提供单一实现。需要把原本普通的 Rust 函数移入 Verus 时，单独审查该次迁移。
 4. 运行 `check` 查看差异，确认没有弱化前置条件与结论的对应关系，再执行 `write` 和 `verify`。提交源定义、编译规则、生成后的 Rust 及清单。不要提交临时预览。
 
-[index](index) 使用与仓库匹配的 `verus_syn` 解析 Rust 和 `verus!`。绑定键是模块、所属类型和函数名。[binding.py](binding.py) 在临时目录复解析整个候选模块并核对签名 token 与 UTF-8 字节范围。重名、缺失、模式错误、无解释目标、越界替换以及外部合约变化都会使绑定失败。所有补丁通过检查才写回。完整的公开声明索引在 `.tmp/lean-verus/inventory.jsonl`，其中 `signature` 为 Rust 签名，`emitter` 为编译入口，`source` 为 null 表示尚未接入。测试会拒绝漏接的非外部、有定义的公开 Verus 声明。
+[index](index) 使用与仓库匹配的 `verus_syn` 解析 Rust 和 `verus!`。绑定键是模块、所属类型和函数名。[binding.py](binding.py) 在临时目录复解析整个候选模块并核对签名 token 与 UTF-8 字节范围。重名、缺失、模式错误、无解释目标、越界替换以及外部合约变化都会使绑定失败。所有补丁通过检查才写回。公开声明和登记的私有合约索引在 `.tmp/lean-verus/inventory.jsonl`，其中 `private` 标记私有目标，`signature` 为 Rust 签名，`emitter` 为编译入口，`source` 为 null 表示尚未接入。测试会拒绝漏接的非外部、有定义的公开 Verus 声明。
 
 ## 证明和信任边界
 

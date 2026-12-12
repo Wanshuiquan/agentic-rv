@@ -11,9 +11,10 @@ import sys
 import tempfile
 
 import binding
-from baseline import EXTERNAL_562408C, ORIGINAL_EXTERNAL, ORIGINAL_OPAQUE
+from baseline import (EXTERNAL_562408C, EXTERNAL_8D7D766, ORIGINAL_EXTERNAL,
+                      ORIGINAL_OPAQUE, PRIVATE_EXEC)
 from lean_build import HERE, build_imports
-from test_source import check_model_change, check_order_change
+from test_source import check_model_change, check_order_change, check_sort_change
 
 ROOT = HERE.parents[1]
 SRC = ROOT / "crv-rust/crates/crv-core/src"
@@ -21,7 +22,7 @@ WORK = ROOT / ".tmp/lean-verus"
 INDEX = HERE / "index/Cargo.toml"
 ENTRIES = [
     "Frontend", "RqcExtras", "Representation", "Interval", "Horizon",
-    "Numeric", "LiaArithmetic", "LiaHellyContracts", "LiaSamples", "LiaProofs",
+    "Numeric", "LiaArithmetic", "LiaHellyContracts", "LiaSamples", "SortDedup", "LiaProofs",
     "LiaPhillyProofs", "LiaStructure", "Finite", "FiniteFallback",
     "LraStructure", "LraSubstitution", "LraViews", "LraCandidates", "LraSeparation",
     "LraAffine", "LraRuntime", "LraCollapseIndices", "LraTemplates", "LraVirtual",
@@ -68,6 +69,14 @@ def require_complete(inventory, records):
         raise binding.BindingError("missing Lean generator for " + ", ".join(sorted(missing)))
 
 
+def require_private_exec(entries, records):
+    for k in sorted(PRIVATE_EXEC):
+        d = entries.get(k)
+        if (not d or not d["private"] or category(d) != "exec" or d["bodyless"]
+                or k not in records or not binding.private_slot(records[k])):
+            raise binding.BindingError(f"{k}: expected a generated, checked private exec")
+
+
 def source_group(source):
     if source.startswith("LeanVerus."):
         return "工具内的 Lean 模型或定理"
@@ -104,7 +113,7 @@ def report(modules, all_entries, records):
         "",
         "由 `./tools/lean-verus/run.sh write` 生成。各列为生成数 / 声明数。"
         "统计普通与受限公开的顶层函数及固有方法，包括 `verus!` 块。"
-        "未展开其他宏，不计私有函数、测试及隐式可见的 trait 实现。",
+        "未展开其他宏，不计测试及隐式可见的 trait 实现。私有函数单独统计。",
         "",
         "前三列只计有定义且非外部的 Verus 声明。exec 和 proof 生成签名与合约，保留原函数体。"
         "external 为信任边界，生成签名不会证明其实现。uninterp 为无解释规格。"
@@ -119,7 +128,15 @@ def report(modules, all_entries, records):
         covered = Counter(c for k, c in subset if k in records)
         cells = [f"{covered[c]}/{counts[c]}" if counts[c] else "—" for c in groups]
         rows.append(f"| {mod or '**总计**'} | " + " | ".join(cells) + " |")
-    rows.extend(["", *trust_report(all_entries, records)])
+    rows.extend(["", "## 私有执行合约", "",
+                 f"另有 {len(PRIVATE_EXEC)} 个显式登记的私有执行合约。"
+                 "这些函数必须保留私有可见性并接受 Verus 检查。", "",
+                 *trust_report(all_entries, records)])
+    recent = migration(all_entries, records, opaque=set(), external=EXTERNAL_8D7D766)
+    added = {k for k, d in all_entries.items() if category(d) == "external"} - EXTERNAL_8D7D766
+    rows.extend(["", f"与 `8d7d766` 的 {len(EXTERNAL_8D7D766)} 个外部函数相比，"
+                 f"{len(recent)} 个同名实现已有生成合约并纳入检查，新增 {len(added)} 个外部函数。"])
+    rows.extend(f"- `{k}`" for k in sorted(recent))
     verified = migration(inventory, records)
     rows.extend(["", "## 与 2fc1065 的对照", "",
                  f"原有 {len(ORIGINAL_OPAQUE)} 个公开无解释规格均保留同名定义并接入生成器。"
@@ -137,9 +154,9 @@ def report(modules, all_entries, records):
             rows.append(f"| {mod} | {specs or '—'} | {cells} |")
     rows.extend(["", "## 直接来源", "",
                  "按生成器登记的主声明分组。原工程声明也可能使用专用翻译规则，"
-                 "模型可能另有定理连接原工程。此表不统计已证明语义等价的数量。", "",
+                 "模型可能另有定理连接原工程。下表包含登记的私有合约，不统计已证明语义等价的数量。", "",
                  "| 来源 | spec | exec | proof | external |", "|---|---:|---:|---:|---:|"])
-    counts = Counter((source_group(row["source"]), category(inventory[k]))
+    counts = Counter((source_group(row["source"]), category(all_entries[k]))
                      for k, row in records.items())
     for origin in sorted({s for s, _ in counts}):
         rows.append(f"| {origin} | " + " | ".join(str(counts[origin, c]) for c in groups[:4]) + " |")
@@ -149,7 +166,8 @@ def report(modules, all_entries, records):
     for k, row in sorted(records.items()):
         emitter = row["emitter"]
         prior = "uninterp" if k in ORIGINAL_OPAQUE else "external" if k in verified else ""
-        rows.append(f"| `{k}` | {category(inventory[k])} | `{row['source']}` | [{emitter}]({emitter}) | {prior} |")
+        kind = "private exec" if all_entries[k]["private"] else category(all_entries[k])
+        rows.append(f"| `{k}` | {kind} | `{row['source']}` | [{emitter}]({emitter}) | {prior} |")
     return ("\n".join(rows) + "\n").encode()
 
 
@@ -181,7 +199,7 @@ def save_inventory(inventory, records):
     entries = []
     for k, d in sorted(inventory.items()):
         entries.append(json.dumps(dict(symbol=k, category=category(d), mode=d["kind"],
-                                       restricted=d["restricted"], signature=d["sig_tokens"],
+                                       private=d["private"], restricted=d["restricted"], signature=d["sig_tokens"],
                                        source=records.get(k, {}).get("source"),
                                        emitter=records.get(k, {}).get("emitter")),
                                   ensure_ascii=False))
@@ -245,7 +263,8 @@ def main():
     binary = build_index()
     with tempfile.TemporaryDirectory(dir=WORK) as stage:
         changes, entries = binding.plan(binary, SRC, Path(stage), records)
-    inventory = {k: d for k, d in entries.items() if not d["private"]}
+    require_private_exec(entries, records)
+    inventory = {k: d for k, d in entries.items() if not d["private"] or k in PRIVATE_EXEC}
     save_inventory(inventory, records)
     require_defined(inventory)
     content = report(sorted(p.stem for p in SRC.rglob("*.rs")), entries, records)
@@ -258,6 +277,7 @@ def main():
         require_complete(inventory, records)
         check_model_change(records, WORK)
         check_order_change(records, WORK)
+        check_sort_change(records, WORK)
         subprocess.run(["cargo", "test", "--locked", "--manifest-path", INDEX], check=True)
         subprocess.run([sys.executable, "-B", HERE / "test_binding.py"], check=True)
     if args.action == "verify":

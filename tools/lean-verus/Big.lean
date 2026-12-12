@@ -258,6 +258,11 @@ private def emitArithmetic : MetaM Unit := do
     LeanVerus.emit mod owner name "exec" (``cloneRep_view).toString
       ("pub fn " ++ name ++ "(&self) -> (res: Self)" ++
         contract "ensures" (#["res == *self"] ++ extra))
+  for (mod, name, ty) in [("trace", "clone_snapshot", "Snapshot"),
+      ("lia_compiler", "clone_int_snapshot", "IntSnapshot")] do
+    LeanVerus.emit mod "" name "exec" (``cloneRep_view).toString
+      ("fn " ++ name ++ "(s: &" ++ ty ++ ") -> (res: " ++ ty ++ ")" ++
+        contract "ensures" #["res == *s"])
   let fromTerm ← withBody ``fromInt ["v as int", "s.value()"] translate
   LeanVerus.emit "int_num" "SignedLimbs" "from_i128" "exec" (``fromInt).toString
     ("pub(crate) fn from_i128(v: i128) -> (s: Self)" ++ contract "ensures" #[fromTerm.code])

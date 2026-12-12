@@ -854,20 +854,421 @@ pub open spec fn strictly_increasing_int_spec(xs: Seq<ExactInt>) -> bool {
         0 <= i < j < xs.len() ==> (#[trigger] xs[i]).view_int() < (#[trigger] xs[j]).view_int()
 }
 
-#[verifier::external_body]
+spec fn int_cut_key(cuts: Seq<ExactInt>, index: usize) -> int {
+    cuts[index as int].view_int()
+}
+
+spec fn int_indices_sorted(cuts: Seq<ExactInt>, order: Seq<usize>, lo: int, hi: int) -> bool {
+    forall|i: int, j: int| lo <= i < j < hi ==>
+        int_cut_key(cuts, #[trigger] order[i]) <= int_cut_key(cuts, #[trigger] order[j])
+}
+
+spec fn int_index_in(order: Seq<usize>, lo: int, hi: int, index: usize) -> bool {
+    exists|i: int| lo <= i < hi && (#[trigger] order[i]) == index
+}
+
+spec fn int_indices_in_range(order: Seq<usize>, lo: int, hi: int) -> bool {
+    forall|i: int| lo <= i < hi ==> lo <= (#[trigger] order[i]) < hi
+}
+
+spec fn int_indices_cover(order: Seq<usize>, lo: int, hi: int) -> bool {
+    forall|k: usize| lo <= k < hi ==> #[trigger] int_index_in(order, lo, hi, k)
+}
+
+spec fn int_indices_unchanged(before: Seq<usize>, after: Seq<usize>, lo: int, hi: int) -> bool {
+    before.len() == after.len() && forall|i: int|
+        0 <= i < after.len() && (i < lo || i >= hi) ==> (#[trigger] after[i]) == before[i]
+}
+
+/// Merge adjacent sorted runs of original input indices, keeping left ties first.
+fn merge_int_indices(
+    cuts: &[ExactInt], order: &[usize], scratch: &mut Vec<usize>,
+    lo: usize, mid: usize, hi: usize,
+)
+    requires
+        lo <= mid <= hi <= cuts@.len(),
+        order@.len() == cuts@.len(),
+        old(scratch)@.len() == cuts@.len(),
+        int_indices_in_range(order@, lo as int, mid as int),
+        int_indices_in_range(order@, mid as int, hi as int),
+        int_indices_cover(order@, lo as int, mid as int),
+        int_indices_cover(order@, mid as int, hi as int),
+        int_indices_sorted(cuts@, order@, lo as int, mid as int),
+        int_indices_sorted(cuts@, order@, mid as int, hi as int),
+    ensures
+        final(scratch)@.len() == cuts@.len(),
+        int_indices_in_range(final(scratch)@, lo as int, hi as int),
+        int_indices_cover(final(scratch)@, lo as int, hi as int),
+        int_indices_sorted(cuts@, final(scratch)@, lo as int, hi as int),
+{
+    let mut left = lo;
+    let mut right = mid;
+    let mut dest = lo;
+    while dest < hi
+        invariant
+            lo <= left <= mid <= right <= hi <= cuts@.len(),
+            lo <= dest <= hi,
+            dest as int == left as int + right as int - mid as int,
+            order@.len() == cuts@.len(),
+            scratch@.len() == cuts@.len(),
+            int_indices_in_range(order@, lo as int, mid as int),
+            int_indices_in_range(order@, mid as int, hi as int),
+            int_indices_cover(order@, lo as int, mid as int),
+            int_indices_cover(order@, mid as int, hi as int),
+            int_indices_sorted(cuts@, order@, lo as int, mid as int),
+            int_indices_sorted(cuts@, order@, mid as int, hi as int),
+            int_indices_sorted(cuts@, scratch@, lo as int, dest as int),
+            forall|i: int| lo <= i < dest ==> lo <= (#[trigger] scratch@[i]) < hi,
+            forall|i: int| (lo <= i < left || mid <= i < right) ==>
+                #[trigger] int_index_in(scratch@, lo as int, dest as int, order@[i]),
+            forall|i: int, j: int| lo <= i < dest
+                && (left <= j < mid || right <= j < hi) ==>
+                int_cut_key(cuts@, #[trigger] scratch@[i]) <= int_cut_key(cuts@, #[trigger] order@[j]),
+        decreases hi - dest,
+    {
+        let ghost before = scratch@;
+        let ghost previous_left = left as int;
+        let ghost previous_right = right as int;
+        let from_left = left < mid && (right == hi || cuts[order[left]].le_int(&cuts[order[right]]));
+        let source = if from_left { left } else { right };
+        let next = order[source];
+        if from_left {
+            left += 1;
+        } else {
+            right += 1;
+        }
+        scratch[dest] = next;
+        proof {
+            assert forall|i: int, j: int| lo <= i < j < dest as int + 1 implies
+                int_cut_key(cuts@, #[trigger] scratch@[i]) <= int_cut_key(cuts@, #[trigger] scratch@[j]) by {
+                if j == dest {
+                    assert(scratch@[j] == order@[source as int]);
+                    assert(before[i] == scratch@[i]);
+                    assert(previous_left <= source < mid || previous_right <= source < hi);
+                } else {
+                    assert(before[i] == scratch@[i]);
+                    assert(before[j] == scratch@[j]);
+                }
+            };
+            assert forall|i: int| (lo <= i < left || mid <= i < right) implies
+                #[trigger] int_index_in(scratch@, lo as int, dest as int + 1, order@[i]) by {
+                let position = if i == source {
+                    dest as int
+                } else {
+                    assert(int_index_in(before, lo as int, dest as int, order@[i]));
+                    choose|p: int| lo <= p < dest && (#[trigger] before[p]) == order@[i]
+                };
+                assert(scratch@[position] == order@[i]);
+            };
+            assert forall|i: int, j: int| lo <= i < dest as int + 1
+                && (left <= j < mid || right <= j < hi) implies
+                int_cut_key(cuts@, #[trigger] scratch@[i]) <= int_cut_key(cuts@, #[trigger] order@[j]) by {
+                if i < dest {
+                    assert(scratch@[i] == before[i]);
+                } else if from_left {
+                    if j < mid {
+                        assert(int_cut_key(cuts@, order@[source as int]) <= int_cut_key(cuts@, order@[j]));
+                    } else {
+                        assert(previous_right < hi);
+                        assert(int_cut_key(cuts@, order@[source as int]) <= int_cut_key(cuts@, order@[previous_right]));
+                        if j > previous_right {
+                            assert(int_cut_key(cuts@, order@[previous_right]) <= int_cut_key(cuts@, order@[j]));
+                        }
+                    }
+                } else {
+                    if j >= mid {
+                        assert(int_cut_key(cuts@, order@[source as int]) <= int_cut_key(cuts@, order@[j]));
+                    } else {
+                        assert(previous_left < mid);
+                        assert(int_cut_key(cuts@, order@[source as int]) < int_cut_key(cuts@, order@[previous_left]));
+                        if j > previous_left {
+                            assert(int_cut_key(cuts@, order@[previous_left]) <= int_cut_key(cuts@, order@[j]));
+                        }
+                    }
+                }
+            };
+        }
+        dest += 1;
+    }
+    proof {
+        assert(left == mid && right == hi);
+        assert forall|k: usize| lo <= k < hi implies
+            #[trigger] int_index_in(scratch@, lo as int, hi as int, k) by {
+            let from = if k < mid {
+                assert(int_index_in(order@, lo as int, mid as int, k));
+                choose|i: int| lo <= i < mid && (#[trigger] order@[i]) == k
+            } else {
+                assert(int_index_in(order@, mid as int, hi as int, k));
+                choose|i: int| mid <= i < hi && (#[trigger] order@[i]) == k
+            };
+            assert(int_index_in(scratch@, lo as int, hi as int, order@[from]));
+        };
+    }
+}
+
+fn sort_int_indices(
+    cuts: &[ExactInt], order: &mut Vec<usize>, scratch: &mut Vec<usize>, lo: usize, hi: usize,
+)
+    requires
+        lo <= hi <= cuts@.len(),
+        old(order)@.len() == cuts@.len(),
+        old(scratch)@.len() == cuts@.len(),
+    ensures
+        final(scratch)@.len() == cuts@.len(),
+        int_indices_unchanged(old(order)@, final(order)@, lo as int, hi as int),
+        int_indices_in_range(final(order)@, lo as int, hi as int),
+        int_indices_cover(final(order)@, lo as int, hi as int),
+        int_indices_sorted(cuts@, final(order)@, lo as int, hi as int),
+    decreases hi - lo,
+{
+    if hi == lo {
+        return;
+    }
+    if hi - lo == 1 {
+        order[lo] = lo;
+        proof {
+            assert(int_index_in(order@, lo as int, hi as int, lo));
+        }
+        return;
+    }
+    let mid = lo + (hi - lo) / 2;
+    let ghost initial = order@;
+    sort_int_indices(cuts, order, scratch, lo, mid);
+    let ghost left_sorted = order@;
+    sort_int_indices(cuts, order, scratch, mid, hi);
+    proof {
+        assert forall|i: int, j: int| lo <= i < j < mid implies
+            int_cut_key(cuts@, #[trigger] order@[i]) <= int_cut_key(cuts@, #[trigger] order@[j]) by {
+            assert(order@[i] == left_sorted[i]);
+            assert(order@[j] == left_sorted[j]);
+        };
+        assert forall|k: usize| lo <= k < mid implies
+            #[trigger] int_index_in(order@, lo as int, mid as int, k) by {
+            assert(int_index_in(left_sorted, lo as int, mid as int, k));
+            let i = choose|i: int| lo <= i < mid && (#[trigger] left_sorted[i]) == k;
+            assert(order@[i] == left_sorted[i]);
+        };
+    }
+    // Already ordered adjacent runs need no copy. Keep the left run first on ties.
+    let left_last = order[mid - 1];
+    let right_first = order[mid];
+    if cuts[left_last].le_int(&cuts[right_first]) {
+        proof {
+            assert forall|i: int, j: int| lo <= i < j < hi implies
+                int_cut_key(cuts@, #[trigger] order@[i]) <= int_cut_key(cuts@, #[trigger] order@[j]) by {
+                if i < mid <= j {
+                    if i < mid as int - 1 {
+                        assert(int_cut_key(cuts@, order@[i]) <= int_cut_key(cuts@, left_last));
+                    }
+                    if mid < j {
+                        assert(int_cut_key(cuts@, right_first) <= int_cut_key(cuts@, order@[j]));
+                    }
+                }
+            };
+            assert forall|k: usize| lo <= k < hi implies
+                #[trigger] int_index_in(order@, lo as int, hi as int, k) by {
+                let position = if k < mid {
+                    assert(int_index_in(order@, lo as int, mid as int, k));
+                    choose|i: int| lo <= i < mid && (#[trigger] order@[i]) == k
+                } else {
+                    assert(int_index_in(order@, mid as int, hi as int, k));
+                    choose|i: int| mid <= i < hi && (#[trigger] order@[i]) == k
+                };
+                assert(order@[position] == k);
+            };
+        }
+        return;
+    }
+    merge_int_indices(cuts, order.as_slice(), scratch, lo, mid, hi);
+    let mut i = lo;
+    while i < hi
+        invariant
+            lo <= i <= hi <= order@.len(),
+            hi <= scratch@.len() == cuts@.len(),
+            int_indices_unchanged(initial, order@, lo as int, hi as int),
+            forall|j: int| lo <= j < i ==> (#[trigger] order@[j]) == scratch@[j],
+        decreases hi - i,
+    {
+        order[i] = scratch[i];
+        i += 1;
+    }
+    proof {
+        assert forall|i: int, j: int| lo <= i < j < hi implies
+            int_cut_key(cuts@, #[trigger] order@[i]) <= int_cut_key(cuts@, #[trigger] order@[j]) by {
+            assert(order@[i] == scratch@[i]);
+            assert(order@[j] == scratch@[j]);
+        };
+        assert forall|k: usize| lo <= k < hi implies
+            #[trigger] int_index_in(order@, lo as int, hi as int, k) by {
+            assert(int_index_in(scratch@, lo as int, hi as int, k));
+            let i = choose|i: int| lo <= i < hi && (#[trigger] scratch@[i]) == k;
+            assert(order@[i] == scratch@[i]);
+        };
+    }
+}
+
+/// A strictly descending run can be reversed without changing the order of ties.
+fn descending_int_indices(cuts: &[ExactInt]) -> (result: Option<Vec<usize>>)
+    requires
+        cuts@.len() >= 2,
+    ensures
+        match result {
+            Some(order) =>
+                order@.len() == cuts@.len()
+                    && int_indices_sorted(cuts@, order@, 0, cuts@.len() as int)
+                    && int_indices_in_range(order@, 0, cuts@.len() as int)
+                    && int_indices_cover(order@, 0, cuts@.len() as int),
+            None => true,
+        },
+{
+    let len = cuts.len();
+    if !cuts[1].lt_int(&cuts[0]) {
+        return None;
+    }
+    let mut i = 2;
+    while i < len
+        invariant
+            2 <= i <= len == cuts@.len(),
+            forall|a: int, b: int| 0 <= a < b < i ==>
+                (#[trigger] cuts@[b]).view_int() < (#[trigger] cuts@[a]).view_int(),
+        decreases len - i,
+    {
+        if !cuts[i].lt_int(&cuts[i - 1]) {
+            return None;
+        }
+        proof {
+            assert forall|a: int, b: int| 0 <= a < b < i as int + 1 implies
+                (#[trigger] cuts@[b]).view_int() < (#[trigger] cuts@[a]).view_int() by {
+                if b == i && a < i as int - 1 {
+                    assert(cuts@[i as int - 1].view_int() < cuts@[a].view_int());
+                }
+            };
+        }
+        i += 1;
+    }
+
+    let mut order = Vec::with_capacity(len);
+    while i > 0
+        invariant
+            i <= len == cuts@.len(),
+            order@.len() == len - i,
+            forall|a: int| 0 <= a < order@.len() ==>
+                (#[trigger] order@[a]) == len as int - 1 - a,
+        decreases i,
+    {
+        i -= 1;
+        order.push(i);
+    }
+    proof {
+        assert forall|a: int, b: int| 0 <= a < b < len implies
+            int_cut_key(cuts@, #[trigger] order@[a]) <= int_cut_key(cuts@, #[trigger] order@[b]) by {
+            assert(0 <= order@[b] < order@[a] < len);
+        };
+        assert forall|k: usize| 0 <= k < len implies
+            #[trigger] int_index_in(order@, 0, len as int, k) by {
+            let at = len as int - 1 - k as int;
+            assert(order@[at] == k);
+        };
+    }
+    Some(order)
+}
+
 fn sort_and_dedup_ints(cuts: &[ExactInt]) -> (res: Vec<ExactInt>)
     ensures
         res@.len() <= cuts@.len(),
         strictly_increasing_int_spec(res@),
         forall|i: int| 0 <= i < cuts@.len() ==> contains_int_elem(res@, (#[trigger] cuts@[i]).view_int()),
+        forall|i: int| 0 <= i < res@.len() ==> contains_int_elem(cuts@, (#[trigger] res@[i]).view_int()),
 {
-    let mut sorted = cuts.to_vec();
-    sorted.sort();
-    let mut out: Vec<ExactInt> = Vec::new();
-    for x in sorted {
-        if out.last().is_none_or(|prev| !prev.eq_int(&x)) {
-            out.push(x);
+    let len = cuts.len();
+    let mut out = Vec::new();
+    if len == 0 {
+        return out;
+    }
+    if len == 1 {
+        out.push(cuts[0].clone_int());
+        proof {
+            assert(out@[0] == cuts@[0]);
+            assert(contains_int_elem(out@, cuts@[0].view_int()));
+            assert(contains_int_elem(cuts@, out@[0].view_int()));
         }
+        return out;
+    }
+
+    // Each merge moves only indices. Clone only the retained representatives.
+    let order = if let Some(reversed) = descending_int_indices(cuts) {
+        reversed
+    } else {
+        let mut order = vec![0usize; len];
+        let mut scratch = vec![0usize; len];
+        sort_int_indices(cuts, &mut order, &mut scratch, 0, len);
+        order
+    };
+    let mut pos = 0;
+    while pos < len
+        invariant
+            0 <= pos <= len == cuts@.len() == order@.len(),
+            out@.len() <= pos,
+            pos == 0 <==> out@.len() == 0,
+            strictly_increasing_int_spec(out@),
+            int_indices_sorted(cuts@, order@, 0, len as int),
+            int_indices_in_range(order@, 0, len as int),
+            int_indices_cover(order@, 0, len as int),
+            pos > 0 ==> out@.last().view_int() == int_cut_key(cuts@, order@[pos as int - 1]),
+            forall|i: int| 0 <= i < pos ==> contains_int_elem(out@, int_cut_key(cuts@, #[trigger] order@[i])),
+            forall|i: int| 0 <= i < out@.len() ==>
+                exists|j: int| 0 <= j < cuts@.len() && (#[trigger] cuts@[j]) == (#[trigger] out@[i]),
+        decreases len - pos,
+    {
+        let index = order[pos];
+        let value = &cuts[index];
+        let ghost previous = out@;
+        let append = match out.last() {
+            Some(last) => !last.eq_int(value),
+            None => true,
+        };
+        if append {
+            out.push(value.clone_int());
+            proof {
+                assert forall|i: int, j: int| 0 <= i < j < out@.len() implies
+                    (#[trigger] out@[i]).view_int() < (#[trigger] out@[j]).view_int() by {
+                    if j == previous.len() && i < previous.len() - 1 {
+                        assert(previous[i].view_int() < previous.last().view_int());
+                    }
+                };
+                assert forall|i: int| 0 <= i < pos implies
+                    contains_int_elem(out@, int_cut_key(cuts@, #[trigger] order@[i])) by {
+                    let k = choose|k: int| 0 <= k < previous.len()
+                        && (#[trigger] previous[k]).view_int() == int_cut_key(cuts@, order@[i]);
+                    assert(out@[k] == previous[k]);
+                };
+                assert forall|i: int| 0 <= i < out@.len() implies
+                    exists|j: int| 0 <= j < cuts@.len() && (#[trigger] cuts@[j]) == (#[trigger] out@[i]) by {
+                    if i < previous.len() {
+                        assert(out@[i] == previous[i]);
+                    } else {
+                        assert(out@[i] == cuts@[index as int]);
+                    }
+                };
+            }
+        }
+        proof {
+            assert(out@.len() > 0);
+            assert(out@.last().view_int() == int_cut_key(cuts@, order@[pos as int]));
+            assert(contains_int_elem(out@, int_cut_key(cuts@, order@[pos as int])));
+        }
+        pos += 1;
+    }
+    proof {
+        assert forall|i: int| 0 <= i < cuts@.len() implies contains_int_elem(out@, (#[trigger] cuts@[i]).view_int()) by {
+            assert(int_index_in(order@, 0, len as int, i as usize));
+            let p = choose|p: int| 0 <= p < len && (#[trigger] order@[p]) == i as usize;
+            assert(contains_int_elem(out@, int_cut_key(cuts@, order@[p])));
+        };
+        assert forall|i: int| 0 <= i < out@.len() implies contains_int_elem(cuts@, (#[trigger] out@[i]).view_int()) by {
+            let j = choose|j: int| 0 <= j < cuts@.len() && (#[trigger] cuts@[j]) == (#[trigger] out@[i]);
+            assert(cuts@[j].view_int() == out@[i].view_int());
+        };
     }
     out
 }
@@ -1576,4 +1977,69 @@ pub fn tiered_lia_decide_1(p: &BoolLIA) -> Result<(bool, LiaRqcTierUsed), LiaCom
         .period_of_positive()
         .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
     eval_cut_sample_points(p, period)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::int_num::BigIntVal;
+
+    #[test]
+    fn integer_sort_reverses_strictly_descending_inputs() {
+        let descending: Vec<_> = (0..256).rev().map(ExactInt::from_i128).collect();
+        let indices = descending_int_indices(&descending).unwrap();
+        assert_eq!(indices, (0..descending.len()).rev().collect::<Vec<_>>());
+
+        let mut reference = descending.clone();
+        reference.sort();
+        assert_eq!(sort_and_dedup_ints(&descending), reference);
+
+        let mut tied = descending;
+        tied[127] = ExactInt::Big(BigIntVal(BigInt::from(128u16)));
+        tied[128] = ExactInt::from_i128(128);
+        assert!(descending_int_indices(&tied).is_none());
+        let sorted = sort_and_dedup_ints(&tied);
+        assert_eq!(sorted.len(), tied.len() - 1);
+        match (&sorted[127], &tied[127]) {
+            (ExactInt::Big(actual), ExactInt::Big(expected)) => {
+                assert!(std::ptr::eq(&actual.0, &expected.0));
+            }
+            _ => panic!("a tied descending run lost the first original representation"),
+        }
+    }
+
+    #[test]
+    fn integer_sort_keeps_the_first_original_representation() {
+        let low = ExactInt::from_i128(-9);
+        let high = ExactInt::from_bigint(BigInt::from(1u8) << 299usize);
+        let first = ExactInt::Big(BigIntVal(BigInt::from(3u8)));
+        let small = ExactInt::from_i128(3);
+        let later = ExactInt::Big(BigIntVal(BigInt::from(3u8)));
+        let cases = [
+            vec![
+                high.clone(),
+                first.clone(),
+                low.clone(),
+                small.clone(),
+                later.clone(),
+            ],
+            vec![low, small.clone(), first.clone(), later.clone(), high],
+            vec![first, later, small],
+        ];
+        for cuts in cases {
+            let mut reference = cuts.clone();
+            reference.sort();
+            reference.dedup_by(|next, kept| next.eq_int(kept));
+
+            let actual = sort_and_dedup_ints(&cuts);
+            assert_eq!(actual.len(), reference.len());
+            for (actual, expected) in actual.iter().zip(&reference) {
+                match (actual, expected) {
+                    (ExactInt::Small(a), ExactInt::Small(b)) => assert_eq!(a, b),
+                    (ExactInt::Big(a), ExactInt::Big(b)) => assert!(std::ptr::eq(&a.0, &b.0)),
+                    _ => panic!("a later equal value displaced the first representative"),
+                }
+            }
+        }
+    }
 }

@@ -44,6 +44,8 @@ private def emitHasNoTp : MetaM Unit := do
         throwError "expected initial targeting to designate no variableType"
   emitProjection "has_no_bound_real_lra_tp_spec" source "(f: CoreFormula) -> bool"
     "lra_no_bound_real_tp(lra_formula_view(f), |v: int| false)"
+  LeanVerus.emit "lra_rqc_philly" "" "has_no_bound_real_lra_tp" "exec" source.toString
+    "pub fn has_no_bound_real_lra_tp(f: &CoreFormula) -> (result: bool)\n    ensures\n        result == has_no_bound_real_lra_tp_spec(*f),"
 
 private def emitBoundedHorizon : MetaM Unit := do
   let source := ``boundedHorizon

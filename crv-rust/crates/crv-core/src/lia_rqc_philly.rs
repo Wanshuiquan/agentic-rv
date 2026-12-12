@@ -905,12 +905,108 @@ fn checked_lcm_philly_period(a: u128, b: u128) -> (res: Option<usize>)
     }
 }
 
-/// Check whether `f` contains zero `IntFormula::ExZ` quantifiers.
-#[verifier::external_body] /* Lean: CRV::IntFormula.NoExZ */
-pub fn is_no_ex_z(f: &IntFormula) -> (res: bool)
-    ensures res == is_no_ex_z_spec(*f),
+// Replacing a pending node with its children removes one node from the remaining count.
+spec fn lia_no_ex_z_formula_size(f: IntFormula) -> nat
+    decreases f,
 {
-    visit_formula_scopes(f, |node, _| !matches!(node, IntFormula::ExZ(_)))
+    match f {
+        IntFormula::Neg(p)
+        | IntFormula::Prev(_, p)
+        | IntFormula::Once(_, p)
+        | IntFormula::Next(_, p)
+        | IntFormula::Eventually(_, p)
+        | IntFormula::ExAdom(p)
+        | IntFormula::ExZ(p) => 1 + lia_no_ex_z_formula_size(*p),
+        IntFormula::Conj(p, q)
+        | IntFormula::Disj(p, q)
+        | IntFormula::Since(_, p, q)
+        | IntFormula::Until(_, p, q) => 1 + lia_no_ex_z_formula_size(*p) + lia_no_ex_z_formula_size(*q),
+        _ => 1,
+    }
+}
+
+spec fn lia_no_ex_z_work_size(work: Seq<&IntFormula>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { lia_no_ex_z_work_size(work.drop_last()) + lia_no_ex_z_formula_size(*work.last()) }
+}
+
+spec fn lia_no_ex_z_pending(work: Seq<&IntFormula>) -> bool {
+    forall|i: int| 0 <= i < work.len() ==> #[trigger] is_no_ex_z_spec(*work[i])
+}
+
+proof fn lemma_lia_no_ex_z_push(work: Seq<&IntFormula>, node: &IntFormula)
+    ensures
+        lia_no_ex_z_pending(work.push(node)) == (lia_no_ex_z_pending(work) && is_no_ex_z_spec(*node)),
+        lia_no_ex_z_work_size(work.push(node)) == lia_no_ex_z_work_size(work) + lia_no_ex_z_formula_size(*node),
+{
+    assert(work.push(node).drop_last() =~= work);
+    if lia_no_ex_z_pending(work.push(node)) {
+        assert(is_no_ex_z_spec(*work.push(node)[work.len() as int]));
+        assert forall|i: int| 0 <= i < work.len() implies #[trigger] is_no_ex_z_spec(*work[i]) by {
+            assert(work[i] == work.push(node)[i]);
+            assert(is_no_ex_z_spec(*work.push(node)[i]));
+        }
+    }
+}
+
+/// Check whether f contains zero integer quantifiers with an explicit work stack.
+pub fn is_no_ex_z(f: &IntFormula) -> (res: bool)
+    ensures
+        res == is_no_ex_z_spec(*f),
+{
+    let mut work: Vec<&IntFormula> = Vec::new();
+    work.push(f);
+    proof {
+        lemma_lia_no_ex_z_push(Seq::empty(), f);
+    }
+    while work.len() > 0
+        invariant
+            lia_no_ex_z_pending(work@) == is_no_ex_z_spec(*f),
+        decreases lia_no_ex_z_work_size(work@),
+    {
+        let ghost before = work@;
+        let node = work.pop().unwrap();
+        let ghost remaining = work@;
+        proof {
+            assert(before =~= remaining.push(node));
+            lemma_lia_no_ex_z_push(remaining, node);
+        }
+        match node {
+            IntFormula::ExZ(_) => return false,
+            IntFormula::Neg(p)
+            | IntFormula::Prev(_, p)
+            | IntFormula::Once(_, p)
+            | IntFormula::Next(_, p)
+            | IntFormula::Eventually(_, p)
+            | IntFormula::ExAdom(p) => {
+                let p = &**p;
+                work.push(p);
+                proof {
+                    lemma_lia_no_ex_z_push(remaining, p);
+                }
+            },
+            IntFormula::Conj(p, q)
+            | IntFormula::Disj(p, q)
+            | IntFormula::Since(_, p, q)
+            | IntFormula::Until(_, p, q) => {
+                let p = &**p;
+                let q = &**q;
+                work.push(q);
+                work.push(p);
+                proof {
+                    lemma_lia_no_ex_z_push(remaining, q);
+                    lemma_lia_no_ex_z_push(remaining.push(q), p);
+                }
+            },
+            IntFormula::Atom(IntArithAtom::Cmp { .. })
+            | IntFormula::Atom(IntArithAtom::Congr { .. })
+            | IntFormula::Rel { .. }
+            | IntFormula::Tp(_) => {},
+        }
+    }
+    true
 }
 
 /// Check whether every `ExZ`-quantified variable occurs linearly in `f`.
@@ -927,15 +1023,173 @@ pub fn is_linear_in_ex_z(f: &IntFormula) -> (res: bool)
     })
 }
 
-/// Check whether no `Tp(v)` refers to an `ExZ`-bound variable in `f`.
-#[verifier::external_body] /* Lean: CRV::IntFormula.NoBoundExZTp */
-pub fn has_no_bound_ex_z_tp(f: &IntFormula) -> (res: bool)
-    ensures res == has_no_bound_ex_z_tp_spec(*f),
+type BoundTpFrame<'a> = (&'a IntFormula, usize);
+
+spec fn lia_no_bound_tp_at(frame: BoundTpFrame, mask: Seq<bool>) -> bool {
+    no_bound_ex_z_tp_view(int_formula_binder_view(*frame.0), mask.take(frame.1 as int).reverse())
+}
+
+spec fn lia_no_bound_tp_pending(work: Seq<BoundTpFrame>, mask: Seq<bool>) -> bool {
+    forall|i: int| 0 <= i < work.len() ==> #[trigger] lia_no_bound_tp_at(work[i], mask)
+}
+
+// The next frame is deepest, so restoring its depth keeps all older frames' masks.
+spec fn lia_bound_tp_depths(work: Seq<BoundTpFrame>, depth: int) -> bool {
+    &&& forall|i: int| 0 <= i < work.len() ==> (#[trigger] work[i]).1 as int <= depth
+    &&& forall|i: int, j: int| #![trigger work[i], work[j]]
+        0 <= i < j < work.len() ==> work[i].1 <= work[j].1
+}
+
+spec fn lia_bound_tp_size(work: Seq<BoundTpFrame>) -> nat
+    decreases work.len(),
 {
-    visit_formula_scopes(f, |node, mask| match node {
-        IntFormula::Tp(v) => !is_ex_z_bound(mask, *v),
-        _ => true,
-    })
+    if work.len() == 0 { 0 }
+    else { lia_bound_tp_size(work.drop_last()) + lia_no_ex_z_formula_size(*work.last().0) }
+}
+
+proof fn lemma_lia_bound_tp_push(
+    work: Seq<BoundTpFrame>, frame: BoundTpFrame, mask: Seq<bool>,
+)
+    ensures
+        lia_no_bound_tp_pending(work.push(frame), mask)
+            == (lia_no_bound_tp_pending(work, mask) && lia_no_bound_tp_at(frame, mask)),
+        lia_bound_tp_depths(work.push(frame), mask.len() as int)
+            == (lia_bound_tp_depths(work, frame.1 as int) && frame.1 as int <= mask.len()),
+        lia_bound_tp_size(work.push(frame)) == lia_bound_tp_size(work) + lia_no_ex_z_formula_size(*frame.0),
+{
+    let next = work.push(frame);
+    assert(next.drop_last() =~= work);
+    if lia_no_bound_tp_pending(next, mask) {
+        assert(lia_no_bound_tp_at(next[work.len() as int], mask));
+        assert forall|i: int| 0 <= i < work.len() implies #[trigger] lia_no_bound_tp_at(work[i], mask) by {
+            assert(work[i] == next[i]);
+            assert(lia_no_bound_tp_at(next[i], mask));
+        }
+    }
+    if lia_bound_tp_depths(next, mask.len() as int) {
+        assert(frame.1 as int <= mask.len());
+        assert forall|i: int| 0 <= i < work.len() implies (#[trigger] work[i]).1 as int <= frame.1 by {
+            assert(next[i] == work[i]);
+            assert(next[work.len() as int] == frame);
+        }
+    }
+}
+
+proof fn lemma_lia_bound_tp_same_prefix(
+    work: Seq<BoundTpFrame>, a: Seq<bool>, b: Seq<bool>, depth: int,
+)
+    requires
+        0 <= depth <= a.len(),
+        depth <= b.len(),
+        a.take(depth) == b.take(depth),
+        lia_bound_tp_depths(work, depth),
+    ensures
+        lia_no_bound_tp_pending(work, a) == lia_no_bound_tp_pending(work, b),
+{
+    assert forall|i: int|
+        #![trigger lia_no_bound_tp_at(work[i], a)]
+        #![trigger lia_no_bound_tp_at(work[i], b)]
+        0 <= i < work.len() implies
+        lia_no_bound_tp_at(work[i], a) == lia_no_bound_tp_at(work[i], b) by {
+        let d = work[i].1 as int;
+        assert(d <= depth);
+        assert(a.take(d) =~= a.take(depth).take(d));
+        assert(b.take(d) =~= b.take(depth).take(d));
+    }
+}
+
+proof fn lemma_lia_bound_tp_reverse_push(mask: Seq<bool>, b: bool)
+    ensures
+        mask.push(b).reverse() == seq![b] + mask.reverse(),
+{
+    assert(mask.push(b).reverse() =~= seq![b] + mask.reverse());
+}
+
+/// Check whether no `Tp(v)` refers to an `ExZ`-bound variable in `f`.
+pub fn has_no_bound_ex_z_tp(f: &IntFormula) -> (res: bool)
+    ensures
+        res == has_no_bound_ex_z_tp_spec(*f),
+{
+    let mut work: Vec<BoundTpFrame> = Vec::new();
+    let mut mask: Vec<bool> = Vec::new();
+    work.push((f, 0));
+    proof {
+        lemma_lia_bound_tp_push(Seq::empty(), (f, 0usize), mask@);
+        assert(mask@.take(0).reverse() =~= Seq::<bool>::empty());
+    }
+    while work.len() > 0
+        invariant
+            lia_bound_tp_depths(work@, mask@.len() as int),
+            lia_no_bound_tp_pending(work@, mask@) == has_no_bound_ex_z_tp_spec(*f),
+        decreases lia_bound_tp_size(work@),
+    {
+        let ghost before = work@;
+        let ghost previous_mask = mask@;
+        let (node, depth) = work.pop().unwrap();
+        let ghost remaining = work@;
+        proof {
+            assert(before =~= remaining.push((node, depth)));
+            lemma_lia_bound_tp_push(remaining, (node, depth), previous_mask);
+        }
+        mask.truncate(depth);
+        let ghost restored = mask@;
+        proof {
+            assert(restored == previous_mask.take(depth as int));
+            assert(restored.take(depth as int) =~= restored);
+            lemma_lia_bound_tp_same_prefix(remaining, previous_mask, restored, depth as int);
+        }
+
+        match node {
+            IntFormula::Tp(v) => {
+                if *v < depth && mask[depth - 1 - *v] {
+                    assert(restored.reverse()[*v as int]);
+                    return false;
+                }
+            },
+            IntFormula::ExAdom(p) | IntFormula::ExZ(p) => {
+                let bound_z = matches!(node, IntFormula::ExZ(_));
+                mask.push(bound_z);
+                let child_depth = mask.len();
+                let child = &**p;
+                work.push((child, child_depth));
+                proof {
+                    assert(mask@.take(depth as int) =~= restored);
+                    lemma_lia_bound_tp_same_prefix(remaining, restored, mask@, depth as int);
+                    lemma_lia_bound_tp_reverse_push(restored, bound_z);
+                    assert(mask@.take(child_depth as int) =~= mask@);
+                    lemma_lia_bound_tp_push(remaining, (child, child_depth), mask@);
+                }
+            },
+            IntFormula::Neg(p)
+            | IntFormula::Prev(_, p)
+            | IntFormula::Once(_, p)
+            | IntFormula::Next(_, p)
+            | IntFormula::Eventually(_, p) => {
+                let child = &**p;
+                work.push((child, depth));
+                proof {
+                    lemma_lia_bound_tp_push(remaining, (child, depth), restored);
+                }
+            },
+            IntFormula::Conj(p, q)
+            | IntFormula::Disj(p, q)
+            | IntFormula::Since(_, p, q)
+            | IntFormula::Until(_, p, q) => {
+                let left = &**p;
+                let right = &**q;
+                work.push((right, depth));
+                work.push((left, depth));
+                proof {
+                    lemma_lia_bound_tp_push(remaining, (right, depth), restored);
+                    lemma_lia_bound_tp_push(remaining.push((right, depth)), (left, depth), restored);
+                }
+            },
+            IntFormula::Atom(IntArithAtom::Cmp { .. })
+            | IntFormula::Atom(IntArithAtom::Congr { .. })
+            | IntFormula::Rel { .. } => {},
+        }
+    }
+    true
 }
 
 /// Bottom-up Philly active-domain RQC collapse for LIA.
@@ -1948,6 +2202,64 @@ mod tests {
             disjoin_int(Vec::new()),
             int_cmp(CmpOp::Eq, int_const(0), int_const(1))
         );
+    }
+
+    #[test]
+    fn no_ex_z_checks_deep_formula_without_recursion() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                for (tail, expected) in [
+                    (IntFormula::Tp(0), true),
+                    (
+                        IntFormula::Conj(
+                            Box::new(IntFormula::Tp(0)),
+                            Box::new(ex_z(IntFormula::Tp(1))),
+                        ),
+                        false,
+                    ),
+                ] {
+                    let mut node = tail;
+                    for _ in 0..16_384 {
+                        let conj = IntFormula::Conj(Box::new(node), Box::new(IntFormula::Tp(0)));
+                        node = IntFormula::ExAdom(Box::new(conj));
+                    }
+
+                    let actual = is_no_ex_z(&node);
+                    drop(node); // IntFormula's destructor also uses an explicit stack.
+                    assert_eq!(actual, expected);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn bound_ex_z_tp_restores_sibling_scope() {
+        let left = ex_z(adom(IntFormula::Tp(0)));
+        let right = adom(IntFormula::Tp(1));
+        let f = IntFormula::Conj(Box::new(left), Box::new(right));
+        assert!(has_no_bound_ex_z_tp(&f));
+    }
+
+    #[test]
+    fn bound_ex_z_tp_checks_deep_scope_without_recursion() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                const DEPTH: usize = 16_384;
+                for (index, expected) in [(DEPTH, false), (DEPTH + 1, true)] {
+                    let mut body = IntFormula::Tp(index);
+                    for _ in 0..DEPTH {
+                        body = adom(body);
+                    }
+                    assert_eq!(has_no_bound_ex_z_tp(&ex_z(body)), expected);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

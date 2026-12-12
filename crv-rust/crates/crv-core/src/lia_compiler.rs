@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use num_bigint::BigInt;
 use num_traits::{Signed, Zero};
@@ -438,7 +439,7 @@ verus! {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[verifier::allow(autoderive_clone_without_spec)]
 pub struct IntSnapshot {
-    pub(crate) relations: Vec<(String, Vec<Vec<ExactInt>>)>,
+    pub(crate) relations: Arc<Vec<(String, Vec<Vec<ExactInt>>)>>,
 }
 
 impl IntSnapshot {
@@ -458,7 +459,7 @@ impl Default for IntSnapshot {
 impl IntSnapshot {
     pub fn new() -> Self {
         Self {
-            relations: Vec::new(),
+            relations: Arc::new(Vec::new()),
         }
     }
 
@@ -468,13 +469,14 @@ impl IntSnapshot {
 
     pub fn insert(&mut self, rel: impl Into<String>, tuples: Vec<Vec<ExactInt>>) {
         let name = rel.into();
-        for (existing, slot) in &mut self.relations {
+        let relations = Arc::make_mut(&mut self.relations);
+        for (existing, slot) in relations.iter_mut() {
             if *existing == name {
                 *slot = tuples;
                 return;
             }
         }
-        self.relations.push((name, tuples));
+        relations.push((name, tuples));
     }
 
     pub fn try_insert(
@@ -487,7 +489,7 @@ impl IntSnapshot {
     }
 
     pub fn tuples_for(&self, rel: &str) -> &[Vec<ExactInt>] {
-        for (name, tuples) in &self.relations {
+        for (name, tuples) in self.relations.iter() {
             if name == rel {
                 return tuples.as_slice();
             }
@@ -507,7 +509,7 @@ impl IntSnapshot {
 
     pub fn active_domain_values(&self) -> Vec<ExactInt> {
         let mut out = Vec::new();
-        for (_, tuples) in &self.relations {
+        for (_, tuples) in self.relations.iter() {
             for t in tuples {
                 for v in t {
                     if !out.iter().any(|existing: &ExactInt| existing.eq_int(v)) {
@@ -6081,12 +6083,11 @@ pub enum LiaCompileError {
     ModulusPeriodOverflow,
 }
 
-#[verifier::external_body]
 fn clone_int_snapshot(s: &IntSnapshot) -> (res: IntSnapshot)
     ensures
         res == *s,
 {
-    s.clone()
+    IntSnapshot { relations: s.relations.clone() }
 }
 
 /// Finite monotone-timestamp trace with exact integer data tuples (`CRV.IntIndexedTrace`).
@@ -8406,6 +8407,20 @@ pub fn try_eval_lia_plan_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_int_snapshot_isolates_mutations() {
+        let mut original = IntSnapshot::new();
+        original.insert("R", vec![vec![ExactInt::one()]]);
+        let mut cloned = clone_int_snapshot(&original);
+        assert_eq!(cloned, original);
+
+        cloned.insert("R", vec![vec![ExactInt::zero()]]);
+        original.insert("S", vec![Vec::new()]);
+        assert_eq!(original.tuples_for("R"), &[vec![ExactInt::one()]]);
+        assert_eq!(cloned.tuples_for("R"), &[vec![ExactInt::zero()]]);
+        assert!(cloned.tuples_for("S").is_empty());
+    }
 
     #[test]
     fn internal_major1_cancellation_in_project_and_minor5_deep_add_disj() {

@@ -5,6 +5,8 @@
 //! Extracted from `crv-lean/CrvBase.lean`, `CrvBlock1/StrictBridge.lean`, and
 //! `CrvBlock1/HorizonLocality.lean`.
 
+use std::sync::Arc;
+
 use vstd::prelude::*;
 
 use crate::num::ExactRat;
@@ -17,7 +19,7 @@ verus! {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[verifier::allow(autoderive_clone_without_spec)]
 pub struct Snapshot {
-    pub(crate) relations: Vec<(String, Vec<Vec<ExactRat>>)>,
+    pub(crate) relations: Arc<Vec<(String, Vec<Vec<ExactRat>>)>>,
 }
 
 impl Snapshot {
@@ -38,19 +40,20 @@ impl Snapshot {
 impl Snapshot {
     pub fn new() -> Self {
         Self {
-            relations: Vec::new(),
+            relations: Arc::new(Vec::new()),
         }
     }
 
     pub fn insert(&mut self, rel: impl Into<String>, tuples: Vec<Vec<ExactRat>>) {
         let name = rel.into();
-        for (existing, slot) in &mut self.relations {
+        let relations = Arc::make_mut(&mut self.relations);
+        for (existing, slot) in relations.iter_mut() {
             if *existing == name {
                 *slot = tuples;
                 return;
             }
         }
-        self.relations.push((name, tuples));
+        relations.push((name, tuples));
     }
 
     /// Checked relation insertion rejecting any tuple containing non-well-formed rationals
@@ -75,7 +78,7 @@ impl Snapshot {
     }
 
     pub fn tuples_for(&self, rel: &str) -> &[Vec<ExactRat>] {
-        for (name, tuples) in &self.relations {
+        for (name, tuples) in self.relations.iter() {
             if name == rel {
                 return tuples.as_slice();
             }
@@ -113,7 +116,7 @@ impl Snapshot {
 
     fn collect_active_domain_values(&self, filter_wf: bool) -> Vec<ExactRat> {
         let mut out = Vec::new();
-        for (_, tuples) in &self.relations {
+        for (_, tuples) in self.relations.iter() {
             for t in tuples {
                 for v in t {
                     if filter_wf && !exact_rat_is_wf(v) {
@@ -146,12 +149,11 @@ impl Snapshot {
 
 verus! {
 
-#[verifier::external_body]
 fn clone_snapshot(s: &Snapshot) -> (res: Snapshot)
     ensures
         res == *s,
 {
-    s.clone()
+    Snapshot { relations: s.relations.clone() }
 }
 
 /// Runtime check for `ExactRat::wf()` (`den > 0`).
@@ -1179,6 +1181,20 @@ impl IndexedTrace {
 mod snapshot_tests {
     use super::*;
     use crate::num::BigRat;
+
+    #[test]
+    fn clone_snapshot_isolates_mutations() {
+        let mut original = Snapshot::new();
+        original.insert("R", vec![vec![ExactRat::one()]]);
+        let mut cloned = clone_snapshot(&original);
+        assert_eq!(cloned, original);
+
+        cloned.insert("R", vec![vec![ExactRat::zero()]]);
+        original.insert("S", vec![Vec::new()]);
+        assert_eq!(original.tuples_for("R"), &[vec![ExactRat::one()]]);
+        assert_eq!(cloned.tuples_for("R"), &[vec![ExactRat::zero()]]);
+        assert!(cloned.tuples_for("S").is_empty());
+    }
 
     #[test]
     fn domain_uses_cells_in_first_occurrence_order_across_empty_rows_and_ties() {

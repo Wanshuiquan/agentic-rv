@@ -1,7 +1,7 @@
-"""Verus trust boundaries in crv-core at 2fc1065 and 562408c.
+"""Verus trust boundaries in crv-core at 2fc1065, 562408c and 8d7d766.
 
 Store the names here so shallow checkouts do not need a Git history.
-ORIGINAL_* cover public functions. EXTERNAL_562408C includes private ones.
+ORIGINAL_* cover public functions. EXTERNAL_* include private ones.
 External type specifications are counted separately in TRUSTED.md.
 """
 
@@ -97,6 +97,13 @@ ORIGINAL_EXTERNAL = frozenset({
     "trace::snapshot_is_wf",
 })
 
+_ORIGINAL_PRIVATE = frozenset({
+    "lia_compiler::clone_int_snapshot",
+    "lia_rqc::sort_and_dedup_ints",
+    "rqc::sort_and_dedup_roots",
+    "trace::clone_snapshot",
+})
+
 # Count the original 45 by name. Moving a contract to a new private wrapper
 # does not reduce the reported net trust boundary.
 EXTERNAL_562408C = (ORIGINAL_EXTERNAL - {
@@ -114,9 +121,13 @@ EXTERNAL_562408C = (ORIGINAL_EXTERNAL - {
     "trace::IndexedTrace::active_domain_values",
     "trace::exact_rat_is_wf",
     "trace::snapshot_is_wf",
-}) | {
-    "lia_compiler::clone_int_snapshot",
-    "lia_rqc::sort_and_dedup_ints",
-    "rqc::sort_and_dedup_roots",
-    "trace::clone_snapshot",
-}
+}) | _ORIGINAL_PRIVATE
+
+# All remaining numeric methods acquired proofs. Only the two conversions
+# to native payloads were added to the trusted set.
+EXTERNAL_8D7D766 = frozenset(
+    k for k in EXTERNAL_562408C if not k.startswith(("int_num::", "num::"))
+) | {"int_num::native_from_digits", "num::native_ratio"}
+
+# Private Verus exec slots managed by Lean. Registration never changes visibility.
+PRIVATE_EXEC = _ORIGINAL_PRIVATE

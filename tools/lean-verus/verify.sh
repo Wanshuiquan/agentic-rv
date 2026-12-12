@@ -72,6 +72,48 @@ cp crv-rust/crates/crv-core/src/int_num.rs "$integer"
 rational="$mutant/crates/crv-core/src/num.rs"
 sed -i '/^    pub fn mul(/,/^    }/s/Self::from_pair_verified(num, den)/Self::from_pair_verified(num.neg(), den)/' "$rational"
 expect_rejection num 'rat_eq(res.view_rat(), rat_mul(' rat-mul
+cp crv-rust/crates/crv-core/src/num.rs "$rational"
+
+# [0, 1] on [0, 0] satisfies the old length, order and coverage clauses.
+# Only the reverse implication from CRV.mem_sortDedup rules out the extra 1.
+for kind in int rat; do
+    if [[ $kind == int ]]; then
+        module=lia_rqc input=cuts ty=ExactInt
+    else
+        module=rqc input=roots ty=ExactRat
+    fi
+    file="$mutant/crates/crv-core/src/$module.rs"
+    cat > "$mutant/extra-value" <<EOF
+    if $input.len() == 2 && ${input}[0].is_zero() && ${input}[1].is_zero() {
+        return vec![$ty::zero(), $ty::one()];
+    }
+EOF
+    sed -i "/^fn sort_and_dedup_/,/^}/ {
+        /^{$/r $mutant/extra-value
+    }" "$file"
+    expect_rejection "$module" "contains_${kind}_elem($input@," "sort-$kind"
+    cp "crv-rust/crates/crv-core/src/$module.rs" "$file"
+done
+
+for module in trace lia_compiler; do
+    file="$mutant/crates/crv-core/src/$module.rs"
+    sed -i '/^fn clone_.*snapshot(/,/^}/s/s.relations.clone()/Arc::new(Vec::new())/' "$file"
+    expect_rejection "$module" 'res == *s' "clone-$module"
+    cp "crv-rust/crates/crv-core/src/$module.rs" "$file"
+done
+
+lia="$mutant/crates/crv-core/src/lia_rqc_philly.rs"
+sed -i '/^pub fn is_no_ex_z(/,/^}/s/IntFormula::ExZ(_) => return false/IntFormula::ExZ(_) => return true/' "$lia"
+expect_rejection lia_rqc_philly 'res == is_no_ex_z_spec(*f)'
+cp crv-rust/crates/crv-core/src/lia_rqc_philly.rs "$lia"
+
+sed -i '/^pub fn has_no_bound_ex_z_tp(/,/^}/s/return false;/return true;/' "$lia"
+expect_rejection lia_rqc_philly 'res == has_no_bound_ex_z_tp_spec(*f)' lia-bound-tp
+cp crv-rust/crates/crv-core/src/lia_rqc_philly.rs "$lia"
+
+lra="$mutant/crates/crv-core/src/lra_rqc_philly.rs"
+sed -i '/^pub fn has_no_bound_real_lra_tp(/,/^}/s/return false;/return true;/' "$lra"
+expect_rejection lra_rqc_philly 'result == has_no_bound_real_lra_tp_spec(*f)' lra-bound-tp
 
 (
     cd crv-rust
