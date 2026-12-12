@@ -1,0 +1,210 @@
+"""Generate, bind, and audit crv-core's Lean-derived Verus declarations."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import difflib
+import fcntl
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import binding
+from lean_build import HERE, build_imports
+from test_source import check_model_change
+
+ROOT = HERE.parents[1]
+SRC = ROOT / "crv-rust/crates/crv-core/src"
+WORK = ROOT / ".tmp/lean-verus"
+INDEX = HERE / "index/Cargo.toml"
+ENTRIES = [
+    "Frontend", "RqcExtras", "Representation", "Interval", "Horizon",
+    "Numeric", "LiaArithmetic", "LiaHellyContracts", "LiaSamples", "LiaProofs",
+    "LiaPhillyProofs", "LiaStructure", "Finite", "FiniteFallback",
+    "LraStructure", "LraSubstitution", "LraViews", "LraCandidates", "LraSeparation",
+    "LraAffine", "LraRuntime", "LraCollapseIndices", "LraTemplates", "LraVirtual",
+    "Trace", "TraceWindows", "TraceMembership", "Plans",
+]
+REPORT = HERE / "COVERAGE.md"
+
+
+def category(d):
+    if not d["verus"]:
+        return "Rust"
+    if d["external"]:
+        return "external"
+    if d["uninterp"]:
+        return "uninterp"
+    return d["kind"]
+
+
+def require_complete(inventory, records):
+    missing = [k for k, d in inventory.items()
+               if category(d) in ("spec", "proof", "exec") and k not in records]
+    if missing:
+        raise binding.BindingError("missing Lean generator for " + ", ".join(sorted(missing)))
+
+
+def source_group(source):
+    if source.startswith("LeanVerus."):
+        return "工具内的 Lean 模型或定理"
+    if source.startswith(("CRV.", "RV.", "CrvBlock", "_private.CrvBlock")):
+        return "原工程声明"
+    return "Lean 库声明"
+
+
+def report(modules, inventory, records):
+    groups = ["spec", "exec", "proof", "external", "uninterp", "Rust"]
+    rows = [
+        "# crv-core 规格编译覆盖清单",
+        "",
+        "由 `./tools/lean-verus/run.sh write` 生成。各列为生成数 / 声明数。"
+        "统计普通与受限公开的顶层函数及固有方法，包括 `verus!` 块。"
+        "未展开其他宏，不计私有函数、测试及隐式可见的 trait 实现。",
+        "",
+        "前三列只计有定义且非外部的 Verus 声明。exec 和 proof 生成签名与合约，保留原函数体。"
+        "external 为信任边界，生成签名不会证明其实现。uninterp 为无解释规格。"
+        "Rust 列为 Verus 块外的函数。覆盖率不表示翻译已经证明保持语义。",
+        "",
+        "| 模块 | " + " | ".join(groups) + " |",
+        "|---|" + "---:|" * len(groups),
+    ]
+    for mod in [*modules, None]:
+        subset = [(k, category(d)) for k, d in inventory.items() if not mod or d["module"] == mod]
+        counts = Counter(c for _, c in subset)
+        covered = Counter(c for k, c in subset if k in records)
+        cells = [f"{covered[c]}/{counts[c]}" if counts[c] else "—" for c in groups]
+        rows.append(f"| {mod or '**总计**'} | " + " | ".join(cells) + " |")
+    rows.extend(["", "## 直接来源", "",
+                 "按生成器登记的主声明分组。原工程声明也可能使用专用翻译规则，"
+                 "模型可能另有定理连接原工程。此表不统计已证明语义等价的数量。", "",
+                 "| 来源 | spec | exec | proof | external |", "|---|---:|---:|---:|---:|"])
+    counts = Counter((source_group(row["source"]), category(inventory[k]))
+                     for k, row in records.items())
+    for origin in sorted({s for s, _ in counts}):
+        rows.append(f"| {origin} | " + " | ".join(str(counts[origin, c]) for c in groups[:4]) + " |")
+    rows.extend(["", "## 已生成的声明", "",
+                 "全量未覆盖项见运行后生成的 `.tmp/lean-verus/inventory.jsonl`。", "",
+                 "| Rust 声明 | 类别 | Lean 来源 | 编译入口 |", "|---|---|---|---|"])
+    for k, row in sorted(records.items()):
+        emitter = row["emitter"]
+        rows.append(f"| `{k}` | {category(inventory[k])} | `{row['source']}` | [{emitter}]({emitter}) |")
+    return ("\n".join(rows) + "\n").encode()
+
+
+def compile_entry(path):
+    run = subprocess.run(["lean", path.name], cwd=HERE, stdout=subprocess.PIPE, text=True)
+    if run.returncode:
+        print(run.stdout, file=sys.stderr)
+        raise binding.BindingError(f"{path.name} failed")
+    if path.name == "Audit.lean":
+        if run.stdout.strip():
+            raise binding.BindingError(run.stdout)
+        return []
+    return [dict(row, emitter=path.name) for row in binding.read_output(run.stdout, path.name)]
+
+
+def generate():
+    entries = [HERE / f"{name}.lean" for name in [*ENTRIES, "Audit"]]
+    build_imports(entries, WORK / "imports")
+    records = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for path, part in zip(entries, pool.map(compile_entry, entries)):
+            if part:
+                print(f"{path.name}: {len(part)} declarations", file=sys.stderr)
+                records.extend(part)
+    return binding.unique(records)
+
+
+def save_inventory(inventory, records):
+    entries = []
+    for k, d in sorted(inventory.items()):
+        entries.append(json.dumps(dict(symbol=k, category=category(d), mode=d["kind"],
+                                       restricted=d["restricted"], signature=d["sig_tokens"],
+                                       source=records.get(k, {}).get("source"),
+                                       emitter=records.get(k, {}).get("emitter")),
+                                  ensure_ascii=False))
+    (WORK / "inventory.jsonl").write_text("\n".join(entries) + "\n")
+
+
+def save_interfaces(records):
+    folder = WORK / "interfaces"
+    folder.mkdir(exist_ok=True)
+    views = binding.interfaces(records)
+    for old in folder.glob("*.rs.in"):
+        if old.name not in views:
+            old.unlink()
+    for filename, code in views.items():
+        (folder / filename).write_text(code)
+
+
+def update(changes, write):
+    if not changes:
+        return
+    for path, (old, _) in changes.items():
+        if (path.read_bytes() if path.exists() else b"") != old:
+            raise binding.BindingError(f"{path}: changed during generation")
+    for path, (old, new) in changes.items():
+        name = str(path.relative_to(ROOT))
+        if write:
+            path.write_bytes(new)
+            print(f"updated {name}")
+        else:
+            sys.stdout.writelines(difflib.unified_diff(
+                old.decode().splitlines(True), new.decode().splitlines(True),
+                fromfile=name, tofile=f"generated/{name}"))
+    if not write:
+        raise binding.BindingError("generated output drifted; inspect the diff before using 'write'")
+
+
+def build_index():
+    # Respect the actual Cargo artifact location, including configured target triples.
+    output = subprocess.check_output([
+        "cargo", "build", "--locked", "--manifest-path", INDEX,
+        "--target-dir", WORK / "target", "--message-format=json-render-diagnostics",
+    ], text=True)
+    executables = [item["executable"] for item in map(json.loads, output.splitlines())
+                   if item["reason"] == "compiler-artifact" and item["target"]["name"] == "lean-verus-index"
+                   and item.get("executable")]
+    if len(executables) != 1:
+        raise binding.BindingError("Cargo did not return exactly one lean-verus-index executable")
+    return Path(executables[0])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["check", "write", "interfaces", "test", "verify"],
+                        nargs="?", default="check")
+    args = parser.parse_args()
+    records = generate()
+    save_interfaces(records)
+    print(f"{len(records)} generated; preview in {WORK / 'interfaces'}")
+    if args.action == "interfaces":
+        return
+    binary = build_index()
+    with tempfile.TemporaryDirectory(dir=WORK) as stage:
+        changes, inventory = binding.plan(binary, SRC, Path(stage), records)
+    save_inventory(inventory, records)
+    content = report(sorted(p.stem for p in SRC.rglob("*.rs")), inventory, records)
+    old = REPORT.read_bytes() if REPORT.exists() else b""
+    if old != content:
+        changes[REPORT] = old, content
+    print(f"{len(inventory)} declarations indexed")
+    update(changes, args.action == "write")
+    if args.action in ("test", "verify"):
+        require_complete(inventory, records)
+        check_model_change(records, WORK)
+        subprocess.run(["cargo", "test", "--locked", "--manifest-path", INDEX], check=True)
+        subprocess.run([sys.executable, "-B", HERE / "test_binding.py"], check=True)
+    if args.action == "verify":
+        subprocess.run(["bash", HERE / "verify.sh"], check=True)
+
+
+if __name__ == "__main__":
+    try:
+        with (WORK / "compiler.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            main()
+    except (binding.BindingError, OSError, subprocess.CalledProcessError) as err:
+        sys.exit(f"lean-verus: {err}")

@@ -44,11 +44,15 @@ pub open spec fn neg_sign_spec(s: Sign3) -> Sign3 {
 
 pub open spec fn mul_sign_spec(a: Sign3, b: Sign3) -> Sign3 {
     match (a, b) {
-        (Sign3::Zero, _) => Sign3::Zero,
-        (_, Sign3::Zero) => Sign3::Zero,
-        (Sign3::Pos, s) => s,
-        (s, Sign3::Pos) => s,
         (Sign3::Neg, Sign3::Neg) => Sign3::Pos,
+        (Sign3::Neg, Sign3::Zero) => Sign3::Zero,
+        (Sign3::Neg, Sign3::Pos) => Sign3::Neg,
+        (Sign3::Zero, Sign3::Neg) => Sign3::Zero,
+        (Sign3::Zero, Sign3::Zero) => Sign3::Zero,
+        (Sign3::Zero, Sign3::Pos) => Sign3::Zero,
+        (Sign3::Pos, Sign3::Neg) => Sign3::Neg,
+        (Sign3::Pos, Sign3::Zero) => Sign3::Zero,
+        (Sign3::Pos, Sign3::Pos) => Sign3::Pos,
     }
 }
 
@@ -64,32 +68,38 @@ pub open spec fn pow_sign_spec(s: Sign3, n: nat) -> Sign3
 
 pub open spec fn cmp_holds_sign_spec(op: CmpOp, s: Sign3) -> bool {
     match (op, s) {
+        (CmpOp::Eq, Sign3::Neg) => false,
         (CmpOp::Eq, Sign3::Zero) => true,
-        (CmpOp::Eq, _) => false,
+        (CmpOp::Eq, Sign3::Pos) => false,
+        (CmpOp::Ne, Sign3::Neg) => true,
         (CmpOp::Ne, Sign3::Zero) => false,
-        (CmpOp::Ne, _) => true,
+        (CmpOp::Ne, Sign3::Pos) => true,
         (CmpOp::Lt, Sign3::Neg) => true,
-        (CmpOp::Lt, _) => false,
+        (CmpOp::Lt, Sign3::Zero) => false,
+        (CmpOp::Lt, Sign3::Pos) => false,
+        (CmpOp::Le, Sign3::Neg) => true,
+        (CmpOp::Le, Sign3::Zero) => true,
         (CmpOp::Le, Sign3::Pos) => false,
-        (CmpOp::Le, _) => true,
+        (CmpOp::Gt, Sign3::Neg) => false,
+        (CmpOp::Gt, Sign3::Zero) => false,
         (CmpOp::Gt, Sign3::Pos) => true,
-        (CmpOp::Gt, _) => false,
         (CmpOp::Ge, Sign3::Neg) => false,
-        (CmpOp::Ge, _) => true,
+        (CmpOp::Ge, Sign3::Zero) => true,
+        (CmpOp::Ge, Sign3::Pos) => true,
     }
 }
 
 pub open spec fn hormander_interval_split_spec(left: Sign3, right: Sign3) -> (bool, Sign3) {
     match (left, right) {
+        (Sign3::Neg, Sign3::Neg) => (false, Sign3::Neg),
+        (Sign3::Neg, Sign3::Zero) => (false, Sign3::Neg),
         (Sign3::Neg, Sign3::Pos) => (true, Sign3::Neg),
+        (Sign3::Zero, Sign3::Neg) => (false, Sign3::Neg),
+        (Sign3::Zero, Sign3::Zero) => (false, Sign3::Zero),
+        (Sign3::Zero, Sign3::Pos) => (false, Sign3::Pos),
         (Sign3::Pos, Sign3::Neg) => (true, Sign3::Pos),
-        _ => (
-            false,
-            match left {
-                Sign3::Zero => right,
-                _ => left,
-            },
-        ),
+        (Sign3::Pos, Sign3::Zero) => (false, Sign3::Pos),
+        (Sign3::Pos, Sign3::Pos) => (false, Sign3::Pos),
     }
 }
 
@@ -99,9 +109,9 @@ pub proof fn lemma_pow_sign_parity(s: Sign3, n: nat)
             Sign3::Pos
         } else {
             match s {
-                Sign3::Pos => Sign3::Pos,
+                Sign3::Neg => if (n % 2) == 0 { Sign3::Pos } else { Sign3::Neg },
                 Sign3::Zero => Sign3::Zero,
-                Sign3::Neg => if n % 2 == 0 { Sign3::Pos } else { Sign3::Neg },
+                Sign3::Pos => Sign3::Pos,
             }
         }),
     decreases n,
@@ -188,13 +198,9 @@ pub proof fn lemma_cmp_holds_sign_iff(op: CmpOp, a: (int, int))
 
 pub proof fn lemma_hormander_interval_split_sound(left: Sign3, right: Sign3)
     ensures
-        hormander_interval_split_spec(left, right).0 <==> (
-            (left == Sign3::Neg && right == Sign3::Pos)
-                || (left == Sign3::Pos && right == Sign3::Neg)
-        ),
-        hormander_interval_split_spec(left, right).0 ==> hormander_interval_split_spec(left, right).1 == left,
-        (!hormander_interval_split_spec(left, right).0 && left != Sign3::Zero && right != Sign3::Zero)
-            ==> (left == right && hormander_interval_split_spec(left, right).1 == left),
+        hormander_interval_split_spec(left, right).0 == ((left == Sign3::Neg && right == Sign3::Pos) || (left == Sign3::Pos && right == Sign3::Neg)),
+        (hormander_interval_split_spec(left, right).0 ==> hormander_interval_split_spec(left, right).1 == left),
+        ((hormander_interval_split_spec(left, right).0 == false && (left != Sign3::Zero && right != Sign3::Zero)) ==> (left == right && hormander_interval_split_spec(left, right).1 == left)),
 {
 }
 

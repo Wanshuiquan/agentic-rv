@@ -3,9 +3,9 @@
 //! Independent core logic, window-local semantics, and 3-tier RQC compiler
 //! for two-sided Extended MFOLTL.
 //!
-//! Contracts (`spec fn`, `requires`, `ensures`, `invariant`, `proof fn`) inside
-//! `verus! { ... }` blocks are extracted 1-to-1 from the Lean 4 formalization in
-//! `crv-lean/`.
+//! Run `./tools/lean-verus/run.sh check` at the repository root to check the
+//! Lean-derived contracts. The generated inventory in `tools/lean-verus/COVERAGE.md`
+//! identifies their sources. Other contracts and loop invariants are maintained by hand.
 
 #[macro_use]
 mod ast_macros;

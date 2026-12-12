@@ -129,6 +129,27 @@ impl LraPhillyCollapsedPlan {
         self.plan_spec().future_spec()
     }
 
+    pub fn body(&self) -> (res: &ExecutableQuery)
+        ensures
+            *res == self.body_spec(),
+    {
+        self.plan.body()
+    }
+
+    pub fn past(&self) -> (res: &ExactRat)
+        ensures
+            *res == self.past_spec(),
+    {
+        self.plan.past()
+    }
+
+    pub fn future(&self) -> (res: &ExactRat)
+        ensures
+            *res == self.future_spec(),
+    {
+        self.plan.future()
+    }
+
     pub closed spec fn sep_tp_spec(&self) -> bool {
         self.sep_tp
     }
@@ -142,25 +163,29 @@ impl LraPhillyCollapsedPlan {
     }
 
     pub fn plan(&self) -> (plan: &CTRAPlan)
-        ensures *plan == self.plan_spec(),
+        ensures
+            *plan == self.plan_spec(),
     {
         &self.plan
     }
 
     pub fn sep_tp(&self) -> (sep_tp: bool)
-        ensures sep_tp == self.sep_tp_spec(),
+        ensures
+            sep_tp == self.sep_tp_spec(),
     {
         self.sep_tp
     }
 
     pub fn requires_times_in_data_domain(&self) -> (required: bool)
-        ensures required == self.requires_times_in_data_domain_spec(),
+        ensures
+            required == self.requires_times_in_data_domain_spec(),
     {
         self.requires_times_in_data_domain
     }
 
     pub fn min_env_len(&self) -> (len: usize)
-        ensures len == self.min_env_len_spec(),
+        ensures
+            len == self.min_env_len_spec(),
     {
         self.min_env_len
     }
@@ -169,13 +194,24 @@ impl LraPhillyCollapsedPlan {
 // CRV.lraVSubstNegInfAtom / CRV.lraUnit_subst_eval.
 pub open spec fn lra_virtual_neg_inf_cmp(op: CmpOp) -> bool {
     match op {
-        CmpOp::Lt | CmpOp::Le | CmpOp::Ne => true,
-        CmpOp::Eq | CmpOp::Gt | CmpOp::Ge => false,
+        CmpOp::Eq => false,
+        CmpOp::Ne => true,
+        CmpOp::Lt => true,
+        CmpOp::Le => true,
+        CmpOp::Gt => false,
+        CmpOp::Ge => false,
     }
 }
 
 pub open spec fn lra_virtual_exact_cmp(op: CmpOp, t_star: (int, int), t: (int, int)) -> bool {
-    op.eval_rat_spec(t_star, t)
+    match op {
+        CmpOp::Eq => rat_eq(t_star, t),
+        CmpOp::Ne => !rat_eq(t_star, t),
+        CmpOp::Lt => rat_lt(t_star, t),
+        CmpOp::Le => rat_le(t_star, t),
+        CmpOp::Gt => rat_lt(t, t_star),
+        CmpOp::Ge => rat_le(t, t_star),
+    }
 }
 
 // CRV.lraVSubstAfterAtom: a point immediately to the right of t_star.
@@ -183,8 +219,10 @@ pub open spec fn lra_virtual_after_cmp(op: CmpOp, t_star: (int, int), t: (int, i
     match op {
         CmpOp::Eq => false,
         CmpOp::Ne => true,
-        CmpOp::Lt | CmpOp::Le => rat_lt(t_star, t),
-        CmpOp::Gt | CmpOp::Ge => rat_le(t, t_star),
+        CmpOp::Lt => rat_lt(t_star, t),
+        CmpOp::Le => rat_lt(t_star, t),
+        CmpOp::Gt => rat_le(t, t_star),
+        CmpOp::Ge => rat_le(t, t_star),
     }
 }
 
@@ -218,8 +256,12 @@ pub fn eval_after_cmp(op: CmpOp, t_star: &ExactRat, t: &ExactRat) -> (result: bo
 
 /// Unit-atom case of CRV.eval_substLraVirtualPt_negInf.
 pub proof fn lemma_lra_virtual_neg_inf_sound(op: CmpOp, z: (int, int), t: (int, int))
-    requires rat_wf(z), rat_wf(t), rat_lt(z, t),
-    ensures lra_virtual_neg_inf_cmp(op) == op.eval_rat_spec(z, t),
+    requires
+        rat_wf(z),
+        rat_wf(t),
+        rat_lt(z, t),
+    ensures
+        lra_virtual_neg_inf_cmp(op) == op.eval_rat_spec(z, t),
 {
 }
 
@@ -227,8 +269,13 @@ pub proof fn lemma_lra_virtual_neg_inf_sound(op: CmpOp, z: (int, int), t: (int, 
 pub proof fn lemma_lra_virtual_exact_sound(
     op: CmpOp, t_star: (int, int), t: (int, int), z: (int, int),
 )
-    requires rat_wf(t_star), rat_wf(t), rat_wf(z), rat_eq(z, t_star),
-    ensures lra_virtual_exact_cmp(op, t_star, t) == op.eval_rat_spec(z, t),
+    requires
+        rat_wf(t_star),
+        rat_wf(t),
+        rat_wf(z),
+        rat_eq(z, t_star),
+    ensures
+        lra_virtual_exact_cmp(op, t_star, t) == op.eval_rat_spec(z, t),
 {
     assert(rat_le(z, t) == rat_le(t_star, t)) by (nonlinear_arith)
         requires z.1 > 0, t_star.1 > 0, z.0 * t_star.1 == t_star.0 * z.1;
@@ -241,10 +288,13 @@ pub proof fn lemma_lra_virtual_after_sound(
     op: CmpOp, t_star: (int, int), t: (int, int), z: (int, int),
 )
     requires
-        rat_wf(t_star), rat_wf(t), rat_wf(z),
+        rat_wf(t_star),
+        rat_wf(t),
+        rat_wf(z),
         rat_lt(t_star, z),
-        rat_lt(t_star, t) ==> rat_lt(z, t),
-    ensures lra_virtual_after_cmp(op, t_star, t) == op.eval_rat_spec(z, t),
+        (rat_lt(t_star, t) ==> rat_lt(z, t)),
+    ensures
+        lra_virtual_after_cmp(op, t_star, t) == op.eval_rat_spec(z, t),
 {
     if !rat_lt(t_star, t) {
         ExactRat::lemma_rat_le_lt_trans(t, t_star, z);
@@ -253,22 +303,22 @@ pub proof fn lemma_lra_virtual_after_sound(
 
 /// CRV.LraTimesInDataDomain. A timepoint is the global event index.
 pub open spec fn lra_times_in_data_domain_spec(trace: IndexedTrace) -> bool {
-    forall|i: int| 0 <= i < trace.ts_spec().len() ==>
-        #[trigger] trace_active_domain_contains(trace, (trace.base_idx_spec() as int + i, 1))
+    forall|i: int| 0 <= i < trace.ts_spec().len()
+        ==> #[trigger] trace_active_domain_contains(trace, (trace.base_idx_spec() as int + i, 1))
 }
 
 /// CRV.LraEventTimesInSnapshot. The timepoint must occur in its own snapshot.
 pub open spec fn lra_event_times_in_snapshot_spec(trace: IndexedTrace) -> bool {
     &&& trace.snapshots_spec().len() == trace.ts_spec().len()
-    &&& forall|i: int| 0 <= i < trace.ts_spec().len() ==>
-        #[trigger] snapshot_contains_rat(
-            trace.snapshots_spec()[i], (trace.base_idx_spec() as int + i, 1),
-        )
+    &&& forall|i: int| 0 <= i < trace.ts_spec().len()
+        ==> #[trigger] snapshot_contains_rat(trace.snapshots_spec()[i], (trace.base_idx_spec() as int + i, 1))
 }
 
 pub proof fn lemma_event_times_in_snapshot_implies_times_in_data_domain(trace: IndexedTrace)
-    requires lra_event_times_in_snapshot_spec(trace),
-    ensures lra_times_in_data_domain_spec(trace),
+    requires
+        lra_event_times_in_snapshot_spec(trace),
+    ensures
+        lra_times_in_data_domain_spec(trace),
 {
     assert forall|i: int| 0 <= i < trace.ts_spec().len() implies
         #[trigger] trace_active_domain_contains(trace, (trace.base_idx_spec() as int + i, 1))
@@ -287,7 +337,9 @@ pub proof fn lemma_event_times_in_snapshot_slice(
 )
     requires
         lra_event_times_in_snapshot_spec(trace),
-        0 <= lo <= hi_excl <= trace.ts_spec().len(),
+        0 <= lo,
+        lo <= hi_excl,
+        hi_excl <= trace.ts_spec().len(),
         slice.ts_spec().len() == hi_excl - lo,
         slice.snapshots_spec() =~= trace.snapshots_spec().subrange(lo, hi_excl),
         slice.base_idx_spec() as int == trace.base_idx_spec() as int + lo,
@@ -310,18 +362,6 @@ pub proof fn lemma_event_times_in_snapshot_slice(
 } // verus!
 
 impl LraPhillyCollapsedPlan {
-    pub fn body(&self) -> &ExecutableQuery {
-        self.plan.body()
-    }
-
-    pub fn past(&self) -> &ExactRat {
-        self.plan.past()
-    }
-
-    pub fn future(&self) -> &ExactRat {
-        self.plan.future()
-    }
-
     pub fn is_wf(&self) -> bool {
         self.plan.is_wf()
             && self.requires_times_in_data_domain == self.sep_tp
@@ -383,10 +423,20 @@ pub open spec fn lra_formula_no_ex_r(f: LraFormula) -> bool
     decreases f,
 {
     match f {
-        LraFormula::Unary(LraUnary::ExR, _) => false,
-        LraFormula::Unary(_, p) => lra_formula_no_ex_r(*p),
-        LraFormula::Binary(_, p, q) => lra_formula_no_ex_r(*p) && lra_formula_no_ex_r(*q),
-        _ => true,
+        LraFormula::Atom(_, _, _)
+            | LraFormula::Rel(_, _)
+            | LraFormula::Tp(_) => true,
+        LraFormula::Unary(LraUnary::Neg, p)
+            | LraFormula::Unary(LraUnary::Prev(_), p)
+            | LraFormula::Unary(LraUnary::Once(_), p)
+            | LraFormula::Unary(LraUnary::Next(_), p)
+            | LraFormula::Unary(LraUnary::Eventually(_), p)
+            | LraFormula::Unary(LraUnary::ExAdom, p) => lra_formula_no_ex_r(*p),
+        LraFormula::Binary(LraBinary::Conj, p, q)
+            | LraFormula::Binary(LraBinary::Disj, p, q)
+            | LraFormula::Binary(LraBinary::Since(_), p, q)
+            | LraFormula::Binary(LraBinary::Until(_), p, q) => lra_formula_no_ex_r(*p) && lra_formula_no_ex_r(*q),
+        LraFormula::Unary(LraUnary::ExR, p) => false,
     }
 }
 
@@ -401,16 +451,25 @@ pub open spec fn lra_poly_constant(p: LraPoly) -> Option<real>
 {
     match p {
         LraPoly::Const(r) => Some(r),
-        LraPoly::MalformedConst | LraPoly::Var(_) => None,
-        LraPoly::Add(l, r) | LraPoly::Sub(l, r) | LraPoly::Mul(l, r) => {
-            match (lra_poly_constant(*l), lra_poly_constant(*r)) {
-                (Some(a), Some(b)) => Some(match p {
-                    LraPoly::Add(_, _) => a + b,
-                    LraPoly::Sub(_, _) => a - b,
-                    _ => a * b,
-                }),
-                _ => None,
-            }
+        LraPoly::Var(_)
+            | LraPoly::MalformedConst => None,
+        LraPoly::Add(l, r) => match (lra_poly_constant(*l), lra_poly_constant(*r)) {
+            (None, None) => None,
+            (None, Some(_)) => None,
+            (Some(_), None) => None,
+            (Some(x), Some(y)) => Some((x + y)),
+        },
+        LraPoly::Sub(l, r) => match (lra_poly_constant(*l), lra_poly_constant(*r)) {
+            (None, None) => None,
+            (None, Some(_)) => None,
+            (Some(_), None) => None,
+            (Some(x), Some(y)) => Some((x - y)),
+        },
+        LraPoly::Mul(l, r) => match (lra_poly_constant(*l), lra_poly_constant(*r)) {
+            (None, None) => None,
+            (None, Some(_)) => None,
+            (Some(_), None) => None,
+            (Some(x), Some(y)) => Some((x * y)),
         },
     }
 }
@@ -421,38 +480,42 @@ pub open spec fn lra_extract_linear_poly(p: LraPoly, target: int) -> Option<(rea
 {
     match p {
         LraPoly::Const(_) => Some((0 as real, p)),
-        LraPoly::MalformedConst => None,
         LraPoly::Var(v) => if v == target {
             Some((1 as real, LraPoly::Const(0 as real)))
         } else {
             Some((0 as real, p))
         },
-        LraPoly::Add(l, r) | LraPoly::Sub(l, r) | LraPoly::Mul(l, r) => {
-            match (lra_extract_linear_poly(*l, target), lra_extract_linear_poly(*r, target)) {
-                (Some((a, lhs)), Some((b, rhs))) => match p {
-                    LraPoly::Add(_, _) => Some((a + b, LraPoly::Add(Box::new(lhs), Box::new(rhs)))),
-                    LraPoly::Sub(_, _) => Some((a - b, LraPoly::Sub(Box::new(lhs), Box::new(rhs)))),
-                    _ => if a == 0 as real && b == 0 as real {
-                        Some((0 as real, LraPoly::Mul(Box::new(lhs), Box::new(rhs))))
-                    } else if a == 0 as real {
-                        match lra_poly_constant(lhs) {
-                            Some(q) => Some((q * b,
-                                LraPoly::Mul(Box::new(LraPoly::Const(q)), Box::new(rhs)))),
-                            None => None,
-                        }
-                    } else if b == 0 as real {
-                        match lra_poly_constant(rhs) {
-                            Some(q) => Some((a * q,
-                                LraPoly::Mul(Box::new(lhs), Box::new(LraPoly::Const(q))))),
-                            None => None,
-                        }
-                    } else {
-                        None
-                    },
-                },
-                _ => None,
-            }
+        LraPoly::Add(l, r) => match (lra_extract_linear_poly(*l, target), lra_extract_linear_poly(*r, target)) {
+            (Some((a, lhs)), Some((b, rhs))) => Some((a + b, LraPoly::Add(Box::new(lhs), Box::new(rhs)))),
+            _ => None,
         },
+        LraPoly::Sub(l, r) => match (lra_extract_linear_poly(*l, target), lra_extract_linear_poly(*r, target)) {
+            (Some((a, lhs)), Some((b, rhs))) => Some((a - b, LraPoly::Sub(Box::new(lhs), Box::new(rhs)))),
+            _ => None,
+        },
+        LraPoly::Mul(l, r) => match (lra_extract_linear_poly(*l, target), lra_extract_linear_poly(*r, target)) {
+            (Some((a, lhs)), Some((b, rhs))) => if a == 0 as real {
+                if b == 0 as real {
+                    Some((0 as real, LraPoly::Mul(Box::new(lhs), Box::new(rhs))))
+                } else {
+                    match lra_poly_constant(lhs) {
+                        Some(q) => Some((q * b, LraPoly::Mul(Box::new(LraPoly::Const(q)), Box::new(rhs)))),
+                        None => None,
+                    }
+                }
+            } else {
+                if b == 0 as real {
+                    match lra_poly_constant(rhs) {
+                        Some(q) => Some((a * q, LraPoly::Mul(Box::new(lhs), Box::new(LraPoly::Const(q))))),
+                        None => None,
+                    }
+                } else {
+                    None
+                }
+            },
+            _ => None,
+        },
+        LraPoly::MalformedConst => None,
     }
 }
 
@@ -466,18 +529,22 @@ pub open spec fn lra_extract_linear_atom(
     op: CmpOp, lhs: LraPoly, rhs: LraPoly, target: int,
 ) -> Option<LraLinearAtom> {
     match (lra_extract_linear_poly(lhs, target), lra_extract_linear_poly(rhs, target)) {
-        (Some((l, a)), Some((r, b))) => {
-            let k = l - r;
+        (Some((a, lhs)), Some((b, rhs))) => {
+            let k = a - b;
             if k == 0 as real {
-                Some(LraLinearAtom::Free(op, a, b))
+                Some(LraLinearAtom::Free(op, lhs, rhs))
             } else {
-                Some(LraLinearAtom::Unit(
-                    if k > 0 as real { op } else { op.rev_spec() },
-                    LraPoly::Mul(
-                        Box::new(LraPoly::Const((1 as real) / k)),
-                        Box::new(LraPoly::Sub(Box::new(b), Box::new(a))),
-                    ),
-                ))
+                {
+                    let value_6 = if k > 0 as real {
+                        op
+                    } else {
+                        op.rev_spec()
+                    };
+                    {
+                        let value_7 = LraPoly::Mul(Box::new(LraPoly::Const((1 as real) / k)), Box::new(LraPoly::Sub(Box::new(rhs), Box::new(lhs))));
+                        Some(LraLinearAtom::Unit(value_6, value_7))
+                    }
+                }
             }
         },
         _ => None,
@@ -493,12 +560,19 @@ pub open spec fn lra_formula_linear_at(f: LraFormula, target: int) -> bool
 {
     match f {
         LraFormula::Atom(op, l, r) => lra_extract_linear_atom(op, l, r, target).is_some(),
-        LraFormula::Unary(LraUnary::ExR, p) =>
-            lra_formula_linear_at(*p, lra_lift_target(target)) && lra_formula_linear_at(*p, 0),
+        LraFormula::Rel(_, _) => true,
+        LraFormula::Tp(_) => true,
+        LraFormula::Unary(LraUnary::Neg, p) => lra_formula_linear_at(*p, target),
+        LraFormula::Unary(LraUnary::Prev(_), p) => lra_formula_linear_at(*p, target),
+        LraFormula::Unary(LraUnary::Once(_), p) => lra_formula_linear_at(*p, target),
+        LraFormula::Unary(LraUnary::Next(_), p) => lra_formula_linear_at(*p, target),
+        LraFormula::Unary(LraUnary::Eventually(_), p) => lra_formula_linear_at(*p, target),
+        LraFormula::Binary(LraBinary::Conj, p, q) => lra_formula_linear_at(*p, target) && lra_formula_linear_at(*q, target),
+        LraFormula::Binary(LraBinary::Disj, p, q) => lra_formula_linear_at(*p, target) && lra_formula_linear_at(*q, target),
+        LraFormula::Binary(LraBinary::Since(_), p, q) => lra_formula_linear_at(*p, target) && lra_formula_linear_at(*q, target),
+        LraFormula::Binary(LraBinary::Until(_), p, q) => lra_formula_linear_at(*p, target) && lra_formula_linear_at(*q, target),
         LraFormula::Unary(LraUnary::ExAdom, p) => lra_formula_linear_at(*p, lra_lift_target(target)),
-        LraFormula::Unary(_, p) => lra_formula_linear_at(*p, target),
-        LraFormula::Binary(_, p, q) => lra_formula_linear_at(*p, target) && lra_formula_linear_at(*q, target),
-        _ => true,
+        LraFormula::Unary(LraUnary::ExR, p) => lra_formula_linear_at(*p, lra_lift_target(target)) && lra_formula_linear_at(*p, 0),
     }
 }
 
@@ -511,15 +585,20 @@ pub open spec fn lra_no_bound_real_tp(f: LraFormula, is_real: spec_fn(int) -> bo
     decreases f,
 {
     match f {
+        LraFormula::Atom(_, _, _)
+            | LraFormula::Rel(_, _) => true,
         LraFormula::Tp(v) => !is_real(v),
-        LraFormula::Unary(LraUnary::ExR, p) =>
-            lra_no_bound_real_tp(*p, |v: int| v == 0 || (v > 0 && is_real(v - 1))),
-        LraFormula::Unary(LraUnary::ExAdom, p) =>
-            lra_no_bound_real_tp(*p, |v: int| v > 0 && is_real(v - 1)),
-        LraFormula::Unary(_, p) => lra_no_bound_real_tp(*p, is_real),
-        LraFormula::Binary(_, p, q) =>
-            lra_no_bound_real_tp(*p, is_real) && lra_no_bound_real_tp(*q, is_real),
-        _ => true,
+        LraFormula::Unary(LraUnary::Neg, p)
+            | LraFormula::Unary(LraUnary::Prev(_), p)
+            | LraFormula::Unary(LraUnary::Once(_), p)
+            | LraFormula::Unary(LraUnary::Next(_), p)
+            | LraFormula::Unary(LraUnary::Eventually(_), p) => lra_no_bound_real_tp(*p, is_real),
+        LraFormula::Binary(LraBinary::Conj, p, q)
+            | LraFormula::Binary(LraBinary::Disj, p, q)
+            | LraFormula::Binary(LraBinary::Since(_), p, q)
+            | LraFormula::Binary(LraBinary::Until(_), p, q) => lra_no_bound_real_tp(*p, is_real) && lra_no_bound_real_tp(*q, is_real),
+        LraFormula::Unary(LraUnary::ExAdom, p) => lra_no_bound_real_tp(*p, |v: int| v > 0 && is_real(v - 1)),
+        LraFormula::Unary(LraUnary::ExR, p) => lra_no_bound_real_tp(*p, |v: int| v == 0 || (v > 0 && is_real(v - 1))),
     }
 }
 
@@ -532,10 +611,12 @@ pub open spec fn lra_poly_wf(p: LraPoly) -> bool
     decreases p,
 {
     match p {
+        LraPoly::Var(_) => true,
         LraPoly::MalformedConst => false,
-        LraPoly::Add(l, r) | LraPoly::Sub(l, r) | LraPoly::Mul(l, r) =>
-            lra_poly_wf(*l) && lra_poly_wf(*r),
-        _ => true,
+        LraPoly::Const(_) => true,
+        LraPoly::Add(l, r) => lra_poly_wf(*l) && lra_poly_wf(*r),
+        LraPoly::Sub(l, r) => lra_poly_wf(*l) && lra_poly_wf(*r),
+        LraPoly::Mul(l, r) => lra_poly_wf(*l) && lra_poly_wf(*r),
     }
 }
 
@@ -544,16 +625,19 @@ pub open spec fn lra_formula_wf(f: LraFormula) -> bool
 {
     match f {
         LraFormula::Atom(_, l, r) => lra_poly_wf(l) && lra_poly_wf(r),
-        LraFormula::Unary(op, p) => lra_formula_wf(*p) && match op {
-            LraUnary::Prev(i) | LraUnary::Once(i) | LraUnary::Next(i) | LraUnary::Eventually(i) =>
-                i.well_formed_spec(),
-            _ => true,
-        },
-        LraFormula::Binary(op, p, q) => lra_formula_wf(*p) && lra_formula_wf(*q) && match op {
-            LraBinary::Since(i) | LraBinary::Until(i) => i.well_formed_spec(),
-            _ => true,
-        },
-        _ => true,
+        LraFormula::Rel(_, _)
+            | LraFormula::Tp(_) => true,
+        LraFormula::Unary(LraUnary::Neg, p)
+            | LraFormula::Unary(LraUnary::ExR, p)
+            | LraFormula::Unary(LraUnary::ExAdom, p) => lra_formula_wf(*p),
+        LraFormula::Binary(LraBinary::Conj, p, q)
+            | LraFormula::Binary(LraBinary::Disj, p, q) => lra_formula_wf(*p) && lra_formula_wf(*q),
+        LraFormula::Unary(LraUnary::Prev(i), p)
+            | LraFormula::Unary(LraUnary::Once(i), p)
+            | LraFormula::Unary(LraUnary::Next(i), p)
+            | LraFormula::Unary(LraUnary::Eventually(i), p) => i.well_formed_spec() && lra_formula_wf(*p),
+        LraFormula::Binary(LraBinary::Since(i), p, q)
+            | LraFormula::Binary(LraBinary::Until(i), p, q) => i.well_formed_spec() && lra_formula_wf(*p) && lra_formula_wf(*q),
     }
 }
 
@@ -566,14 +650,20 @@ pub open spec fn lra_binds_where(f: LraFormula, target: int) -> bool
     decreases f,
 {
     match f {
+        LraFormula::Atom(_, _, _)
+            | LraFormula::Tp(_)
+            | LraFormula::Unary(LraUnary::Neg, _) => false,
         LraFormula::Rel(_, args) => args.contains(target),
-        LraFormula::Unary(LraUnary::Neg, _) => false,
-        LraFormula::Unary(LraUnary::ExR | LraUnary::ExAdom, p) => lra_binds_where(*p, target + 1),
-        LraFormula::Unary(_, p) => lra_binds_where(*p, target),
         LraFormula::Binary(LraBinary::Conj, p, q) => lra_binds_where(*p, target) || lra_binds_where(*q, target),
         LraFormula::Binary(LraBinary::Disj, p, q) => lra_binds_where(*p, target) && lra_binds_where(*q, target),
-        LraFormula::Binary(LraBinary::Since(_) | LraBinary::Until(_), _, q) => lra_binds_where(*q, target),
-        _ => false,
+        LraFormula::Unary(LraUnary::Prev(_), p)
+            | LraFormula::Unary(LraUnary::Once(_), p)
+            | LraFormula::Unary(LraUnary::Next(_), p)
+            | LraFormula::Unary(LraUnary::Eventually(_), p) => lra_binds_where(*p, target),
+        LraFormula::Binary(LraBinary::Since(_), _, q)
+            | LraFormula::Binary(LraBinary::Until(_), _, q) => lra_binds_where(*q, target),
+        LraFormula::Unary(LraUnary::ExR, p)
+            | LraFormula::Unary(LraUnary::ExAdom, p) => lra_binds_where(*p, lra_lift_target(target)),
     }
 }
 
@@ -581,11 +671,20 @@ pub open spec fn lra_formula_guarded_adom(f: LraFormula) -> bool
     decreases f,
 {
     match f {
-        LraFormula::Unary(LraUnary::ExAdom, p) =>
-            lra_formula_guarded_adom(*p) && lra_binds_where(*p, 0),
-        LraFormula::Unary(_, p) => lra_formula_guarded_adom(*p),
-        LraFormula::Binary(_, p, q) => lra_formula_guarded_adom(*p) && lra_formula_guarded_adom(*q),
-        _ => true,
+        LraFormula::Atom(_, _, _)
+            | LraFormula::Rel(_, _)
+            | LraFormula::Tp(_) => true,
+        LraFormula::Unary(LraUnary::Neg, p)
+            | LraFormula::Unary(LraUnary::ExR, p)
+            | LraFormula::Unary(LraUnary::Prev(_), p)
+            | LraFormula::Unary(LraUnary::Once(_), p)
+            | LraFormula::Unary(LraUnary::Next(_), p)
+            | LraFormula::Unary(LraUnary::Eventually(_), p) => lra_formula_guarded_adom(*p),
+        LraFormula::Unary(LraUnary::ExAdom, p) => lra_formula_guarded_adom(*p) && lra_binds_where(*p, 0),
+        LraFormula::Binary(LraBinary::Conj, p, q)
+            | LraFormula::Binary(LraBinary::Disj, p, q)
+            | LraFormula::Binary(LraBinary::Since(_), p, q)
+            | LraFormula::Binary(LraBinary::Until(_), p, q) => lra_formula_guarded_adom(*p) && lra_formula_guarded_adom(*q),
     }
 }
 
@@ -602,11 +701,21 @@ pub open spec fn lra_upper_span(i: Interval) -> Option<real> {
 }
 
 pub open spec fn lra_horizon_add(a: Option<real>, b: Option<real>) -> Option<real> {
-    match (a, b) { (Some(x), Some(y)) => Some(x + y), _ => None }
+    match (a, b) {
+        (None, None) => None,
+        (None, Some(_)) => None,
+        (Some(_), None) => None,
+        (Some(x), Some(y)) => Some((x + y)),
+    }
 }
 
 pub open spec fn lra_horizon_max(a: Option<real>, b: Option<real>) -> Option<real> {
-    match (a, b) { (Some(x), Some(y)) => Some(if x <= y { y } else { x }), _ => None }
+    match (a, b) {
+        (None, None) => None,
+        (None, Some(_)) => None,
+        (Some(_), None) => None,
+        (Some(x), Some(y)) => Some(if x <= y { y } else { x }),
+    }
 }
 
 /// CRV.horizon, computed on the source formula before collapse.
@@ -614,26 +723,41 @@ pub open spec fn lra_formula_horizon(f: LraFormula) -> (Option<real>, Option<rea
     decreases f,
 {
     match f {
-        LraFormula::Unary(op, p) => {
-            let (past, future) = lra_formula_horizon(*p);
-            match op {
-                LraUnary::Prev(i) | LraUnary::Once(i) => (lra_horizon_add(lra_upper_span(i), past), future),
-                LraUnary::Next(i) | LraUnary::Eventually(i) => (past, lra_horizon_add(lra_upper_span(i), future)),
-                _ => (past, future),
-            }
+        LraFormula::Atom(_, _, _)
+            | LraFormula::Rel(_, _)
+            | LraFormula::Tp(_) => (Some(0 as real), Some(0 as real)),
+        LraFormula::Unary(LraUnary::Neg, p)
+            | LraFormula::Unary(LraUnary::ExAdom, p)
+            | LraFormula::Unary(LraUnary::ExR, p) => {
+            let h_p = lra_formula_horizon(*p);
+            h_p
         },
-        LraFormula::Binary(op, p, q) => {
-            let (ap, af) = lra_formula_horizon(*p);
-            let (bp, bf) = lra_formula_horizon(*q);
-            let past = lra_horizon_max(ap, bp);
-            let future = lra_horizon_max(af, bf);
-            match op {
-                LraBinary::Since(i) => (lra_horizon_add(lra_upper_span(i), past), future),
-                LraBinary::Until(i) => (past, lra_horizon_add(lra_upper_span(i), future)),
-                _ => (past, future),
-            }
+        LraFormula::Binary(LraBinary::Conj, p, q)
+            | LraFormula::Binary(LraBinary::Disj, p, q) => {
+            let h_p = lra_formula_horizon(*p);
+            let h_q = lra_formula_horizon(*q);
+            (lra_horizon_max(h_p.0, h_q.0), lra_horizon_max(h_p.1, h_q.1))
         },
-        _ => (Some(0 as real), Some(0 as real)),
+        LraFormula::Unary(LraUnary::Prev(i), p)
+            | LraFormula::Unary(LraUnary::Once(i), p) => {
+            let h_p = lra_formula_horizon(*p);
+            (lra_horizon_add(lra_upper_span(i), h_p.0), h_p.1)
+        },
+        LraFormula::Binary(LraBinary::Since(i), p, q) => {
+            let h_p = lra_formula_horizon(*p);
+            let h_q = lra_formula_horizon(*q);
+            (lra_horizon_add(lra_upper_span(i), lra_horizon_max(h_p.0, h_q.0)), lra_horizon_max(h_p.1, h_q.1))
+        },
+        LraFormula::Unary(LraUnary::Next(i), p)
+            | LraFormula::Unary(LraUnary::Eventually(i), p) => {
+            let h_p = lra_formula_horizon(*p);
+            (h_p.0, lra_horizon_add(lra_upper_span(i), h_p.1))
+        },
+        LraFormula::Binary(LraBinary::Until(i), p, q) => {
+            let h_p = lra_formula_horizon(*p);
+            let h_q = lra_formula_horizon(*q);
+            (lra_horizon_max(h_p.0, h_q.0), lra_horizon_add(lra_upper_span(i), lra_horizon_max(h_p.1, h_q.1)))
+        },
     }
 }
 
@@ -644,9 +768,11 @@ pub open spec fn core_formula_bounded_horizon_spec(f: CoreFormula) -> bool {
 
 // CRV.lraCoreFalsum and CRV.lraCoreVerum.
 pub open spec fn lra_truth_formula(value: bool) -> LraFormula {
-    LraFormula::Atom(
-        CmpOp::Eq, LraPoly::Const(0 as real), LraPoly::Const(if value { 0 as real } else { 1 as real }),
-    )
+    if value {
+        LraFormula::Atom(CmpOp::Eq, LraPoly::Const(0 as real), LraPoly::Const(0 as real))
+    } else {
+        LraFormula::Atom(CmpOp::Eq, LraPoly::Const(0 as real), LraPoly::Const(1 as real))
+    }
 }
 
 pub open spec fn lra_ex_adom(p: LraFormula) -> LraFormula {
@@ -668,15 +794,17 @@ pub open spec fn lra_separate_rel(
 ) -> LraFormula
     decreases remaining,
 {
-    if remaining == 0 || remaining > args.len() {
+    if remaining == 0 {
         LraFormula::Rel(rel, args)
     } else {
         let i = remaining - 1;
-        if args[i] == target {
+        if i >= args.len() {
+            lra_separate_rel(rel, args, target, i as nat)
+        } else if args[i] == target {
             let lifted = Seq::new(args.len(), |j: int| if j == i { 0 } else { args[j] + 1 });
             lra_ex_adom(lra_conj(
                 lra_eq_vars(0, target + 1),
-                lra_separate_rel(rel, lifted, target + 1, i as nat),
+                lra_separate_rel(rel, lifted, lra_lift_target(target), i as nat),
             ))
         } else {
             lra_separate_rel(rel, args, target, i as nat)
@@ -689,25 +817,20 @@ pub open spec fn lra_separate_db(f: LraFormula, target: int, sep_tp: bool) -> Lr
     decreases f,
 {
     match f {
+        LraFormula::Atom(_, _, _) => f,
         LraFormula::Rel(rel, args) => lra_separate_rel(rel, args, target, args.len()),
-        LraFormula::Tp(v) => if sep_tp && v == target {
-            lra_ex_adom(lra_conj(lra_eq_vars(0, v + 1), LraFormula::Tp(0)))
-        } else {
-            f
-        },
-        LraFormula::Unary(op, p) => {
-            let lifted = match op {
-                LraUnary::ExR | LraUnary::ExAdom => target + 1,
-                _ => target,
-            };
-            LraFormula::Unary(op, Box::new(lra_separate_db(*p, lifted, sep_tp)))
-        },
-        LraFormula::Binary(op, p, q) => LraFormula::Binary(
-            op,
-            Box::new(lra_separate_db(*p, target, sep_tp)),
-            Box::new(lra_separate_db(*q, target, sep_tp)),
-        ),
-        LraFormula::Atom(..) => f,
+        LraFormula::Tp(v) => if sep_tp { if v == target { lra_ex_adom(lra_conj(lra_eq_vars(0, v + 1), LraFormula::Tp(0))) } else { f } } else { f },
+        LraFormula::Unary(LraUnary::Neg, p) => LraFormula::Unary(LraUnary::Neg, Box::new(lra_separate_db(*p, target, sep_tp))),
+        LraFormula::Binary(LraBinary::Conj, p, q) => lra_conj(lra_separate_db(*p, target, sep_tp), lra_separate_db(*q, target, sep_tp)),
+        LraFormula::Binary(LraBinary::Disj, p, q) => LraFormula::Binary(LraBinary::Disj, Box::new(lra_separate_db(*p, target, sep_tp)), Box::new(lra_separate_db(*q, target, sep_tp))),
+        LraFormula::Unary(LraUnary::Prev(i), p) => LraFormula::Unary(LraUnary::Prev(i), Box::new(lra_separate_db(*p, target, sep_tp))),
+        LraFormula::Unary(LraUnary::Once(i), p) => LraFormula::Unary(LraUnary::Once(i), Box::new(lra_separate_db(*p, target, sep_tp))),
+        LraFormula::Binary(LraBinary::Since(i), p, q) => LraFormula::Binary(LraBinary::Since(i), Box::new(lra_separate_db(*p, target, sep_tp)), Box::new(lra_separate_db(*q, target, sep_tp))),
+        LraFormula::Unary(LraUnary::Next(i), p) => LraFormula::Unary(LraUnary::Next(i), Box::new(lra_separate_db(*p, target, sep_tp))),
+        LraFormula::Unary(LraUnary::Eventually(i), p) => LraFormula::Unary(LraUnary::Eventually(i), Box::new(lra_separate_db(*p, target, sep_tp))),
+        LraFormula::Binary(LraBinary::Until(i), p, q) => LraFormula::Binary(LraBinary::Until(i), Box::new(lra_separate_db(*p, target, sep_tp)), Box::new(lra_separate_db(*q, target, sep_tp))),
+        LraFormula::Unary(LraUnary::ExAdom, p) => lra_ex_adom(lra_separate_db(*p, lra_lift_target(target), sep_tp)),
+        LraFormula::Unary(LraUnary::ExR, p) => LraFormula::Unary(LraUnary::ExR, Box::new(lra_separate_db(*p, lra_lift_target(target), sep_tp))),
     }
 }
 
@@ -715,10 +838,12 @@ pub open spec fn lra_poly_no_target(p: LraPoly, target: int) -> bool
     decreases p,
 {
     match p {
+        LraPoly::Const(_) => true,
         LraPoly::Var(v) => v != target,
-        LraPoly::Add(l, r) | LraPoly::Sub(l, r) | LraPoly::Mul(l, r) =>
-            lra_poly_no_target(*l, target) && lra_poly_no_target(*r, target),
-        _ => true,
+        LraPoly::Add(l, r) => lra_poly_no_target(*l, target) && lra_poly_no_target(*r, target),
+        LraPoly::Sub(l, r) => lra_poly_no_target(*l, target) && lra_poly_no_target(*r, target),
+        LraPoly::Mul(l, r) => lra_poly_no_target(*l, target) && lra_poly_no_target(*r, target),
+        LraPoly::MalformedConst => true,
     }
 }
 
@@ -727,16 +852,11 @@ pub open spec fn lra_rename_poly(p: LraPoly, rename: spec_fn(int) -> int) -> Lra
 {
     match p {
         LraPoly::Var(v) => LraPoly::Var(rename(v)),
-        LraPoly::Add(l, r) => LraPoly::Add(
-            Box::new(lra_rename_poly(*l, rename)), Box::new(lra_rename_poly(*r, rename)),
-        ),
-        LraPoly::Sub(l, r) => LraPoly::Sub(
-            Box::new(lra_rename_poly(*l, rename)), Box::new(lra_rename_poly(*r, rename)),
-        ),
-        LraPoly::Mul(l, r) => LraPoly::Mul(
-            Box::new(lra_rename_poly(*l, rename)), Box::new(lra_rename_poly(*r, rename)),
-        ),
-        _ => p,
+        LraPoly::Const(_) => p,
+        LraPoly::Add(l, r) => LraPoly::Add(Box::new(lra_rename_poly(*l, rename)), Box::new(lra_rename_poly(*r, rename))),
+        LraPoly::Sub(l, r) => LraPoly::Sub(Box::new(lra_rename_poly(*l, rename)), Box::new(lra_rename_poly(*r, rename))),
+        LraPoly::Mul(l, r) => LraPoly::Mul(Box::new(lra_rename_poly(*l, rename)), Box::new(lra_rename_poly(*r, rename))),
+        LraPoly::MalformedConst => p,
     }
 }
 
@@ -761,11 +881,19 @@ pub open spec fn lra_collect_templates(f: LraFormula, depth: nat) -> Seq<LraTemp
                 }],
             _ => Seq::empty(),
         },
-        LraFormula::Unary(LraUnary::ExR, _) => Seq::empty(),
+        LraFormula::Rel(_, _)
+            | LraFormula::Tp(_)
+            | LraFormula::Unary(LraUnary::ExR, _) => Seq::empty(),
+        LraFormula::Unary(LraUnary::Neg, p)
+            | LraFormula::Unary(LraUnary::Prev(_), p)
+            | LraFormula::Unary(LraUnary::Once(_), p)
+            | LraFormula::Unary(LraUnary::Next(_), p)
+            | LraFormula::Unary(LraUnary::Eventually(_), p) => lra_collect_templates(*p, depth),
+        LraFormula::Binary(LraBinary::Conj, p, q)
+            | LraFormula::Binary(LraBinary::Disj, p, q)
+            | LraFormula::Binary(LraBinary::Since(_), p, q)
+            | LraFormula::Binary(LraBinary::Until(_), p, q) => lra_collect_templates(*p, depth) + lra_collect_templates(*q, depth),
         LraFormula::Unary(LraUnary::ExAdom, p) => lra_collect_templates(*p, depth + 1),
-        LraFormula::Unary(_, p) => lra_collect_templates(*p, depth),
-        LraFormula::Binary(_, p, q) => lra_collect_templates(*p, depth) + lra_collect_templates(*q, depth),
-        _ => Seq::empty(),
     }
 }
 
@@ -780,9 +908,23 @@ pub open spec fn lra_subst_unit(
     op: CmpOp, point: LraVirtualPoint, bound: LraPoly, depth: int,
 ) -> LraFormula {
     match point {
-        LraVirtualPoint::NegInf => lra_truth_formula(lra_virtual_neg_inf_cmp(op)),
-        LraVirtualPoint::Exact(t_star) =>
-            LraFormula::Atom(op, lra_rename_poly(t_star, |v: int| v + depth), bound),
+        LraVirtualPoint::NegInf => {
+            match op {
+                CmpOp::Eq | CmpOp::Gt | CmpOp::Ge => lra_truth_formula(false),
+                CmpOp::Ne | CmpOp::Lt | CmpOp::Le => lra_truth_formula(true),
+            }
+        },
+        LraVirtualPoint::Exact(t_star) => {
+            let lifted = lra_rename_poly(t_star, |v: int| v + depth);
+            match op {
+                CmpOp::Eq => LraFormula::Atom(CmpOp::Eq, lifted, bound),
+                CmpOp::Ne => LraFormula::Atom(CmpOp::Ne, lifted, bound),
+                CmpOp::Lt => LraFormula::Atom(CmpOp::Lt, lifted, bound),
+                CmpOp::Le => LraFormula::Atom(CmpOp::Le, lifted, bound),
+                CmpOp::Gt => LraFormula::Atom(CmpOp::Gt, lifted, bound),
+                CmpOp::Ge => LraFormula::Atom(CmpOp::Ge, lifted, bound),
+            }
+        },
         LraVirtualPoint::After(t_star) => {
             let lifted = lra_rename_poly(t_star, |v: int| v + depth);
             match op {
@@ -817,17 +959,32 @@ pub open spec fn lra_subst_virtual_point(
         } else {
             LraFormula::Rel(rel, Seq::new(args.len(), |i: int| project(args[i])))
         },
-        LraFormula::Tp(v) => if v == depth { lra_truth_formula(false) } else { LraFormula::Tp(project(v)) },
-        LraFormula::Unary(LraUnary::ExR, _) => lra_truth_formula(false),
-        LraFormula::Unary(op, p) => {
-            let next_depth = if op == LraUnary::ExAdom { depth + 1 } else { depth };
-            LraFormula::Unary(op, Box::new(lra_subst_virtual_point(*p, point, slots, next_depth)))
+        LraFormula::Tp(v) => if v == depth {
+            lra_truth_formula(false)
+        } else {
+            LraFormula::Tp(project(v))
         },
-        LraFormula::Binary(op, p, q) => LraFormula::Binary(
-            op,
-            Box::new(lra_subst_virtual_point(*p, point, slots, depth)),
-            Box::new(lra_subst_virtual_point(*q, point, slots, depth)),
-        ),
+        LraFormula::Unary(op @ LraUnary::Neg, p) =>
+            LraFormula::Unary(op, Box::new(lra_subst_virtual_point(*p, point, slots, depth))),
+        LraFormula::Binary(op @ LraBinary::Conj, p, q) =>
+            LraFormula::Binary(op, Box::new(lra_subst_virtual_point(*p, point, slots, depth)), Box::new(lra_subst_virtual_point(*q, point, slots, depth))),
+        LraFormula::Binary(op @ LraBinary::Disj, p, q) =>
+            LraFormula::Binary(op, Box::new(lra_subst_virtual_point(*p, point, slots, depth)), Box::new(lra_subst_virtual_point(*q, point, slots, depth))),
+        LraFormula::Unary(op @ LraUnary::Prev(_), p) =>
+            LraFormula::Unary(op, Box::new(lra_subst_virtual_point(*p, point, slots, depth))),
+        LraFormula::Unary(op @ LraUnary::Once(_), p) =>
+            LraFormula::Unary(op, Box::new(lra_subst_virtual_point(*p, point, slots, depth))),
+        LraFormula::Binary(op @ LraBinary::Since(_), p, q) =>
+            LraFormula::Binary(op, Box::new(lra_subst_virtual_point(*p, point, slots, depth)), Box::new(lra_subst_virtual_point(*q, point, slots, depth))),
+        LraFormula::Unary(op @ LraUnary::Next(_), p) =>
+            LraFormula::Unary(op, Box::new(lra_subst_virtual_point(*p, point, slots, depth))),
+        LraFormula::Unary(op @ LraUnary::Eventually(_), p) =>
+            LraFormula::Unary(op, Box::new(lra_subst_virtual_point(*p, point, slots, depth))),
+        LraFormula::Binary(op @ LraBinary::Until(_), p, q) =>
+            LraFormula::Binary(op, Box::new(lra_subst_virtual_point(*p, point, slots, depth)), Box::new(lra_subst_virtual_point(*q, point, slots, depth))),
+        LraFormula::Unary(op @ LraUnary::ExAdom, p) =>
+            LraFormula::Unary(op, Box::new(lra_subst_virtual_point(*p, point, slots, depth + 1))),
+        LraFormula::Unary(LraUnary::ExR, _) => lra_truth_formula(false),
     }
 }
 
@@ -870,12 +1027,20 @@ pub open spec fn lra_collapse_formula(sep_tp: bool, f: LraFormula) -> LraFormula
     decreases f,
 {
     match f {
+        LraFormula::Atom(_, _, _)
+            | LraFormula::Rel(_, _)
+            | LraFormula::Tp(_) => f,
+        LraFormula::Unary(LraUnary::Neg, p) => LraFormula::Unary(LraUnary::Neg, Box::new(lra_collapse_formula(sep_tp, *p))),
+        LraFormula::Binary(LraBinary::Conj, p, q) => LraFormula::Binary(LraBinary::Conj, Box::new(lra_collapse_formula(sep_tp, *p)), Box::new(lra_collapse_formula(sep_tp, *q))),
+        LraFormula::Binary(LraBinary::Disj, p, q) => LraFormula::Binary(LraBinary::Disj, Box::new(lra_collapse_formula(sep_tp, *p)), Box::new(lra_collapse_formula(sep_tp, *q))),
+        LraFormula::Unary(LraUnary::Prev(i), p) => LraFormula::Unary(LraUnary::Prev(i), Box::new(lra_collapse_formula(sep_tp, *p))),
+        LraFormula::Unary(LraUnary::Once(i), p) => LraFormula::Unary(LraUnary::Once(i), Box::new(lra_collapse_formula(sep_tp, *p))),
+        LraFormula::Binary(LraBinary::Since(i), p, q) => LraFormula::Binary(LraBinary::Since(i), Box::new(lra_collapse_formula(sep_tp, *p)), Box::new(lra_collapse_formula(sep_tp, *q))),
+        LraFormula::Unary(LraUnary::Next(i), p) => LraFormula::Unary(LraUnary::Next(i), Box::new(lra_collapse_formula(sep_tp, *p))),
+        LraFormula::Unary(LraUnary::Eventually(i), p) => LraFormula::Unary(LraUnary::Eventually(i), Box::new(lra_collapse_formula(sep_tp, *p))),
+        LraFormula::Binary(LraBinary::Until(i), p, q) => LraFormula::Binary(LraBinary::Until(i), Box::new(lra_collapse_formula(sep_tp, *p)), Box::new(lra_collapse_formula(sep_tp, *q))),
+        LraFormula::Unary(LraUnary::ExAdom, p) => LraFormula::Unary(LraUnary::ExAdom, Box::new(lra_collapse_formula(sep_tp, *p))),
         LraFormula::Unary(LraUnary::ExR, p) => lra_elim_one_ex_r(sep_tp, lra_collapse_formula(sep_tp, *p)),
-        LraFormula::Unary(op, p) => LraFormula::Unary(op, Box::new(lra_collapse_formula(sep_tp, *p))),
-        LraFormula::Binary(op, p, q) => LraFormula::Binary(
-            op, Box::new(lra_collapse_formula(sep_tp, *p)), Box::new(lra_collapse_formula(sep_tp, *q)),
-        ),
-        _ => f,
     }
 }
 
@@ -992,9 +1157,11 @@ pub open spec fn lra_poly_indices_fit(p: LraPoly) -> bool
 {
     match p {
         LraPoly::Var(v) => 0 <= v <= usize::MAX,
-        LraPoly::Add(l, r) | LraPoly::Sub(l, r) | LraPoly::Mul(l, r) =>
-            lra_poly_indices_fit(*l) && lra_poly_indices_fit(*r),
-        _ => true,
+        LraPoly::MalformedConst => true,
+        LraPoly::Const(_) => true,
+        LraPoly::Add(l, r) => lra_poly_indices_fit(*l) && lra_poly_indices_fit(*r),
+        LraPoly::Sub(l, r) => lra_poly_indices_fit(*l) && lra_poly_indices_fit(*r),
+        LraPoly::Mul(l, r) => lra_poly_indices_fit(*l) && lra_poly_indices_fit(*r),
     }
 }
 
@@ -1005,8 +1172,17 @@ pub open spec fn lra_formula_indices_fit(f: LraFormula) -> bool
         LraFormula::Atom(_, l, r) => lra_poly_indices_fit(l) && lra_poly_indices_fit(r),
         LraFormula::Rel(_, args) => forall|i: int| 0 <= i < args.len() ==> 0 <= #[trigger] args[i] <= usize::MAX,
         LraFormula::Tp(v) => 0 <= v <= usize::MAX,
-        LraFormula::Unary(_, p) => lra_formula_indices_fit(*p),
-        LraFormula::Binary(_, p, q) => lra_formula_indices_fit(*p) && lra_formula_indices_fit(*q),
+        LraFormula::Unary(LraUnary::Neg, p)
+            | LraFormula::Unary(LraUnary::Prev(_), p)
+            | LraFormula::Unary(LraUnary::Once(_), p)
+            | LraFormula::Unary(LraUnary::Next(_), p)
+            | LraFormula::Unary(LraUnary::Eventually(_), p)
+            | LraFormula::Unary(LraUnary::ExAdom, p)
+            | LraFormula::Unary(LraUnary::ExR, p) => lra_formula_indices_fit(*p),
+        LraFormula::Binary(LraBinary::Conj, p, q)
+            | LraFormula::Binary(LraBinary::Disj, p, q)
+            | LraFormula::Binary(LraBinary::Since(_), p, q)
+            | LraFormula::Binary(LraBinary::Until(_), p, q) => lra_formula_indices_fit(*p) && lra_formula_indices_fit(*q),
     }
 }
 
@@ -1029,9 +1205,19 @@ pub open spec fn lra_collapse_indices_fit(sep_tp: bool, f: LraFormula) -> bool
                 &&& lra_formula_indices_fit(lra_template_candidate(separated, template, true))
             }
         },
-        LraFormula::Unary(_, p) => lra_collapse_indices_fit(sep_tp, *p),
-        LraFormula::Binary(_, p, q) => lra_collapse_indices_fit(sep_tp, *p) && lra_collapse_indices_fit(sep_tp, *q),
-        _ => lra_formula_indices_fit(f),
+        LraFormula::Unary(LraUnary::ExAdom, p)
+            | LraFormula::Unary(LraUnary::Neg, p)
+            | LraFormula::Unary(LraUnary::Prev(_), p)
+            | LraFormula::Unary(LraUnary::Once(_), p)
+            | LraFormula::Unary(LraUnary::Next(_), p)
+            | LraFormula::Unary(LraUnary::Eventually(_), p) => lra_collapse_indices_fit(sep_tp, *p),
+        LraFormula::Binary(LraBinary::Conj, p, q)
+            | LraFormula::Binary(LraBinary::Disj, p, q)
+            | LraFormula::Binary(LraBinary::Since(_), p, q)
+            | LraFormula::Binary(LraBinary::Until(_), p, q) => lra_collapse_indices_fit(sep_tp, *p) && lra_collapse_indices_fit(sep_tp, *q),
+        LraFormula::Atom(_, _, _)
+            | LraFormula::Rel(_, _)
+            | LraFormula::Tp(_) => lra_formula_indices_fit(f),
     }
 }
 
@@ -1041,27 +1227,27 @@ pub open spec fn lra_compile_affine(p: LraPoly) -> Option<LraPoly>
     decreases p,
 {
     match p {
-        LraPoly::Const(_) | LraPoly::Var(_) => Some(p),
-        LraPoly::MalformedConst => None,
-        LraPoly::Add(l, r) | LraPoly::Sub(l, r) => {
-            match (lra_compile_affine(*l), lra_compile_affine(*r)) {
-                (Some(a), Some(b)) => Some(match p {
-                    LraPoly::Add(_, _) => LraPoly::Add(Box::new(a), Box::new(b)),
-                    _ => LraPoly::Sub(Box::new(a), Box::new(b)),
-                }),
-                _ => None,
-            }
+        LraPoly::Const(r) => Some(LraPoly::Const(r)),
+        LraPoly::Var(r) => Some(LraPoly::Var(r)),
+        LraPoly::Add(l, r) => match (lra_compile_affine(*l), lra_compile_affine(*r)) {
+            (Some(a), Some(b)) => Some(LraPoly::Add(Box::new(a), Box::new(b))),
+            _ => None,
+        },
+        LraPoly::Sub(l, r) => match (lra_compile_affine(*l), lra_compile_affine(*r)) {
+            (Some(a), Some(b)) => Some(LraPoly::Sub(Box::new(a), Box::new(b))),
+            _ => None,
         },
         LraPoly::Mul(l, r) => match lra_poly_constant(*l) {
             Some(c) => match lra_compile_affine(*r) {
                 Some(a) => Some(LraPoly::Mul(Box::new(LraPoly::Const(c)), Box::new(a))),
-                None => None,
+                _ => None,
             },
             None => match (lra_poly_constant(*r), lra_compile_affine(*l)) {
                 (Some(c), Some(a)) => Some(LraPoly::Mul(Box::new(LraPoly::Const(c)), Box::new(a))),
                 _ => None,
             },
         },
+        LraPoly::MalformedConst => None,
     }
 }
 
@@ -1074,15 +1260,52 @@ pub open spec fn lra_compile_body(f: LraFormula) -> Option<LraFormula>
             (Some(a), Some(b)) => Some(LraFormula::Atom(op, a, b)),
             _ => None,
         },
-        LraFormula::Unary(op, p) => match lra_compile_body(*p) {
-            Some(body) => Some(LraFormula::Unary(op, Box::new(body))),
+        LraFormula::Rel(_, _) => Some(f),
+        LraFormula::Tp(_) => Some(f),
+        LraFormula::Unary(op @ LraUnary::Neg, p) => match lra_compile_body(*p) {
+            Some(a) => Some(LraFormula::Unary(op, Box::new(a))),
             None => None,
         },
-        LraFormula::Binary(op, p, q) => match (lra_compile_body(*p), lra_compile_body(*q)) {
+        LraFormula::Binary(op @ LraBinary::Conj, p, q) => match (lra_compile_body(*p), lra_compile_body(*q)) {
             (Some(a), Some(b)) => Some(LraFormula::Binary(op, Box::new(a), Box::new(b))),
             _ => None,
         },
-        _ => Some(f),
+        LraFormula::Binary(op @ LraBinary::Disj, p, q) => match (lra_compile_body(*p), lra_compile_body(*q)) {
+            (Some(a), Some(b)) => Some(LraFormula::Binary(op, Box::new(a), Box::new(b))),
+            _ => None,
+        },
+        LraFormula::Unary(op @ LraUnary::Prev(_), p) => match lra_compile_body(*p) {
+            Some(a) => Some(LraFormula::Unary(op, Box::new(a))),
+            None => None,
+        },
+        LraFormula::Unary(op @ LraUnary::Once(_), p) => match lra_compile_body(*p) {
+            Some(a) => Some(LraFormula::Unary(op, Box::new(a))),
+            None => None,
+        },
+        LraFormula::Binary(op @ LraBinary::Since(_), p, q) => match (lra_compile_body(*p), lra_compile_body(*q)) {
+            (Some(a), Some(b)) => Some(LraFormula::Binary(op, Box::new(a), Box::new(b))),
+            _ => None,
+        },
+        LraFormula::Unary(op @ LraUnary::Next(_), p) => match lra_compile_body(*p) {
+            Some(a) => Some(LraFormula::Unary(op, Box::new(a))),
+            None => None,
+        },
+        LraFormula::Unary(op @ LraUnary::Eventually(_), p) => match lra_compile_body(*p) {
+            Some(a) => Some(LraFormula::Unary(op, Box::new(a))),
+            None => None,
+        },
+        LraFormula::Binary(op @ LraBinary::Until(_), p, q) => match (lra_compile_body(*p), lra_compile_body(*q)) {
+            (Some(a), Some(b)) => Some(LraFormula::Binary(op, Box::new(a), Box::new(b))),
+            _ => None,
+        },
+        LraFormula::Unary(op @ LraUnary::ExAdom, p) => match lra_compile_body(*p) {
+            Some(a) => Some(LraFormula::Unary(op, Box::new(a))),
+            None => None,
+        },
+        LraFormula::Unary(op @ LraUnary::ExR, p) => match lra_compile_body(*p) {
+            Some(a) => Some(LraFormula::Unary(op, Box::new(a))),
+            None => None,
+        },
     }
 }
 
@@ -1092,12 +1315,12 @@ pub open spec fn lra_collapse_sound_spec(
     sep_tp: bool, source: CoreFormula, collapsed: CoreFormula,
     trace: IndexedTrace, anchor: usize, env: Seq<ExactRat>,
 ) -> bool {
-    trace.wf_spec()
+    (trace.wf_spec()
         && anchor < trace.ts_spec().len()
         && env_rat_wf(env)
-        && env.len() >= core_formula_min_env_spec(source)
+        && core_formula_min_env_spec(source) <= env.len()
         && (sep_tp ==> lra_times_in_data_domain_spec(trace))
-        ==> eval_lra_spec(collapsed, trace, anchor, env) == eval_lra_spec(source, trace, anchor, env)
+        ==> (eval_lra_spec(collapsed, trace, anchor, env) == eval_lra_spec(source, trace, anchor, env)))
 }
 
 /// The CTRA plan includes the nonnegative, well-formed horizon from Lean.
@@ -1120,15 +1343,15 @@ pub open spec fn eval_lra_philly_plan_spec(
 pub open spec fn lra_philly_eval_error_spec(
     plan: LraPhillyCollapsedPlan, trace: IndexedTrace, anchor: usize, env: Seq<ExactRat>,
 ) -> Option<LraPhillyRqcError> {
-    if !trace.wf_spec() || anchor >= trace.ts_spec().len() {
+    if (!(trace.wf_spec()) || trace.ts_spec().len() <= anchor) {
         Some(LraPhillyRqcError::MalformedTrace)
-    } else if !env_rat_wf(env) {
+    } else if !(env_rat_wf(env)) {
         Some(LraPhillyRqcError::MalformedEnv)
-    } else if !lra_philly_plan_wf_spec(plan) {
+    } else if !(lra_philly_plan_wf_spec(plan)) {
         Some(LraPhillyRqcError::InvalidPlan)
     } else if env.len() < plan.min_env_len_spec() {
         Some(LraPhillyRqcError::MalformedEnv)
-    } else if plan.requires_times_in_data_domain_spec() && !lra_event_times_in_snapshot_spec(trace) {
+    } else if (plan.requires_times_in_data_domain_spec() && !(lra_event_times_in_snapshot_spec(trace))) {
         Some(LraPhillyRqcError::TimesNotInDataDomain)
     } else {
         None
@@ -1140,25 +1363,25 @@ pub open spec fn lra_philly_eval_sound_spec(
     source: CoreFormula, plan: LraPhillyCollapsedPlan, trace: IndexedTrace,
     anchor: usize, env: Seq<ExactRat>,
 ) -> bool {
-    lra_philly_eval_error_spec(plan, trace, anchor, env).is_none()
-        && env.len() >= core_formula_min_env_spec(source)
-        ==> eval_lra_philly_plan_spec(plan, trace, anchor, env) == eval_lra_spec(source, trace, anchor, env)
+    (lra_philly_eval_error_spec(plan, trace, anchor, env).is_none()
+        && core_formula_min_env_spec(source) <= env.len()
+        ==> (eval_lra_philly_plan_spec(plan, trace, anchor, env) == eval_lra_spec(source, trace, anchor, env)))
 }
 
 pub open spec fn lra_philly_input_error_spec(sep_tp: bool, f: CoreFormula) -> Option<LraPhillyRqcError> {
-    if !core_formula_all_wf_spec(f) {
+    if !(core_formula_all_wf_spec(f)) {
         Some(LraPhillyRqcError::Compile(CompileError::MalformedInterval))
-    } else if !core_formula_guarded_adom_spec(f) {
+    } else if !(core_formula_guarded_adom_spec(f)) {
         Some(LraPhillyRqcError::Compile(CompileError::UnguardedAdom))
-    } else if !has_linear_ex_r_targets_spec(f) {
+    } else if !(has_linear_ex_r_targets_spec(f)) {
         Some(LraPhillyRqcError::NonLinearExRTarget)
-    } else if !sep_tp && !has_no_bound_real_lra_tp_spec(f) {
+    } else if (!(sep_tp) && !(has_no_bound_real_lra_tp_spec(f))) {
         Some(LraPhillyRqcError::BoundRealTpRequiresTimesInDomain)
-    } else if !core_formula_bounded_horizon_spec(f) {
-        Some(LraPhillyRqcError::Compile(CompileError::UnboundedHorizon))
     } else {
-        let (past, future) = lra_formula_horizon(lra_formula_view(f));
-        if past.unwrap() < 0 as real || future.unwrap() < 0 as real {
+        let h = lra_formula_horizon(lra_formula_view(f));
+        if (!(h.0.is_some()) || !(h.1.is_some())) {
+            Some(LraPhillyRqcError::Compile(CompileError::UnboundedHorizon))
+        } else if ((match h.0 { Some(bound) => bound, None => (0 as real) }) < (0 as real) || (match h.1 { Some(bound) => bound, None => (0 as real) }) < (0 as real)) {
             Some(LraPhillyRqcError::Compile(CompileError::MalformedInterval))
         } else {
             None
@@ -1168,13 +1391,13 @@ pub open spec fn lra_philly_input_error_spec(sep_tp: bool, f: CoreFormula) -> Op
 
 pub open spec fn lra_philly_compiled_spec(sep_tp: bool, f: CoreFormula, plan: LraPhillyCollapsedPlan) -> bool {
     let collapsed = rqc_collapse_lra_philly_spec(sep_tp, f);
-    let (past, future) = lra_formula_horizon(lra_formula_view(f));
+    let h = lra_formula_horizon(lra_formula_view(f));
     let body = lra_compile_body(collapsed);
     &&& lra_philly_plan_wf_spec(plan)
     &&& plan.sep_tp_spec() == sep_tp
     &&& plan.min_env_len_spec() as nat == core_formula_min_env_spec(f)
-    &&& past == Some(lra_rat_value(plan.past_spec().view_rat()))
-    &&& future == Some(lra_rat_value(plan.future_spec().view_rat()))
+    &&& h.0 == Some(lra_rat_value(plan.past_spec().view_rat()))
+    &&& h.1 == Some(lra_rat_value(plan.future_spec().view_rat()))
     &&& lra_formula_no_ex_r(collapsed)
     &&& body.is_some()
     &&& lra_affine_query_view(plan.body_spec()) == body

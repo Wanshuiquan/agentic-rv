@@ -1,0 +1,131 @@
+"""Integration tests against the same Rust parser used for production edits."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import binding
+from driver import WORK, build_index, require_complete
+
+SOURCE = """// 中文 and fake braces in comments should not shift the edits.
+verus! {
+impl A {
+    pub open spec fn bit(x: bool) -> bool { true }
+
+    /// Keep this comment.
+    pub fn run(x: bool) -> (b: bool)
+        ensures true,
+    {
+        // } pub fn run() {
+        let msg = "}";
+        x
+    }
+}
+impl B {
+    pub fn run(x: bool) -> (b: bool) { !x }
+}
+#[verifier::external_body]
+pub fn trusted(x: bool) -> (b: bool)
+    ensures b == x,
+{ x }
+pub uninterp spec fn opaque(x: bool) -> bool;
+}
+pub fn outside() {}
+"""
+
+
+def record(name="run", code="pub fn run(x: bool) -> (b: bool)\n    ensures b == x,",
+           owner="A", kind="exec"):
+    return dict(module="test", owner=owner, name=name, kind=kind, source="T.run", code=code)
+
+
+class BindingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        WORK.mkdir(parents=True, exist_ok=True)
+        cls.binary = build_index()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=WORK)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.src, self.stage = root / "src", root / "stage"
+        self.src.mkdir()
+        self.stage.mkdir()
+        self.file = self.src / "test.rs"
+        self.file.write_text(SOURCE)
+
+    def plan(self, *rows):
+        with tempfile.TemporaryDirectory(dir=self.stage) as run:
+            return binding.plan(self.binary, self.src, Path(run), binding.unique(rows))[0]
+
+    def test_missing_generator(self):
+        inventory = binding.index(self.binary, self.src)
+        keys = {"test::A::bit", "test::A::run", "test::B::run"}
+        require_complete(inventory, keys)
+        with self.assertRaisesRegex(binding.BindingError, "test::B::run"):
+            require_complete(inventory, keys - {"test::B::run"})
+
+    def test_round_trip(self):
+        spec = record("bit", "pub open spec fn bit(x: bool) -> bool { x }", kind="spec")
+        before, after = self.plan(spec, record())[self.file]
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertEqual(after.decode(), SOURCE.replace("{ true }", "{ x }")
+                         .replace("ensures true,", "ensures b == x,"))
+        self.file.write_bytes(after)
+        self.assertFalse(self.plan(record(), spec))
+
+    def test_concurrent_edit(self):
+        parse = binding.index
+        changed = SOURCE.replace("run(x: bool)", "run(x: char)")
+
+        def edit_after_index(binary, folder):
+            parsed = parse(binary, folder)
+            if folder.name == "before":
+                self.file.write_text(changed)
+            return parsed
+
+        with patch.object(binding, "index", edit_after_index):
+            with self.assertRaisesRegex(binding.BindingError, "changed during generation"):
+                self.plan(record())
+        self.assertEqual(self.file.read_text(), changed)
+
+    def test_bad_output(self):
+        for text in ("", "{}", "warning", json.dumps(record(kind="axiom"))):
+            with self.assertRaises(binding.BindingError):
+                list(binding.read_output(text, "fixture"))
+        with self.assertRaisesRegex(binding.BindingError, "ambiguous"):
+            self.plan(record(), record())
+
+    def test_drift(self):
+        for bad in (record(owner="C"), record(kind="proof"),
+                    record(code="pub fn run(x: &bool) -> (b: bool)"),
+                    record("outside", "pub fn outside()", ""),
+                    record("opaque", "pub open spec fn opaque(x: bool) -> bool { x }", "", "spec"),
+                    record("trusted", "pub fn trusted(x: bool) -> (b: bool)\n    ensures true,", "")):
+            with self.subTest(bad=bad), self.assertRaises(binding.BindingError):
+                self.plan(bad)
+        self.assertEqual(self.file.read_text(), SOURCE)
+
+    def test_external_literal_whitespace_is_semantic(self):
+        src = SOURCE.replace("ensures b == x,", 'ensures b == ("a  b" == "a  b"),')
+        self.file.write_text(src)
+        code = 'pub fn trusted(x: bool) -> (b: bool)\n    ensures b == ("a  b" == "a  b"),'
+        self.assertFalse(self.plan(record("trusted", code, "")))
+        with self.assertRaisesRegex(binding.BindingError, "external contract"):
+            self.plan(record("trusted", code.replace('== "a  b"', '== "a b"'), ""))
+
+    def test_extra_body_cannot_replace_exec(self):
+        forged = record(code="pub fn run(x: bool) -> (b: bool) { false }\n    fn hidden()")
+        with self.assertRaisesRegex(binding.BindingError, "boundary"):
+            self.plan(forged)
+
+    def test_empty_slots_are_errors(self):
+        preview = binding.interfaces(binding.unique([record()]))["test.rs.in"]
+        self.assertIn('compile_error!("missing body for test::A::run")', preview)
+        self.assertNotIn("external_body", preview)
+
+
+if __name__ == "__main__":
+    unittest.main()

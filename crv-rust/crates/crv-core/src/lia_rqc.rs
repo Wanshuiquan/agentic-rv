@@ -126,7 +126,7 @@ pub proof fn lemma_cmp_neg_flip(a: int, b: int, z: int, op: CmpOp)
     requires
         a < 0,
     ensures
-        cmp_eval_int_spec(op.rev_spec(), (-a) * z, -b) <==> cmp_eval_int_spec(op, a * z, b),
+        cmp_eval_int_spec(op.rev_spec(), -a * z, -b) <==> cmp_eval_int_spec(op, a * z, b),
 {
     assert((-a) * z == -(a * z)) by (nonlinear_arith)
         requires
@@ -190,6 +190,7 @@ pub fn ceil_div_pos(b: &ExactInt, d: &ExactInt) -> (res: ExactInt)
     requires
         d.view_int() > 0,
     ensures
+        res.view_int() == -(-b.view_int() / d.view_int()),
         d.view_int() * (res.view_int() - 1) < b.view_int(),
         b.view_int() <= d.view_int() * res.view_int(),
 {
@@ -400,10 +401,10 @@ pub open spec fn lia_helly_spec(
     uppers: Seq<ExactInt>,
     excluded: Seq<ExactInt>,
 ) -> bool {
-    guards && exists|z: int|
+    guards && (exists|z: int|
         (forall|i: int| 0 <= i < lowers.len() ==> (#[trigger] lowers[i]).view_int() <= z)
             && (forall|j: int| 0 <= j < uppers.len() ==> z <= (#[trigger] uppers[j]).view_int())
-            && !contains_int_elem(excluded, z)
+            && !contains_int_elem(excluded, z))
 }
 
 pub open spec fn seq_max_int(xs: Seq<ExactInt>) -> int
@@ -416,7 +417,11 @@ pub open spec fn seq_max_int(xs: Seq<ExactInt>) -> int
     } else {
         let m = seq_max_int(xs.drop_last());
         let last = xs.last().view_int();
-        if m >= last { m } else { last }
+        if m >= last {
+            m
+        } else {
+            last
+        }
     }
 }
 
@@ -430,7 +435,11 @@ pub open spec fn seq_min_int(xs: Seq<ExactInt>) -> int
     } else {
         let m = seq_min_int(xs.drop_last());
         let last = xs.last().view_int();
-        if m <= last { m } else { last }
+        if m <= last {
+            m
+        } else {
+            last
+        }
     }
 }
 
@@ -597,7 +606,7 @@ pub proof fn lemma_int_interval_pigeonhole(l: int, u: int, excl: Seq<ExactInt>)
         l <= u,
         excl.len() <= u - l,
     ensures
-        exists|z: int| l <= z <= u && !contains_int_elem(excl, z),
+        exists|z: int| l <= z && z <= u && !contains_int_elem(excl, z),
 {
     let count: nat = (u - l + 1) as nat;
     let s = Seq::new(count, |i: int| l + i);
@@ -617,11 +626,13 @@ pub fn lia_helly_decide_with_probe(
 ) -> (res: (bool, bool))
     ensures
         res.0 == lia_helly_spec(guards, lowers@, uppers@, excluded@),
-        (!guards || lowers@.len() == 0 || uppers@.len() == 0) ==> !res.1,
-        (lowers@.len() > 0 && uppers@.len() > 0 && (
-            seq_max_int(lowers@) > seq_min_int(uppers@)
-                || (excluded@.len() as int) <= seq_min_int(uppers@) - seq_max_int(lowers@)
-        )) ==> !res.1,
+        res.1 <==> (
+            guards
+            && lowers@.len() > 0
+            && uppers@.len() > 0
+            && seq_max_int(lowers@) <= seq_min_int(uppers@)
+            && seq_min_int(uppers@) - seq_max_int(lowers@) < excluded@.len() as int
+        ),
 {
     if !guards {
         return (false, false);
@@ -870,7 +881,7 @@ pub fn build_lia_sample_points(cuts: &[ExactInt], period: usize) -> (samples: Ve
         (cuts@.len() + 1) * (period as int + 1) <= usize::MAX as int,
     ensures
         samples@.len() > 0,
-        samples@.len() <= cuts@.len() * (period as int + 1) + (period as int),
+        samples@.len() <= cuts@.len() * (period as int + 1) + period as int,
         strictly_increasing_int_spec(samples@),
         forall|i: int| 0 <= i < cuts@.len() ==> contains_int_elem(samples@, (#[trigger] cuts@[i]).view_int()),
 {

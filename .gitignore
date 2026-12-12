@@ -35,3 +35,6 @@
 
 # Local Lean to Rust experiment toolchain and intermediate output
 /.tmp/lean-peregrine/
+
+# Lean to Verus compiler caches and generated previews
+/.tmp/lean-verus/

@@ -128,9 +128,12 @@ pub open spec fn no_ex_z_view(f: IntFormulaBinderView) -> bool
     decreases f,
 {
     match f {
-        IntFormulaBinderView::Rel | IntFormulaBinderView::Tp(_)
-        | IntFormulaBinderView::Cmp(_, _) | IntFormulaBinderView::Congr(_) => true,
-        IntFormulaBinderView::Unary(p) | IntFormulaBinderView::ExAdom(p) => no_ex_z_view(*p),
+        IntFormulaBinderView::Cmp(_, _) => true,
+        IntFormulaBinderView::Congr(_) => true,
+        IntFormulaBinderView::Rel => true,
+        IntFormulaBinderView::Tp(_) => true,
+        IntFormulaBinderView::Unary(p) => no_ex_z_view(*p),
+        IntFormulaBinderView::ExAdom(p) => no_ex_z_view(*p),
         IntFormulaBinderView::Binary(p, q) => no_ex_z_view(*p) && no_ex_z_view(*q),
         IntFormulaBinderView::ExZ(_) => false,
     }
@@ -156,8 +159,8 @@ pub open spec fn int_poly_no_var_in(
     match p {
         IntPolyLinearityView::Const => true,
         IntPolyLinearityView::Var(v) => !is_ex_z_index(mask, v),
-        IntPolyLinearityView::AddOrSub(a, b) | IntPolyLinearityView::Mul(a, b) =>
-            int_poly_no_var_in(*a, mask) && int_poly_no_var_in(*b, mask),
+        IntPolyLinearityView::AddOrSub(a, b) => int_poly_no_var_in(*a, mask) && int_poly_no_var_in(*b, mask),
+        IntPolyLinearityView::Mul(a, b) => int_poly_no_var_in(*a, mask) && int_poly_no_var_in(*b, mask),
     }
 }
 
@@ -168,8 +171,8 @@ pub open spec fn int_poly_is_constant(p: IntPolyLinearityView) -> bool
     match p {
         IntPolyLinearityView::Const => true,
         IntPolyLinearityView::Var(_) => false,
-        IntPolyLinearityView::AddOrSub(a, b) | IntPolyLinearityView::Mul(a, b) =>
-            int_poly_is_constant(*a) && int_poly_is_constant(*b),
+        IntPolyLinearityView::AddOrSub(a, b) => int_poly_is_constant(*a) && int_poly_is_constant(*b),
+        IntPolyLinearityView::Mul(a, b) => int_poly_is_constant(*a) && int_poly_is_constant(*b),
     }
 }
 
@@ -178,13 +181,12 @@ pub open spec fn int_poly_linear_in(p: IntPolyLinearityView, mask: Seq<bool>) ->
     decreases p,
 {
     match p {
-        IntPolyLinearityView::Const | IntPolyLinearityView::Var(_) => true,
-        IntPolyLinearityView::AddOrSub(a, b) =>
-            int_poly_linear_in(*a, mask) && int_poly_linear_in(*b, mask),
-        IntPolyLinearityView::Mul(a, b) =>
-            (int_poly_no_var_in(*a, mask) && int_poly_no_var_in(*b, mask))
-            || (int_poly_is_constant(*a) && int_poly_linear_in(*b, mask))
-            || (int_poly_is_constant(*b) && int_poly_linear_in(*a, mask)),
+        IntPolyLinearityView::Const => true,
+        IntPolyLinearityView::Var(v) => true,
+        IntPolyLinearityView::AddOrSub(a, b) => int_poly_linear_in(*a, mask) && int_poly_linear_in(*b, mask),
+        IntPolyLinearityView::Mul(a, b) => int_poly_no_var_in(*a, mask) && int_poly_no_var_in(*b, mask)
+            || int_poly_is_constant(*a) && int_poly_linear_in(*b, mask)
+            || int_poly_is_constant(*b) && int_poly_linear_in(*a, mask),
     }
 }
 
@@ -193,13 +195,12 @@ pub open spec fn linear_in_ex_z_view(f: IntFormulaBinderView, mask: Seq<bool>) -
     decreases f,
 {
     match f {
-        IntFormulaBinderView::Rel | IntFormulaBinderView::Tp(_) => true,
-        IntFormulaBinderView::Cmp(a, b) =>
-            int_poly_linear_in(a, mask) && int_poly_linear_in(b, mask),
+        IntFormulaBinderView::Cmp(a, b) => int_poly_linear_in(a, mask) && int_poly_linear_in(b, mask),
         IntFormulaBinderView::Congr(p) => int_poly_linear_in(p, mask),
+        IntFormulaBinderView::Rel => true,
+        IntFormulaBinderView::Tp(_) => true,
         IntFormulaBinderView::Unary(p) => linear_in_ex_z_view(*p, mask),
-        IntFormulaBinderView::Binary(p, q) =>
-            linear_in_ex_z_view(*p, mask) && linear_in_ex_z_view(*q, mask),
+        IntFormulaBinderView::Binary(p, q) => linear_in_ex_z_view(*p, mask) && linear_in_ex_z_view(*q, mask),
         IntFormulaBinderView::ExAdom(p) => linear_in_ex_z_view(*p, seq![false] + mask),
         IntFormulaBinderView::ExZ(p) => linear_in_ex_z_view(*p, seq![true] + mask),
     }
@@ -215,12 +216,12 @@ pub open spec fn no_bound_ex_z_tp_view(f: IntFormulaBinderView, mask: Seq<bool>)
     decreases f,
 {
     match f {
-        IntFormulaBinderView::Rel | IntFormulaBinderView::Cmp(_, _)
-        | IntFormulaBinderView::Congr(_) => true,
+        IntFormulaBinderView::Cmp(_, _) => true,
+        IntFormulaBinderView::Congr(_) => true,
+        IntFormulaBinderView::Rel => true,
         IntFormulaBinderView::Tp(v) => !is_ex_z_index(mask, v),
         IntFormulaBinderView::Unary(p) => no_bound_ex_z_tp_view(*p, mask),
-        IntFormulaBinderView::Binary(p, q) =>
-            no_bound_ex_z_tp_view(*p, mask) && no_bound_ex_z_tp_view(*q, mask),
+        IntFormulaBinderView::Binary(p, q) => no_bound_ex_z_tp_view(*p, mask) && no_bound_ex_z_tp_view(*q, mask),
         IntFormulaBinderView::ExAdom(p) => no_bound_ex_z_tp_view(*p, seq![false] + mask),
         IntFormulaBinderView::ExZ(p) => no_bound_ex_z_tp_view(*p, seq![true] + mask),
     }
@@ -247,14 +248,14 @@ pub open spec fn int_times_in_data_domain_spec(t: IntIndexedTrace) -> bool {
 pub open spec fn int_event_times_in_snapshot_spec(trace: IntIndexedTrace) -> bool {
     &&& trace.snapshots_spec().len() == int_trace_len_spec(trace)
     &&& forall|i: int| 0 <= i < int_trace_len_spec(trace)
-        ==> #[trigger] int_snapshot_contains_spec(
-            trace.snapshots_spec()[i], trace.base_idx_spec() as int + i,
-        )
+        ==> #[trigger] int_snapshot_contains_spec(trace.snapshots_spec()[i], trace.base_idx_spec() as int + i)
 }
 
 pub proof fn lemma_int_event_times_in_snapshot_implies_times_in_data_domain(trace: IntIndexedTrace)
-    requires int_event_times_in_snapshot_spec(trace),
-    ensures int_times_in_data_domain_spec(trace),
+    requires
+        int_event_times_in_snapshot_spec(trace),
+    ensures
+        int_times_in_data_domain_spec(trace),
 {
     assert forall|i: int| 0 <= i < int_trace_len_spec(trace) implies
         #[trigger] int_trace_active_domain_contains_spec(trace, trace.base_idx_spec() as int + i)
@@ -272,11 +273,14 @@ pub proof fn lemma_int_event_times_in_snapshot_slice(
 )
     requires
         int_event_times_in_snapshot_spec(trace),
-        0 <= lo <= hi_excl <= int_trace_len_spec(trace),
+        0 <= lo,
+        lo <= hi_excl,
+        hi_excl <= int_trace_len_spec(trace),
         int_trace_len_spec(slice) == hi_excl - lo,
         slice.snapshots_spec() =~= trace.snapshots_spec().subrange(lo, hi_excl),
         slice.base_idx_spec() as int == trace.base_idx_spec() as int + lo,
-    ensures int_event_times_in_snapshot_spec(slice),
+    ensures
+        int_event_times_in_snapshot_spec(slice),
 {
     assert forall|i: int| 0 <= i < int_trace_len_spec(slice) implies
         #[trigger] int_snapshot_contains_spec(
@@ -305,8 +309,8 @@ pub open spec fn lia_query_project_free(q: LiaQueryProjectView) -> bool
 /// `CRV.LiaQueryPlan.NoProject` for the affine body returned by the Philly compiler.
 pub open spec fn lia_query_no_project_spec(q: LiaExecutableQuery) -> bool {
     match lia_affine_query_view(q) {
-        Some(body) => lia_query_project_free(body),
         None => false,
+        Some(body) => lia_query_project_free(body),
     }
 }
 
@@ -321,7 +325,8 @@ pub open spec fn positive_common_multiple(value: int, a: int, b: int) -> bool {
 /// Checked LCM of positive inputs. Failure includes zero inputs or an unrepresentable LCM.
 pub open spec fn checked_lcm_u128_spec(a: int, b: int, res: Option<usize>) -> bool {
     match res {
-        Some(lcm) => a > 0 && b > 0
+        Some(lcm) => a > 0
+            && b > 0
             && positive_common_multiple(lcm as int, a, b)
             && (forall|k: int| #[trigger] positive_common_multiple(k, a, b) ==> lcm as int <= k),
         None => a <= 0 || b <= 0 || !(exists|k: int|
@@ -357,6 +362,27 @@ impl LiaPhillyCollapsedPlan {
         self.plan_spec().future_spec()
     }
 
+    pub fn body(&self) -> (res: &LiaExecutableQuery)
+        ensures
+            *res == self.body_spec(),
+    {
+        self.plan.body()
+    }
+
+    pub fn past(&self) -> (res: &ExactRat)
+        ensures
+            *res == self.past_spec(),
+    {
+        self.plan.past()
+    }
+
+    pub fn future(&self) -> (res: &ExactRat)
+        ensures
+            *res == self.future_spec(),
+    {
+        self.plan.future()
+    }
+
     pub closed spec fn sep_tp_spec(&self) -> bool {
         self.sep_tp
     }
@@ -374,25 +400,29 @@ impl LiaPhillyCollapsedPlan {
     }
 
     pub fn plan(&self) -> (plan: &LiaCTRAPlan)
-        ensures *plan == self.plan_spec(),
+        ensures
+            *plan == self.plan_spec(),
     {
         &self.plan
     }
 
     pub fn sep_tp(&self) -> (sep_tp: bool)
-        ensures sep_tp == self.sep_tp_spec(),
+        ensures
+            sep_tp == self.sep_tp_spec(),
     {
         self.sep_tp
     }
 
     pub fn requires_times_in_data_domain(&self) -> (required: bool)
-        ensures required == self.requires_times_in_data_domain_spec(),
+        ensures
+            required == self.requires_times_in_data_domain_spec(),
     {
         self.requires_times_in_data_domain
     }
 
     pub fn min_env_len(&self) -> (len: usize)
-        ensures len == self.min_env_len_spec(),
+        ensures
+            len == self.min_env_len_spec(),
     {
         self.min_env_len
     }
@@ -400,8 +430,10 @@ impl LiaPhillyCollapsedPlan {
 
 /// `CRV.lia_cmp_zero_scale_pos`.
 pub proof fn lemma_scaled_cmp_pos(op: CmpOp, q: int, x: int)
-    requires q > 0,
-    ensures cmp_eval_int_spec(op, q * x, 0) <==> cmp_eval_int_spec(op, x, 0),
+    requires
+        q > 0,
+    ensures
+        cmp_eval_int_spec(op, q * x, 0) <==> cmp_eval_int_spec(op, x, 0),
 {
     if x > 0 {
         lemma_mul_strictly_positive(q, x);
@@ -413,10 +445,10 @@ pub proof fn lemma_scaled_cmp_pos(op: CmpOp, q: int, x: int)
 
 /// `CRV.lia_cmp_zero_scale_neg`.
 pub proof fn lemma_scaled_cmp_neg(op: CmpOp, q: int, x: int)
-    requires q > 0,
+    requires
+        q > 0,
     ensures
-        cmp_eval_int_spec(scaled_cmp_flip_spec(true, op), (-q) * x, 0)
-            <==> cmp_eval_int_spec(op, x, 0),
+        cmp_eval_int_spec(scaled_cmp_flip_spec(true, op), -q * x, 0) <==> cmp_eval_int_spec(op, x, 0),
 {
     lemma_scaled_cmp_pos(op, q, x);
     assert((-q) * x == -(q * x)) by (nonlinear_arith);
@@ -431,11 +463,7 @@ pub proof fn lemma_scaled_cmp_unit_reconstruct(
         q > 0,
         scale == q * (if c < 0 { -c } else { c }),
     ensures
-        cmp_eval_int_spec(
-            scaled_cmp_flip_spec(c < 0, op),
-            scale * z + (if c < 0 { -q } else { q }) * g,
-            0,
-        ) <==> cmp_eval_int_spec(op, c * z + g, 0),
+        cmp_eval_int_spec(scaled_cmp_flip_spec(c < 0, op), scale * z + (if c < 0 { -q } else { q }) * g, 0) <==> cmp_eval_int_spec(op, c * z + g, 0),
 {
     if c < 0 {
         assert(scale * z + (-q) * g == (-q) * (c * z + g)) by (nonlinear_arith)
@@ -459,9 +487,7 @@ pub proof fn lemma_scaled_congr_unit_reconstruct(
         modulus > 0,
         scale == q * (if c < 0 { -c } else { c }),
     ensures
-        (scale * z + (if c < 0 { -q } else { q }) * g) % (q * modulus)
-            == ((if c < 0 { -q } else { q }) * r) % (q * modulus)
-            <==> (c * z + g) % modulus == r % modulus,
+        (scale * z + (if c < 0 { -q } else { q }) * g) % (q * modulus) == (if c < 0 { -q } else { q }) * r % (q * modulus) <==> (c * z + g) % modulus == r % modulus,
 {
     let sign = if c < 0 { -1int } else { 1int };
     let factor = if c < 0 { -q } else { q };
@@ -520,7 +546,8 @@ pub proof fn lemma_period_multiple_mod_invariant(
         multiple > 0,
         period == modulus * multiple,
         x % period == y % period,
-    ensures x % modulus == y % modulus,
+    ensures
+        x % modulus == y % modulus,
 {
     lemma_mod_mod(x, modulus, multiple);
     lemma_mod_mod(y, modulus, multiple);
@@ -531,7 +558,8 @@ pub proof fn lemma_unit_cut_order_invariant(op: CmpOp, x: int, y: int, g: int)
     requires
         (x < -g) <==> (y < -g),
         (x == -g) <==> (y == -g),
-    ensures cmp_eval_int_spec(op, x + g, 0) <==> cmp_eval_int_spec(op, y + g, 0),
+    ensures
+        cmp_eval_int_spec(op, x + g, 0) <==> cmp_eval_int_spec(op, y + g, 0),
 {
 }
 
@@ -900,18 +928,6 @@ pub fn try_eval_lia_philly_plan(
 } // verus!
 
 impl LiaPhillyCollapsedPlan {
-    pub fn body(&self) -> &LiaExecutableQuery {
-        self.plan.body()
-    }
-
-    pub fn past(&self) -> &ExactRat {
-        self.plan.past()
-    }
-
-    pub fn future(&self) -> &ExactRat {
-        self.plan.future()
-    }
-
     pub fn is_wf(&self) -> bool {
         self.plan.is_wf()
             && self.requires_times_in_data_domain == self.sep_tp

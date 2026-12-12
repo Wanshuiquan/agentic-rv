@@ -11,7 +11,7 @@ use vstd::prelude::*;
 use crate::interval::{Interval, RightBound};
 use crate::num::ExactRat;
 #[cfg(verus_keep_ghost)]
-use crate::num::{rat_add, rat_le, rat_zero};
+use crate::num::{rat_add, rat_eq, rat_le, rat_zero};
 use crate::rqc::CmpOp;
 use crate::trace::exact_rat_is_wf;
 
@@ -500,10 +500,12 @@ pub fn horizon_add(a: &Option<ExactRat>, b: &Option<ExactRat>) -> (res: Option<E
         match *b { Some(y) => y.wf(), None => true },
     ensures
         match res { Some(z) => z.wf(), None => true },
-        res.is_some() <==> (a.is_some() && b.is_some()),
         match (*a, *b, res) {
-            (Some(x), Some(y), Some(z)) => rat_le(x.view_rat(), z.view_rat()) || rat_le(z.view_rat(), rat_add(x.view_rat(), y.view_rat())),
-            _ => true,
+            (None, None, None) => true,
+            (None, Some(y), None) => true,
+            (Some(x), None, None) => true,
+            (Some(x), Some(y), Some(z)) => rat_eq(z.view_rat(), rat_add(x.view_rat(), y.view_rat())),
+            _ => false,
         },
 {
     match (a, b) {
@@ -518,7 +520,13 @@ pub fn horizon_max(a: &Option<ExactRat>, b: &Option<ExactRat>) -> (res: Option<E
         match *b { Some(y) => y.wf(), None => true },
     ensures
         match res { Some(z) => z.wf(), None => true },
-        res.is_some() <==> (a.is_some() && b.is_some()),
+        match (*a, *b, res) {
+            (None, None, None) => true,
+            (None, Some(y), None) => true,
+            (Some(x), None, None) => true,
+            (Some(x), Some(y), Some(z)) => rat_eq(z.view_rat(), if rat_le(x.view_rat(), y.view_rat()) { y.view_rat() } else { x.view_rat() }),
+            _ => false,
+        },
 {
     match (a, b) {
         (Some(x), Some(y)) => {
@@ -536,8 +544,12 @@ pub fn interval_upper_span(interval: &Interval) -> (res: Option<ExactRat>)
     requires
         interval.wf(),
     ensures
-        match res { Some(r) => r.wf(), None => true },
-        res.is_some() <==> matches!(interval.right, RightBound::Finite(_)),
+        match res { Some(z) => z.wf(), None => true },
+        match (interval.right, res) {
+            (RightBound::Infinite, None) => true,
+            (RightBound::Finite(x), Some(z)) => rat_eq(z.view_rat(), x.view_rat()),
+            _ => false,
+        },
 {
     match &interval.right {
         RightBound::Infinite => None,

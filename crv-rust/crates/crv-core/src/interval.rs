@@ -41,16 +41,12 @@ impl Interval {
 
     pub open spec fn well_formed_spec(&self) -> bool {
         self.wf()
-            && rat_le(rat_zero(), self.left.view_rat())
-            && match self.right {
+            && (rat_le(rat_zero(), self.left.view_rat()) && match self.right {
                 RightBound::Infinite => true,
                 RightBound::Finite(u) => {
-                    rat_lt(self.left.view_rat(), u.view_rat())
-                        || (rat_eq(self.left.view_rat(), u.view_rat())
-                            && !self.left_open
-                            && !self.right_open)
+                    (rat_lt(self.left.view_rat(), u.view_rat()) || (rat_eq(self.left.view_rat(), u.view_rat()) && (!self.left_open && !self.right_open)))
                 }
-            }
+            })
     }
 
     pub open spec fn lower_ok_spec(&self, d: (int, int)) -> bool {
@@ -84,6 +80,13 @@ impl Interval {
             rat_le(rat_zero(), c.view_rat()),
         ensures
             res.well_formed_spec(),
+            rat_eq(res.left.view_rat(), c.view_rat()),
+            res.left_open == false,
+            match res.right {
+                RightBound::Finite(u) => rat_eq(u.view_rat(), c.view_rat()),
+                RightBound::Infinite => false,
+            },
+            res.right_open == false,
     {
         let right = RightBound::Finite(c.clone_rat());
         Interval {
@@ -100,6 +103,13 @@ impl Interval {
             right.wf(),
         ensures
             res.wf(),
+            rat_eq(res.left.view_rat(), left.view_rat()),
+            res.left_open == false,
+            match res.right {
+                RightBound::Finite(u) => rat_eq(u.view_rat(), right.view_rat()),
+                RightBound::Infinite => false,
+            },
+            res.right_open == false,
     {
         Interval {
             left,
@@ -114,6 +124,10 @@ impl Interval {
             left.wf(),
         ensures
             res.wf(),
+            rat_eq(res.left.view_rat(), left.view_rat()),
+            res.left_open == left_open,
+            matches!(res.right, RightBound::Infinite),
+            res.right_open == true,
     {
         Interval {
             left,
@@ -210,7 +224,7 @@ impl Interval {
         self.lower_ok(d) && self.upper_ok(d)
     }
 
-    /// Mirrors `CRV.upper_at_anti` from `CrvBase.lean`.
+    /// Mirrors `CrvBlock4.upper_at_anti` from `CrvBlock4/SinceQueue.lean`.
     pub proof fn lemma_upper_ok_anti(&self, a: (int, int), b: (int, int))
         requires
             self.wf(),
@@ -246,7 +260,7 @@ impl Interval {
         }
     }
 
-    /// Mirrors `CRV.lower_at_mono` from `CrvBase.lean`.
+    /// Mirrors `CrvBlock4.lower_at_mono` from `CrvBlock4/SinceQueue.lean`.
     pub proof fn lemma_lower_ok_mono(&self, a: (int, int), b: (int, int))
         requires
             self.wf(),

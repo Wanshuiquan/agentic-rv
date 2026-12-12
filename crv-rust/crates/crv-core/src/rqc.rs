@@ -88,14 +88,40 @@ impl SignSplitBound {
     pub open spec fn wf(&self) -> bool {
         match *self {
             SignSplitBound::Guard(_) => true,
-            SignSplitBound::Bound { op: _, threshold } => threshold.wf(),
+            SignSplitBound::Bound { threshold, .. } => threshold.wf(),
         }
     }
 
     pub open spec fn holds_rat_spec(&self, z: (int, int)) -> bool {
         match *self {
-            SignSplitBound::Guard(b) => b,
+            SignSplitBound::Guard(flag) => flag,
             SignSplitBound::Bound { op, threshold } => op.eval_rat_spec(z, threshold.view_rat()),
+        }
+    }
+}
+
+/// Relational interpretation of CRV.signSplitBoundQ on the exact rational view.
+pub open spec fn sign_split_bound_spec(a: (int, int), b: (int, int), op: CmpOp, res: SignSplitBound) -> bool {
+    if rat_eq(a, rat_zero()) {
+        match res {
+            SignSplitBound::Guard(flag) => flag == op.eval_rat_spec(rat_zero(), b),
+            _ => false,
+        }
+    } else {
+        match res {
+            SignSplitBound::Bound { op: o, threshold } => {
+                let q = threshold.view_rat();
+                (o == (if rat_lt(rat_zero(), a) {
+                    op
+                } else {
+                    op.rev_spec()
+                })) && (if rat_eq(a, rat_zero()) {
+                    rat_eq(q, rat_zero())
+                } else {
+                    q.0 * a.0 * b.1 == b.0 * a.1 * q.1
+                })
+            }
+            _ => false,
         }
     }
 }
@@ -108,6 +134,7 @@ pub fn sign_split_bound(a: &ExactRat, b: &ExactRat, op: CmpOp) -> (res: SignSpli
         b.wf(),
     ensures
         res.wf(),
+        sign_split_bound_spec(a.view_rat(), b.view_rat(), op, res),
 {
     if a.is_zero() {
         let zero = ExactRat::zero();
@@ -145,7 +172,7 @@ impl LowerBound {
     pub open spec fn wf(&self) -> bool {
         match *self {
             LowerBound::NegInf => true,
-            LowerBound::Finite { val, strict: _ } => val.wf(),
+            LowerBound::Finite { val, .. } => val.wf(),
         }
     }
 
@@ -165,12 +192,10 @@ impl LowerBound {
     /// Total order mirroring `CRV.leLower` (`NegInf <= Finite`, and at equal `val`, `false <= true`).
     pub open spec fn le_spec(&self, rhs: &Self) -> bool {
         match (*self, *rhs) {
-            (LowerBound::NegInf, _) => true,
+            (LowerBound::NegInf, LowerBound::NegInf) => true,
+            (LowerBound::NegInf, LowerBound::Finite { .. }) => true,
             (LowerBound::Finite { .. }, LowerBound::NegInf) => false,
-            (LowerBound::Finite { val: a, strict: sa }, LowerBound::Finite { val: b, strict: sb }) => {
-                rat_lt(a.view_rat(), b.view_rat())
-                    || (rat_eq(a.view_rat(), b.view_rat()) && (!sa || sb))
-            }
+            (LowerBound::Finite { val: val0, strict: strict0 }, LowerBound::Finite { val: val1, strict: strict1 }) => rat_lt(val0.view_rat(), val1.view_rat()) || (rat_eq(val0.view_rat(), val1.view_rat()) && (!strict0 || strict1)),
         }
     }
 
@@ -215,7 +240,11 @@ impl LowerBound {
             rhs.wf(),
         ensures
             res.wf(),
-            res == (if self.le_spec(rhs) { *rhs } else { *self }),
+            res == (if self.le_spec(rhs) {
+                *rhs
+            } else {
+                *self
+            }),
     {
         if self.le_bound(rhs) {
             rhs.clone_bound()
@@ -229,7 +258,7 @@ impl UpperBound {
     pub open spec fn wf(&self) -> bool {
         match *self {
             UpperBound::PosInf => true,
-            UpperBound::Finite { val, strict: _ } => val.wf(),
+            UpperBound::Finite { val, .. } => val.wf(),
         }
     }
 
@@ -249,12 +278,10 @@ impl UpperBound {
     /// Total order mirroring `CRV.leUpper` (`Finite <= PosInf`, and at equal `val`, `true <= false`).
     pub open spec fn le_spec(&self, rhs: &Self) -> bool {
         match (*self, *rhs) {
-            (_, UpperBound::PosInf) => true,
+            (UpperBound::PosInf, UpperBound::PosInf) => true,
             (UpperBound::PosInf, UpperBound::Finite { .. }) => false,
-            (UpperBound::Finite { val: a, strict: sa }, UpperBound::Finite { val: b, strict: sb }) => {
-                rat_lt(a.view_rat(), b.view_rat())
-                    || (rat_eq(a.view_rat(), b.view_rat()) && (!sb || sa))
-            }
+            (UpperBound::Finite { .. }, UpperBound::PosInf) => true,
+            (UpperBound::Finite { val: val0, strict: strict0 }, UpperBound::Finite { val: val1, strict: strict1 }) => rat_lt(val0.view_rat(), val1.view_rat()) || (rat_eq(val0.view_rat(), val1.view_rat()) && (!strict1 || strict0)),
         }
     }
 
@@ -299,7 +326,11 @@ impl UpperBound {
             rhs.wf(),
         ensures
             res.wf(),
-            res == (if self.le_spec(rhs) { *self } else { *rhs }),
+            res == (if self.le_spec(rhs) {
+                *self
+            } else {
+                *rhs
+            }),
     {
         if self.le_bound(rhs) {
             self.clone_bound()
@@ -373,26 +404,27 @@ pub open spec fn contains_rat_elem(excl: Seq<ExactRat>, target: (int, int)) -> b
 
 pub open spec fn is_closed_singleton_spec(lo: LowerBound, hi: UpperBound) -> bool {
     match (lo, hi) {
-        (LowerBound::Finite { val: l, strict: ls }, UpperBound::Finite { val: u, strict: us }) => {
-            rat_eq(l.view_rat(), u.view_rat()) && !ls && !us
-        }
-        _ => false,
+        (LowerBound::NegInf, UpperBound::PosInf) => false,
+        (LowerBound::NegInf, UpperBound::Finite { .. }) => false,
+        (LowerBound::Finite { .. }, UpperBound::PosInf) => false,
+        (LowerBound::Finite { val: val0, strict: strict0 }, UpperBound::Finite { val: val1, strict: strict1 }) => rat_eq(val0.view_rat(), val1.view_rat()) && (!strict0 && !strict1),
     }
 }
 
 pub open spec fn helly_decide_bounds_spec(lo: LowerBound, hi: UpperBound, excl: Seq<ExactRat>) -> bool {
     match (lo, hi) {
-        (LowerBound::NegInf, _) => true,
-        (_, UpperBound::PosInf) => true,
-        (LowerBound::Finite { val: l, strict: ls }, UpperBound::Finite { val: u, strict: us }) => {
-            if rat_lt(l.view_rat(), u.view_rat()) {
+        (LowerBound::NegInf, UpperBound::PosInf) => true,
+        (LowerBound::NegInf, UpperBound::Finite { .. }) => true,
+        (LowerBound::Finite { .. }, UpperBound::PosInf) => true,
+        (LowerBound::Finite { val: val0, strict: strict0 }, UpperBound::Finite { val: val1, strict: strict1 }) => {
+            if rat_lt(val0.view_rat(), val1.view_rat()) {
                 true
-            } else if rat_lt(u.view_rat(), l.view_rat()) {
+            } else if rat_lt(val1.view_rat(), val0.view_rat()) {
                 false
-            } else if ls || us {
+            } else if strict0 || strict1 {
                 false
             } else {
-                !contains_rat_elem(excl, l.view_rat())
+                !contains_rat_elem(excl, val0.view_rat())
             }
         }
     }
@@ -506,7 +538,7 @@ pub fn helly_decide(
         forall|i: int| 0 <= i < excluded@.len() ==> (#[trigger] excluded@[i]).wf(),
     ensures
         res.0 == helly_spec(guards, lowers@, uppers@, excluded@),
-        res.1@ ==> (guards && is_closed_singleton_spec(fold_max_lower_spec(lowers@), fold_min_upper_spec(uppers@))),
+        res.1@ == (guards && is_closed_singleton_spec(fold_max_lower_spec(lowers@), fold_min_upper_spec(uppers@))),
 {
     if !guards {
         return (false, Ghost(false));
@@ -566,7 +598,13 @@ pub struct ConjBounds {
 }
 
 impl ConjBounds {
-    pub fn empty_true() -> Self {
+    pub fn empty_true() -> (res: Self)
+        ensures
+            res.guards == true,
+            res.lowers@ =~= Seq::<LowerBound>::empty(),
+            res.uppers@ =~= Seq::<UpperBound>::empty(),
+            res.excluded@ =~= Seq::<ExactRat>::empty(),
+    {
         Self {
             guards: true,
             lowers: Vec::new(),
@@ -575,7 +613,55 @@ impl ConjBounds {
         }
     }
 
-    pub fn push_sign_split(&mut self, b: SignSplitBound) {
+    pub fn push_sign_split(&mut self, b: SignSplitBound)
+        ensures
+            match b {
+                SignSplitBound::Guard(flag) => {
+                    final(self).guards == (old(self).guards && flag)
+                        && final(self).lowers@ =~= old(self).lowers@
+                        && final(self).uppers@ =~= old(self).uppers@
+                        && final(self).excluded@ =~= old(self).excluded@
+                }
+                SignSplitBound::Bound { op, threshold } => match op {
+                    CmpOp::Eq => {
+                        final(self).guards == old(self).guards
+                            && final(self).lowers@ =~= old(self).lowers@.push(LowerBound::Finite { val: threshold, strict: false })
+                            && final(self).uppers@ =~= old(self).uppers@.push(UpperBound::Finite { val: threshold, strict: false })
+                            && final(self).excluded@ =~= old(self).excluded@
+                    }
+                    CmpOp::Ne => {
+                        final(self).guards == old(self).guards
+                            && final(self).lowers@ =~= old(self).lowers@
+                            && final(self).uppers@ =~= old(self).uppers@
+                            && final(self).excluded@ =~= old(self).excluded@.push(threshold)
+                    }
+                    CmpOp::Lt => {
+                        final(self).guards == old(self).guards
+                            && final(self).lowers@ =~= old(self).lowers@
+                            && final(self).uppers@ =~= old(self).uppers@.push(UpperBound::Finite { val: threshold, strict: true })
+                            && final(self).excluded@ =~= old(self).excluded@
+                    }
+                    CmpOp::Le => {
+                        final(self).guards == old(self).guards
+                            && final(self).lowers@ =~= old(self).lowers@
+                            && final(self).uppers@ =~= old(self).uppers@.push(UpperBound::Finite { val: threshold, strict: false })
+                            && final(self).excluded@ =~= old(self).excluded@
+                    }
+                    CmpOp::Gt => {
+                        final(self).guards == old(self).guards
+                            && final(self).lowers@ =~= old(self).lowers@.push(LowerBound::Finite { val: threshold, strict: true })
+                            && final(self).uppers@ =~= old(self).uppers@
+                            && final(self).excluded@ =~= old(self).excluded@
+                    }
+                    CmpOp::Ge => {
+                        final(self).guards == old(self).guards
+                            && final(self).lowers@ =~= old(self).lowers@.push(LowerBound::Finite { val: threshold, strict: false })
+                            && final(self).uppers@ =~= old(self).uppers@
+                            && final(self).excluded@ =~= old(self).excluded@
+                    }
+                }
+            },
+    {
         match b {
             SignSplitBound::Guard(g) => {
                 self.guards = self.guards && g;
@@ -583,7 +669,7 @@ impl ConjBounds {
             SignSplitBound::Bound { op, threshold } => match op {
                 CmpOp::Eq => {
                     self.lowers.push(LowerBound::Finite {
-                        val: threshold.clone(),
+                        val: threshold.clone_rat(),
                         strict: false,
                     });
                     self.uppers.push(UpperBound::Finite {
@@ -612,7 +698,13 @@ impl ConjBounds {
         }
     }
 
-    pub fn combine(self, other: Self) -> Self {
+    pub fn combine(self, other: Self) -> (res: Self)
+        ensures
+            res.guards == (self.guards && other.guards),
+            res.lowers@ =~= self.lowers@ + other.lowers@,
+            res.uppers@ =~= self.uppers@ + other.uppers@,
+            res.excluded@ =~= self.excluded@ + other.excluded@,
+    {
         let mut lhs = self;
         let mut rhs = other;
         lhs.guards = lhs.guards && rhs.guards;
@@ -659,7 +751,8 @@ impl LinearAtom1D {
         ensures
             res.is_some() <==> !rat_eq(self.a.view_rat(), rat_zero()),
             match res {
-                Some(r) => r.wf(),
+                Some(r) => r.wf()
+                    && r.view_rat().0 * self.a.view_rat().0 * self.b.view_rat().1 == self.b.view_rat().0 * self.a.view_rat().1 * r.view_rat().1,
                 None => true,
             },
     {
@@ -705,7 +798,7 @@ pub fn build_sample_points(roots: &[ExactRat]) -> (samples: Vec<ExactRat>)
         forall|i: int| 0 <= i < roots@.len() ==> (#[trigger] roots@[i]).wf(),
     ensures
         samples@.len() > 0,
-        samples@.len() <= 2 * roots@.len() + 1,
+        samples@.len() <= ((2 * roots@.len()) + 1),
         strictly_increasing_spec(samples@),
         forall|i: int| 0 <= i < roots@.len() ==> contains_rat_elem(samples@, (#[trigger] roots@[i]).view_rat()),
 {

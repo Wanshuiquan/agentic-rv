@@ -1,0 +1,64 @@
+# 从 Lean 生成 crv-core 的 Verus 接口与规格
+
+编译器读取 Lean 检查过的定义和定理类型，按登记的 Rust 类型、方法和借用规则生成 Verus 声明。它能生成完整的 `spec fn` 和带有合约的 `exec`、`proof fn` 接口。Rust 实现、Verus 证明体和循环不变量留在 [crv-core](../../crv-rust/crates/crv-core/src) 中。Cargo 和 Verus 共用同一份可执行代码。规格翻译只用本地规则，不调用 LLM 或外部服务。
+
+[覆盖清单](COVERAGE.md) 给出每个已接入符号的 Lean 来源，以及逐模块的分母。普通 Rust 函数、已有 `external_body` 和无解释规格单独计数。清单不涵盖私有函数、隐式 trait 方法或宏展开后才出现的函数。
+
+目前覆盖所有已索引、非外部且有定义的公开 Verus 规格、执行函数合约和证明函数合约。登记的直接来源分为原工程、工具内的 Lean 模型与定理、Lean 库声明。工具内的模型负责表示约定、错误优先级等工程语义。每一类都可能用到手写的翻译规则。
+
+## 使用
+
+在仓库根目录运行。默认命令只检查源码，临时产物在根目录的 `.tmp/lean-verus/`。
+
+| 命令 | 作用 |
+|---|---|
+| `./tools/lean-verus/run.sh interfaces` | 只跑 Lean，输出带实现空位的 `interfaces/*.rs.in`。空位使用 `compile_error!`，避免把未实现代码当成已证明代码。 |
+| `./tools/lean-verus/run.sh check` | 生成、解析并比较生产声明及覆盖清单。出现差异时输出 diff 并返回非零。 |
+| `./tools/lean-verus/run.sh write` | 通过签名和范围检查后，原位更新受管理的声明和清单。保留执行体与证明体。 |
+| `./tools/lean-verus/run.sh test` | 运行 check、覆盖完整性检查、Lean 输入变更测试、Rust 解析测试和 Python 绑定测试。 |
+| `./tools/lean-verus/run.sh verify` | 运行 test、`cargo verus verify -p crv-core`、两个错误实现的反例测试和 `cargo test -p crv-core`。 |
+
+Linux 环境需要 Bash、Python 3.10+、Elan、[项目指定的 Lean](../../formalization/crv-lean/lean-toolchain)、Rust 2024 工具链、Cargo 和仓库的共享 Mathlib 构建缓存。先按根目录 [AGENTS.md](../../AGENTS.md) 准备 `formalization/.lake/packages`。Rust 索引器有独立的 [Cargo.lock](index/Cargo.lock)，首次构建可能需要下载依赖。已有缓存时可以设 `CARGO_NET_OFFLINE=true`。验证还需仓库 [Rust 环境](../../crv-rust/README.md) 的 Verus、Z3 和路径依赖。脚本优先使用 `dependency/verus-0.2026.09.20-x86-linux`。
+
+[lean_build.py](lean_build.py) 用 `lean --src-deps` 查找依赖，从源码构建所需的 crv-lean 模块。共享包只读，不复用原工程的本地编译结果。缓存键包含 Lean 工具链、Lake 锁文件、Mathlib 入口和本地传递依赖。运行时临时目录、Cargo target 与本地 Lean 模块都在仓库 `.tmp/` 内。首次运行需要编译依赖，后续运行会重用本地缓存并重新执行入口。
+
+## 一个完整例子
+
+[CRV.signSplitBoundQ](../../formalization/crv-lean/CrvBlock2/SignSplit.lean) 为 `A * z op B` 计算常量判定或阈值。原函数仅保证返回值表示合法。[Frontend.lean](Frontend.lean) 现在还生成 [sign_split_bound_spec](../../crv-rust/crates/crv-core/src/rqc.rs)，由以下后置条件引用。
+
+```rust
+ensures
+    res.wf(),
+    sign_split_bound_spec(a.view_rat(), b.view_rat(), op, res),
+```
+
+系数为零时，常量判定必须与比较结果一致。非零时，比较方向取决于系数的符号，阈值必须等于 B/A。规格通过整数交叉乘积表示等式，允许同一有理数使用不同分母。[NumericSignSplitModel.lean](NumericSignSplitModel.lean) 在正分母前提下证明了该关系的 Lean 模型等价于原函数，并复用了原有实数语义定理。这个证明没有覆盖生成的 Rust 文本或 `BigRat` 的实际内存表示。
+
+[test_source.py](test_source.py) 在隔离副本中把 Lean 模型 `Interval.wf` 中左右边界判定的 `∧` 改为 `∨`，重新编译这个模块，并要求生成的 Verus 表达式从 `&&` 变成 `||`。各 Lean 入口还在编译时检查不支持的实例、缺少的构造器、布尔优先级等情况。
+
+[verify.sh](verify.sh) 在临时工作区中分别删掉负系数时的比较翻转、让 `horizon_max` 总取左值。两个变体必须在指定的生成后置条件处被 Verus 拒绝。编译失败或任意其他错误不能代替该检查。日志保存在 `verify.log`、`mutant-rqc.log`、`mutant-formula.log` 和 `tests.log`。
+
+## 接入新声明
+
+1. 找到原始 Lean 定义或定理。如果 Rust 有额外的表示约束，就在工具内定义显式模型并证明它和原定义的关系。类型映射、借用策略、位宽和错误返回约定需要单独审查。
+2. 在现有入口中登记映射，或把新的 Lean 入口加到 [driver.py](driver.py) 的 `ENTRIES`。用 [LeanVerus.emit](Emit.lean) 输出模块、所属类型、名字、模式、Lean 来源和声明文本。每行一条 JSON，禁止打印其他内容。为新规则加入不能接受的输入，并把新模型定理纳入公理检查。
+3. 执行 `interfaces` 预览。对已有代码，生成的签名必须匹配可见性、参数名、借用、返回绑定和类型。新函数可从预览中取出接口，在对应的 `verus!` 块中提供单一实现。需要把原本普通的 Rust 函数移入 Verus 时，单独审查该次迁移。
+4. 运行 `check` 查看差异，确认没有弱化前置条件与结论的对应关系，再执行 `write` 和 `verify`。提交源定义、编译规则、生成后的 Rust 及清单。不要提交临时预览。
+
+[index](index) 使用与仓库匹配的 `verus_syn` 解析 Rust 和 `verus!`。绑定键是模块、所属类型和函数名。[binding.py](binding.py) 在临时目录复解析整个候选模块并核对签名 token 与 UTF-8 字节范围。重名、缺失、模式错误、无解释目标、越界替换以及外部合约变化都会使绑定失败。所有补丁通过检查才写回。完整的公开声明索引在 `.tmp/lean-verus/inventory.jsonl`，其中 `signature` 为 Rust 签名，`emitter` 为编译入口，`source` 为 null 表示尚未接入。测试会拒绝漏接的非外部、有定义的公开 Verus 声明。
+
+## 证明和信任边界
+
+| 证据 | 范围 |
+|---|---|
+| [NumericModel](NumericModel.lean)、[Interval](Interval.lean)、[FrontendBoundsModel](FrontendBoundsModel.lean) | 有理数视图、计算型区间判定、上下界次序和原数学定义之间的关系。 |
+| [Finite](Finite.lean)、[FiniteFallback](FiniteFallback.lean) | 对登记的有限构造器求值，检查分支覆盖。回退行为依赖输入判定的可靠性和已有精确判定规格。 |
+| [TraceWindowsModel](TraceWindowsModel.lean)、[PlansModel](PlansModel.lean) | 轨迹切片、索引和查询计划投影。快照、查询编码和环境大小的对应关系有显式前提。 |
+| [LiaSamples](LiaSamples.lean)、[LiaHellyContracts](LiaHellyContracts.lean)、[RqcExtras](RqcExtras.lean) | 样本数量、有序性、原始根的覆盖及是否进入排除表扫描路径。这些结论不提供整个 Rust 程序的工作量、并行跨度或墙钟时间保证。 |
+| [LraTemplates](LraTemplates.lean)、[LraVirtual](LraVirtual.lean)、[LraCollapseIndices](LraCollapseIndices.lean) | 模板变量重编号、消去目标变量后的投影、候选下标范围等。依赖合法非负下标、机器范围和公式编码。 |
+| [LraRuntimeModel](LraRuntimeModel.lean) | 区分输入错误、执行错误和求值语义。将原始折叠与编译定理用于满足视图对应条件的输入。Rust 中公式与仿射查询的抽象视图仍是信任边界。 |
+| [Audit](Audit.lean) 和各入口的检查 | 模型定理使用的公理限于 `propext`、`Classical.choice`、`Quot.sound`。Verus 重新证明 Rust 满足生成的合约。 |
+
+[LraSeparation](LraSeparation.lean) 按 Lean 方程修正了原手写规格在两种边界输入上的行为。穿过绑定器时，负数表示的缺失目标仍然缺失。关系分离的剩余计数超过参数个数时，先递减到有效范围再处理。正常调用使用实际参数长度和非负变量下标。两处变动都在 ghost 定义中。
+
+生成器只支持登记过的 Lean 片段。Lean 内核没有验证整个编译器、名称与表示映射、Verus 打印器或 Rust 绑定器。Verus 验证通过也无法排除翻译遗漏或规格过弱。代码评审应同时核对模型与原定义的桥接、生成后的条件以及 [TRUSTED.md](../../crv-rust/TRUSTED.md) 中的假设。普通 Rust 的解析器、优化器和调度路径仍需独立验证。

@@ -51,26 +51,55 @@ pub open spec fn not3_spec(a: IntervalBool3) -> IntervalBool3 {
 
 pub open spec fn and3_spec(a: IntervalBool3, b: IntervalBool3) -> IntervalBool3 {
     match (a, b) {
-        (IntervalBool3::CertFalse, _) | (_, IntervalBool3::CertFalse) => IntervalBool3::CertFalse,
+        (IntervalBool3::CertFalse, IntervalBool3::CertFalse) => IntervalBool3::CertFalse,
+        (IntervalBool3::CertFalse, IntervalBool3::Unknown) => IntervalBool3::CertFalse,
+        (IntervalBool3::CertFalse, IntervalBool3::CertTrue) => IntervalBool3::CertFalse,
+        (IntervalBool3::Unknown, IntervalBool3::CertFalse) => IntervalBool3::CertFalse,
+        (IntervalBool3::Unknown, IntervalBool3::Unknown) => IntervalBool3::Unknown,
+        (IntervalBool3::Unknown, IntervalBool3::CertTrue) => IntervalBool3::Unknown,
+        (IntervalBool3::CertTrue, IntervalBool3::CertFalse) => IntervalBool3::CertFalse,
+        (IntervalBool3::CertTrue, IntervalBool3::Unknown) => IntervalBool3::Unknown,
         (IntervalBool3::CertTrue, IntervalBool3::CertTrue) => IntervalBool3::CertTrue,
-        _ => IntervalBool3::Unknown,
     }
 }
 
 pub open spec fn or3_spec(a: IntervalBool3, b: IntervalBool3) -> IntervalBool3 {
     match (a, b) {
-        (IntervalBool3::CertTrue, _) | (_, IntervalBool3::CertTrue) => IntervalBool3::CertTrue,
         (IntervalBool3::CertFalse, IntervalBool3::CertFalse) => IntervalBool3::CertFalse,
-        _ => IntervalBool3::Unknown,
+        (IntervalBool3::CertFalse, IntervalBool3::Unknown) => IntervalBool3::Unknown,
+        (IntervalBool3::CertFalse, IntervalBool3::CertTrue) => IntervalBool3::CertTrue,
+        (IntervalBool3::Unknown, IntervalBool3::CertFalse) => IntervalBool3::Unknown,
+        (IntervalBool3::Unknown, IntervalBool3::Unknown) => IntervalBool3::Unknown,
+        (IntervalBool3::Unknown, IntervalBool3::CertTrue) => IntervalBool3::CertTrue,
+        (IntervalBool3::CertTrue, IntervalBool3::CertFalse) => IntervalBool3::CertTrue,
+        (IntervalBool3::CertTrue, IntervalBool3::Unknown) => IntervalBool3::CertTrue,
+        (IntervalBool3::CertTrue, IntervalBool3::CertTrue) => IntervalBool3::CertTrue,
     }
 }
 
 pub open spec fn info_le3_spec(a: IntervalBool3, b: IntervalBool3) -> bool {
-    a == IntervalBool3::Unknown || a == b
+    match (a, b) {
+        (IntervalBool3::CertFalse, IntervalBool3::CertFalse) => true,
+        (IntervalBool3::CertFalse, IntervalBool3::Unknown) => false,
+        (IntervalBool3::CertFalse, IntervalBool3::CertTrue) => false,
+        (IntervalBool3::Unknown, IntervalBool3::CertFalse) => true,
+        (IntervalBool3::Unknown, IntervalBool3::Unknown) => true,
+        (IntervalBool3::Unknown, IntervalBool3::CertTrue) => true,
+        (IntervalBool3::CertTrue, IntervalBool3::CertFalse) => false,
+        (IntervalBool3::CertTrue, IntervalBool3::Unknown) => false,
+        (IntervalBool3::CertTrue, IntervalBool3::CertTrue) => true,
+    }
 }
 
 pub open spec fn kleene3_consistent_spec(v: IntervalBool3, truth: bool) -> bool {
-    (v == IntervalBool3::CertTrue ==> truth) && (v == IntervalBool3::CertFalse ==> !truth)
+    match (v, truth) {
+        (IntervalBool3::CertFalse, false) => true,
+        (IntervalBool3::CertFalse, true) => false,
+        (IntervalBool3::Unknown, false) => true,
+        (IntervalBool3::Unknown, true) => true,
+        (IntervalBool3::CertTrue, false) => false,
+        (IntervalBool3::CertTrue, true) => true,
+    }
 }
 
 /// `CRV.evalTailSignPos` when `positive_inf` is true and `CRV.evalTailSignNeg` otherwise.
@@ -134,10 +163,7 @@ pub proof fn lemma_not3_monotone(a: IntervalBool3, a_refined: IntervalBool3)
 }
 
 pub proof fn lemma_and3_monotone(
-    a: IntervalBool3,
-    b: IntervalBool3,
-    a_refined: IntervalBool3,
-    b_refined: IntervalBool3,
+    a: IntervalBool3, b: IntervalBool3, a_refined: IntervalBool3, b_refined: IntervalBool3,
 )
     requires
         info_le3_spec(a, a_refined),
@@ -148,10 +174,7 @@ pub proof fn lemma_and3_monotone(
 }
 
 pub proof fn lemma_or3_monotone(
-    a: IntervalBool3,
-    b: IntervalBool3,
-    a_refined: IntervalBool3,
-    b_refined: IntervalBool3,
+    a: IntervalBool3, b: IntervalBool3, a_refined: IntervalBool3, b_refined: IntervalBool3,
 )
     requires
         info_le3_spec(a, a_refined),

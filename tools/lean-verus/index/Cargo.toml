@@ -1,0 +1,13 @@
+[package]
+name = "lean-verus-index"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }
+quote = "=1.0.47"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+verus_syn = { version = "=0.0.0-2026-09-06-0133", features = ["full"] }

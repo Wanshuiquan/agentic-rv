@@ -6061,7 +6061,7 @@ impl IntIndexedTrace {
     }
 
     pub open spec fn wf_spec(&self) -> bool {
-        self.ts_spec().len() > 0
+        0 < self.ts_spec().len()
             && self.ts_spec().len() == self.snapshots_spec().len()
             && self.base_idx_spec() + self.ts_spec().len() <= usize::MAX
             && monotone_times_spec(self.ts_spec())
@@ -6245,53 +6245,31 @@ impl IntIndexedTrace {
             res.1 <= anchor,
             (anchor - res.1) + res.0.ts_spec().len() <= self.ts_spec().len(),
             ({
-                let lo: int = anchor as int - (res.1 as int);
-                let hi_excl: int = lo + (res.0.ts_spec().len() as int);
-                0 <= lo <= anchor as int
-                    && (anchor as int) < hi_excl <= self.ts_spec().len() as int
+                let lo: int = (anchor as int) - res.1 as int;
+                let hi_excl: int = lo + res.0.ts_spec().len() as int;
+                0 <= lo
+                    && lo <= (anchor as int)
+                    && (anchor as int) < hi_excl
+                    && hi_excl <= self.ts_spec().len() as int
                     && res.0.ts_spec() =~= self.ts_spec().subrange(lo, hi_excl)
                     && res.0.snapshots_spec() =~= self.snapshots_spec().subrange(lo, hi_excl)
                     && res.0.base_idx_spec() == self.base_idx_spec() + lo
                     && (forall|k: int|
-                        lo <= k <= anchor as int
-                            ==> rat_le(
-                                rat_sub(self.ts_spec()[anchor as int].view_rat(), (#[trigger] self.ts_spec()[k]).view_rat()),
-                                dm.view_rat(),
-                            )
-                            && rat_le(
-                                rat_sub(self.ts_spec()[anchor as int].view_rat(), dm.view_rat()),
-                                self.ts_spec()[k].view_rat(),
-                            ))
-                    && (forall|k: int|
-                        0 <= k < lo
-                            ==> rat_lt(
-                                dm.view_rat(),
-                                rat_sub(self.ts_spec()[anchor as int].view_rat(), (#[trigger] self.ts_spec()[k]).view_rat()),
-                            )
-                            && rat_lt(
-                                self.ts_spec()[k].view_rat(),
-                                rat_sub(self.ts_spec()[anchor as int].view_rat(), dm.view_rat()),
-                            ))
-                    && (forall|k: int|
-                        anchor as int <= k < hi_excl
-                            ==> rat_le(
-                                rat_sub((#[trigger] self.ts_spec()[k]).view_rat(), self.ts_spec()[anchor as int].view_rat()),
-                                dp.view_rat(),
-                            )
-                            && rat_le(
-                                self.ts_spec()[k].view_rat(),
-                                rat_add(self.ts_spec()[anchor as int].view_rat(), dp.view_rat()),
-                            ))
-                    && (forall|k: int|
-                        hi_excl <= k < self.ts_spec().len() as int
-                            ==> rat_lt(
-                                dp.view_rat(),
-                                rat_sub((#[trigger] self.ts_spec()[k]).view_rat(), self.ts_spec()[anchor as int].view_rat()),
-                            )
-                            && rat_lt(
-                                rat_add(self.ts_spec()[anchor as int].view_rat(), dp.view_rat()),
-                                self.ts_spec()[k].view_rat(),
-                            ))
+                        lo <= k <= (anchor as int)
+                            ==> rat_le(rat_sub(self.ts_spec()[(anchor as int)].view_rat(), (#[trigger] self.ts_spec()[k]).view_rat()), dm.view_rat())
+                            && rat_le(rat_sub(self.ts_spec()[(anchor as int)].view_rat(), dm.view_rat()), (#[trigger] self.ts_spec()[k]).view_rat()))
+                        && (forall|k: int|
+                            0 <= k < lo
+                                ==> rat_lt(dm.view_rat(), rat_sub(self.ts_spec()[(anchor as int)].view_rat(), (#[trigger] self.ts_spec()[k]).view_rat()))
+                                && rat_lt((#[trigger] self.ts_spec()[k]).view_rat(), rat_sub(self.ts_spec()[(anchor as int)].view_rat(), dm.view_rat())))
+                        && (forall|k: int|
+                            (anchor as int) <= k < hi_excl
+                                ==> rat_le(rat_sub((#[trigger] self.ts_spec()[k]).view_rat(), self.ts_spec()[(anchor as int)].view_rat()), dp.view_rat())
+                                && rat_le((#[trigger] self.ts_spec()[k]).view_rat(), rat_add(self.ts_spec()[(anchor as int)].view_rat(), dp.view_rat())))
+                        && (forall|k: int|
+                            hi_excl <= k < self.ts_spec().len() as int
+                                ==> rat_lt(dp.view_rat(), rat_sub((#[trigger] self.ts_spec()[k]).view_rat(), self.ts_spec()[(anchor as int)].view_rat()))
+                                && rat_lt(rat_add(self.ts_spec()[(anchor as int)].view_rat(), dp.view_rat()), (#[trigger] self.ts_spec()[k]).view_rat()))
             }),
             res.1 < res.0.ts_spec().len(),
             res.0.base_idx_spec() <= self.base_idx_spec() + anchor,
@@ -6549,6 +6527,27 @@ impl LiaCTRAPlan {
         self.future
     }
 
+    pub fn body(&self) -> (res: &LiaExecutableQuery)
+        ensures
+            *res == self.body_spec(),
+    {
+        &self.body
+    }
+
+    pub fn past(&self) -> (res: &ExactRat)
+        ensures
+            *res == self.past_spec(),
+    {
+        &self.past
+    }
+
+    pub fn future(&self) -> (res: &ExactRat)
+        ensures
+            *res == self.future_spec(),
+    {
+        &self.future
+    }
+
     pub open spec fn wf(&self) -> bool {
         lia_query_wf_spec(self.body_spec())
             && self.past_spec().wf()
@@ -6693,18 +6692,6 @@ impl fmt::Display for LiaEvalError {
 impl std::error::Error for LiaEvalError {}
 
 impl LiaCTRAPlan {
-    pub fn body(&self) -> &LiaExecutableQuery {
-        &self.body
-    }
-
-    pub fn past(&self) -> &ExactRat {
-        &self.past
-    }
-
-    pub fn future(&self) -> &ExactRat {
-        &self.future
-    }
-
     pub fn is_wf(&self) -> bool {
         let zero = ExactRat::zero();
         lia_query_is_wf(&self.body)

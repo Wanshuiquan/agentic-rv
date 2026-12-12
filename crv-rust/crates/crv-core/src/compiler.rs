@@ -2630,6 +2630,27 @@ impl CTRAPlan {
         self.future
     }
 
+    pub fn body(&self) -> (res: &ExecutableQuery)
+        ensures
+            *res == self.body_spec(),
+    {
+        &self.body
+    }
+
+    pub fn past(&self) -> (res: &ExactRat)
+        ensures
+            *res == self.past_spec(),
+    {
+        &self.past
+    }
+
+    pub fn future(&self) -> (res: &ExactRat)
+        ensures
+            *res == self.future_spec(),
+    {
+        &self.future
+    }
+
     pub open spec fn wf(&self) -> bool {
         lra_query_wf_spec(self.body_spec())
             && self.past_spec().wf()
@@ -2731,18 +2752,6 @@ impl fmt::Display for NraEvalError {
 impl std::error::Error for NraEvalError {}
 
 impl CTRAPlan {
-    pub fn body(&self) -> &ExecutableQuery {
-        &self.body
-    }
-
-    pub fn past(&self) -> &ExactRat {
-        &self.past
-    }
-
-    pub fn future(&self) -> &ExactRat {
-        &self.future
-    }
-
     pub fn is_wf(&self) -> bool {
         let zero = ExactRat::zero();
         lra_query_is_wf(&self.body)
