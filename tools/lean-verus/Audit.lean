@@ -7,6 +7,9 @@ import PlansModel
 import LiaProofModels
 import LiaPhillyModels
 import LraRuntimeModel
+import PresburgerModel
+import PresburgerEnvModel
+import PresburgerEvalModel
 
 /-! Reject nonstandard proof dependencies in the shared representation models.
     The code printer and the correspondence of Rust views remain trusted. -/

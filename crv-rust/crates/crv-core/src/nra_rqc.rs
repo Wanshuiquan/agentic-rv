@@ -307,22 +307,168 @@ pub fn hormander_interval_split(left: Sign3, right: Sign3) -> (res: (bool, Sign3
     }
 }
 
-#[allow(dead_code)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExUniPolyRat(UniPolyRat);
+/// Little-endian univariate rational polynomial `a_0 + a_1 z + ... + a_n z^n` (`CRV.UniPolyQ`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[verifier::allow(autoderive_clone_without_spec)]
+pub struct UniPolyRat {
+    pub coeffs: Vec<ExactRat>,
+}
 
-#[allow(dead_code)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExBoolNRA(BoolNRA);
+/// Univariate NRA Boolean formula (`CRV.BoolNRA`).
+pub enum BoolNRA {
+    Guard(bool),
+    Atom { poly: UniPolyRat, op: CmpOp },
+    Neg(Box<BoolNRA>),
+    Conj(Box<BoolNRA>, Box<BoolNRA>),
+    Disj(Box<BoolNRA>, Box<BoolNRA>),
+}
 
-pub uninterp spec fn nra_decide_1_spec(phi: BoolNRA) -> bool;
+pub open spec fn nra_eval_poly_spec(coeffs: Seq<ExactRat>, z: real) -> real
+    decreases coeffs.len(),
+{
+    if coeffs.len() == 0 {
+        0 as real
+    } else {
+        crate::lra_rqc_philly::lra_rat_value(coeffs[0].view_rat())
+            + z * nra_eval_poly_spec(coeffs.drop_first(), z)
+    }
+}
 
-pub uninterp spec fn bool_nra_wf_spec(phi: BoolNRA) -> bool;
+pub open spec fn bool_nra_eval_spec(phi: BoolNRA, z: real) -> bool
+    decreases phi,
+{
+    match phi {
+        BoolNRA::Guard(b) => b,
+        BoolNRA::Atom { poly, op } => {
+            let v = nra_eval_poly_spec(poly.coeffs@, z);
+            cmp_holds_sign_spec(op, if v < 0 as real {
+                Sign3::Neg
+            } else if v == 0 as real {
+                Sign3::Zero
+            } else {
+                Sign3::Pos
+            })
+        },
+        BoolNRA::Neg(p) => !bool_nra_eval_spec(*p, z),
+        BoolNRA::Conj(p, q) => bool_nra_eval_spec(*p, z) && bool_nra_eval_spec(*q, z),
+        BoolNRA::Disj(p, q) => bool_nra_eval_spec(*p, z) || bool_nra_eval_spec(*q, z),
+    }
+}
 
-/// Runtime well-formedness check verifying every coefficient in `phi` satisfies `ExactRat::wf()`.
-#[verifier::external_body]
+pub open spec fn nra_decide_1_spec(phi: BoolNRA) -> bool {
+    exists|z: real| bool_nra_eval_spec(phi, z)
+}
+
+pub open spec fn bool_nra_wf_spec(phi: BoolNRA) -> bool
+    decreases phi,
+{
+    match phi {
+        BoolNRA::Guard(_) => true,
+        BoolNRA::Atom { poly, .. } =>
+            forall|i: int| 0 <= i < poly.coeffs@.len() ==> (#[trigger] poly.coeffs@[i]).wf(),
+        BoolNRA::Neg(p) => bool_nra_wf_spec(*p),
+        BoolNRA::Conj(p, q) => bool_nra_wf_spec(*p) && bool_nra_wf_spec(*q),
+        BoolNRA::Disj(p, q) => bool_nra_wf_spec(*p) && bool_nra_wf_spec(*q),
+    }
+}
+
+spec fn pending_nra_wf(nodes: Seq<&BoolNRA>) -> bool
+    decreases nodes.len(),
+{
+    nodes.len() == 0 || (bool_nra_wf_spec(*nodes.last()) && pending_nra_wf(nodes.drop_last()))
+}
+
+spec fn nra_ast_weight(phi: BoolNRA) -> nat
+    decreases phi,
+{
+    match phi {
+        BoolNRA::Guard(_) | BoolNRA::Atom { .. } => 1,
+        BoolNRA::Neg(p) => 1 + nra_ast_weight(*p),
+        BoolNRA::Conj(p, q) | BoolNRA::Disj(p, q) => 1 + nra_ast_weight(*p) + nra_ast_weight(*q),
+    }
+}
+
+spec fn pending_nra_weight(nodes: Seq<&BoolNRA>) -> nat
+    decreases nodes.len(),
+{
+    if nodes.len() == 0 { 0 }
+    else { nra_ast_weight(*nodes.last()) + pending_nra_weight(nodes.drop_last()) }
+}
+
+proof fn pending_nra_wf_push(nodes: Seq<&BoolNRA>, node: &BoolNRA)
+    ensures
+        pending_nra_wf(nodes.push(node)) == (pending_nra_wf(nodes) && bool_nra_wf_spec(*node)),
+        pending_nra_weight(nodes.push(node)) == pending_nra_weight(nodes) + nra_ast_weight(*node),
+{
+    assert(nodes.push(node).drop_last() =~= nodes);
+}
+
+fn nra_coefficients_are_wf(coeffs: &Vec<ExactRat>) -> (ok: bool)
+    ensures
+        ok == (forall|j: int| 0 <= j < coeffs@.len() ==> (#[trigger] coeffs@[j]).wf()),
+{
+    let mut i = 0usize;
+    while i < coeffs.len()
+        invariant
+            i <= coeffs@.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] coeffs@[j]).wf(),
+        decreases (coeffs@.len() as int) - i,
+    {
+        if !exact_rat_is_wf(&coeffs[i]) {
+            assert(!coeffs@[i as int].wf());
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+impl BoolNRA {
+    pub fn is_wf(&self) -> (b: bool)
+        ensures
+            b == bool_nra_wf_spec(*self),
+    {
+        let mut pending: Vec<&BoolNRA> = Vec::new();
+        pending.push(self);
+        proof { pending_nra_wf_push(Seq::empty(), self); }
+        while pending.len() > 0
+            invariant
+                pending_nra_wf(pending@) == bool_nra_wf_spec(*self),
+            decreases pending_nra_weight(pending@),
+        {
+            let ghost before = pending@;
+            let node = pending.pop().unwrap();
+            assert(pending_nra_wf(before) == (pending_nra_wf(pending@) && bool_nra_wf_spec(*node)));
+            assert(pending_nra_weight(before) == pending_nra_weight(pending@) + nra_ast_weight(*node));
+            match node {
+                BoolNRA::Guard(_) => {}
+                BoolNRA::Atom { poly, .. } => {
+                    if !nra_coefficients_are_wf(&poly.coeffs) {
+                        assert(!bool_nra_wf_spec(*node));
+                        return false;
+                    }
+                    assert(bool_nra_wf_spec(*node));
+                }
+                BoolNRA::Neg(p) => {
+                    let ghost rest = pending@;
+                    pending.push(p);
+                    proof { pending_nra_wf_push(rest, p); }
+                }
+                BoolNRA::Conj(p, q) | BoolNRA::Disj(p, q) => {
+                    let ghost rest = pending@;
+                    pending.push(q);
+                    proof { pending_nra_wf_push(rest, q); }
+                    let ghost with_right = pending@;
+                    pending.push(p);
+                    proof { pending_nra_wf_push(with_right, p); }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Runtime well-formedness check verifying every coefficient in the formula.
 pub fn bool_nra_is_wf(phi: &BoolNRA) -> (b: bool)
     ensures
         b == bool_nra_wf_spec(*phi),
@@ -360,12 +506,6 @@ pub fn trim_trailing_zeros(coeffs: &mut Vec<ExactRat>) {
     {
         coeffs.pop();
     }
-}
-
-/// Little-endian univariate rational polynomial `a_0 + a_1 z + ... + a_n z^n` (`CRV.UniPolyQ`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct UniPolyRat {
-    pub coeffs: Vec<ExactRat>,
 }
 
 impl UniPolyRat {
@@ -1674,15 +1814,6 @@ pub fn try_default_jth_root(p: &UniPolyRat, j_zero_based: usize) -> Option<Algeb
     default_jth_root(p, j_zero_based)
 }
 
-/// Univariate NRA Boolean formula (`CRV.BoolNRA`).
-pub enum BoolNRA {
-    Guard(bool),
-    Atom { poly: UniPolyRat, op: CmpOp },
-    Neg(Box<BoolNRA>),
-    Conj(Box<BoolNRA>, Box<BoolNRA>),
-    Disj(Box<BoolNRA>, Box<BoolNRA>),
-}
-
 impl_iter_ast! {
     ty: BoolNRA,
     eq: true,
@@ -1696,26 +1827,6 @@ impl_iter_ast! {
 }
 
 impl BoolNRA {
-    pub fn is_wf(&self) -> bool {
-        let mut stack = vec![self];
-        while let Some(node) = stack.pop() {
-            match node {
-                BoolNRA::Guard(_) => {}
-                BoolNRA::Atom { poly, .. } => {
-                    if !poly.coeffs.iter().all(exact_rat_is_wf) {
-                        return false;
-                    }
-                }
-                BoolNRA::Neg(p) => stack.push(p),
-                BoolNRA::Conj(p, q) | BoolNRA::Disj(p, q) => {
-                    stack.push(q);
-                    stack.push(p);
-                }
-            }
-        }
-        true
-    }
-
     fn eval_rat_wf(&self, z: &ExactRat) -> bool {
         enum Op<'a> {
             Enter(&'a BoolNRA),

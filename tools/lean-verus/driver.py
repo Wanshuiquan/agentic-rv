@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 import binding
+from baseline import ORIGINAL_EXTERNAL, ORIGINAL_OPAQUE
 from lean_build import HERE, build_imports
 from test_source import check_model_change
 
@@ -24,7 +25,9 @@ ENTRIES = [
     "LiaPhillyProofs", "LiaStructure", "Finite", "FiniteFallback",
     "LraStructure", "LraSubstitution", "LraViews", "LraCandidates", "LraSeparation",
     "LraAffine", "LraRuntime", "LraCollapseIndices", "LraTemplates", "LraVirtual",
-    "Trace", "TraceWindows", "TraceMembership", "Plans",
+    "Snapshot", "Trace", "TraceWindows", "TraceMembership", "Plans",
+    "Big", "NraPrimitives", "NraPlan", "Presburger", "PresburgerEnv", "PresburgerEval", "LiaAdmission",
+    "RealAst", "RealEval", "RealEnv", "RealExpr",
 ]
 REPORT = HERE / "COVERAGE.md"
 
@@ -37,6 +40,25 @@ def category(d):
     if d["uninterp"]:
         return "uninterp"
     return d["kind"]
+
+
+def require_defined(inventory):
+    opaque = [k for k, d in inventory.items()
+              if d["verus"] and d["kind"] == "spec"
+              and (d["uninterp"] or d["bodyless"] or d["external"])]
+    if opaque:
+        raise binding.BindingError("undefined or trusted specification: " + ", ".join(sorted(opaque)))
+
+
+def migration(inventory, records, opaque=ORIGINAL_OPAQUE, external=ORIGINAL_EXTERNAL):
+    """Count definitions and proof migrations, never removals or changes to pure Rust."""
+    missing = {k for k in opaque if k not in records or k not in inventory
+               or category(inventory[k]) != "spec"}
+    if missing:
+        raise binding.BindingError("missing former opaque specification: " + ", ".join(sorted(missing)))
+    verified = {k for k in external if k in records and k in inventory
+                and category(inventory[k]) == "exec"}
+    return verified
 
 
 def require_complete(inventory, records):
@@ -76,6 +98,21 @@ def report(modules, inventory, records):
         covered = Counter(c for k, c in subset if k in records)
         cells = [f"{covered[c]}/{counts[c]}" if counts[c] else "—" for c in groups]
         rows.append(f"| {mod or '**总计**'} | " + " | ".join(cells) + " |")
+    verified = migration(inventory, records)
+    rows.extend(["", "## 与 2fc1065 的对照", "",
+                 f"原有 {len(ORIGINAL_OPAQUE)} 个公开无解释规格均保留同名定义并接入生成器。"
+                 f"原有 {len(ORIGINAL_EXTERNAL)} 个公开外部函数中，{len(verified)} 个已转为由 Verus 检查实现的执行函数。"
+                 "删除、移出 Verus 或缺少生成来源的函数均不计入。"
+                 "下列数字按原始声明计算，新增规格与辅助函数不进入分子。", "",
+                 "| 模块 | 已定义原无解释规格 | 原外部函数已验证 / 原总数 |",
+                 "|---|---:|---:|"])
+    for mod in modules:
+        start = mod + "::"
+        specs, execs, total = [sum(k.startswith(start) for k in keys)
+                               for keys in (ORIGINAL_OPAQUE, verified, ORIGINAL_EXTERNAL)]
+        if specs or total:
+            cells = f"{execs}/{total}" if total else "—"
+            rows.append(f"| {mod} | {specs or '—'} | {cells} |")
     rows.extend(["", "## 直接来源", "",
                  "按生成器登记的主声明分组。原工程声明也可能使用专用翻译规则，"
                  "模型可能另有定理连接原工程。此表不统计已证明语义等价的数量。", "",
@@ -86,10 +123,11 @@ def report(modules, inventory, records):
         rows.append(f"| {origin} | " + " | ".join(str(counts[origin, c]) for c in groups[:4]) + " |")
     rows.extend(["", "## 已生成的声明", "",
                  "全量未覆盖项见运行后生成的 `.tmp/lean-verus/inventory.jsonl`。", "",
-                 "| Rust 声明 | 类别 | Lean 来源 | 编译入口 |", "|---|---|---|---|"])
+                 "| Rust 声明 | 类别 | Lean 来源 | 编译入口 | 2fc1065 |", "|---|---|---|---|---|"])
     for k, row in sorted(records.items()):
         emitter = row["emitter"]
-        rows.append(f"| `{k}` | {category(inventory[k])} | `{row['source']}` | [{emitter}]({emitter}) |")
+        prior = "uninterp" if k in ORIGINAL_OPAQUE else "external" if k in verified else ""
+        rows.append(f"| `{k}` | {category(inventory[k])} | `{row['source']}` | [{emitter}]({emitter}) | {prior} |")
     return ("\n".join(rows) + "\n").encode()
 
 
@@ -186,6 +224,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=WORK) as stage:
         changes, inventory = binding.plan(binary, SRC, Path(stage), records)
     save_inventory(inventory, records)
+    require_defined(inventory)
     content = report(sorted(p.stem for p in SRC.rglob("*.rs")), inventory, records)
     old = REPORT.read_bytes() if REPORT.exists() else b""
     if old != content:

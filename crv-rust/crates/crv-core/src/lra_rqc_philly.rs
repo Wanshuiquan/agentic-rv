@@ -11,7 +11,7 @@ use crate::compiler::{CTRAPlan, CompileError, ExecutableQuery};
 use crate::compiler::{ConstAffineAtom, ConstAffineExpr, NraEvalError, QueryPlan};
 #[cfg(verus_keep_ghost)]
 use crate::compiler::{
-    core_formula_min_env_spec, env_rat_wf, eval_lra_spec, eval_plan_spec, lra_query_min_env_spec,
+    core_formula_exact_env_spec, core_formula_min_env_spec, env_rat_wf, eval_lra_spec, eval_plan_spec, lra_query_min_env_spec,
 };
 use crate::formula::{ArithAtom, CoreFormula, Poly};
 use crate::interval::Interval;
@@ -407,13 +407,114 @@ pub ghost enum LraFormula {
     Binary(LraBinary, Box<LraFormula>, Box<LraFormula>),
 }
 
-/// Structural view of the existing opaque CoreFormula type. Indices are
-/// de Bruijn indices and relation names and arguments keep their Rust order.
-pub uninterp spec fn lra_formula_view(f: CoreFormula) -> LraFormula;
+/// Real constants represent rational values rather than their concrete storage.
+pub open spec fn lra_poly_view(p: Poly) -> LraPoly
+    decreases p,
+{
+    match p {
+        Poly::Var(v) => LraPoly::Var(v as int),
+        Poly::Const(q) => lra_const_view(q),
+        Poly::Add(l, r) => LraPoly::Add(Box::new(lra_poly_view(*l)), Box::new(lra_poly_view(*r))),
+        Poly::Sub(l, r) => LraPoly::Sub(Box::new(lra_poly_view(*l)), Box::new(lra_poly_view(*r))),
+        Poly::Mul(l, r) => LraPoly::Mul(Box::new(lra_poly_view(*l)), Box::new(lra_poly_view(*r))),
+    }
+}
 
-/// Structural view of an ExecutableQuery::Affine body. Represents scalar
-/// multiplication as a Mul with a left-hand Const and Project as ExR.
-pub uninterp spec fn lra_affine_query_view(body: ExecutableQuery) -> Option<LraFormula>;
+pub open spec fn lra_const_view(q: ExactRat) -> LraPoly {
+    if q.wf() { LraPoly::Const(lra_rat_value(q.view_rat())) } else { LraPoly::MalformedConst }
+}
+
+/// Formula view with the runtime's de Bruijn indices and relation argument order.
+pub open spec fn lra_formula_view(f: CoreFormula) -> LraFormula
+    decreases f,
+{
+    match f {
+        CoreFormula::Atom(a) => LraFormula::Atom(a.op, lra_poly_view(a.lhs), lra_poly_view(a.rhs)),
+        CoreFormula::Rel { rel, args } => LraFormula::Rel(rel@, Seq::new(args@.len(), |k: int| args@[k] as int)),
+        CoreFormula::Tp(v) => LraFormula::Tp(v as int),
+        CoreFormula::Neg(p) => LraFormula::Unary(LraUnary::Neg, Box::new(lra_formula_view(*p))),
+        CoreFormula::Conj(p, q) => LraFormula::Binary(LraBinary::Conj, Box::new(lra_formula_view(*p)), Box::new(lra_formula_view(*q))),
+        CoreFormula::Disj(p, q) => LraFormula::Binary(LraBinary::Disj, Box::new(lra_formula_view(*p)), Box::new(lra_formula_view(*q))),
+        CoreFormula::Prev(iv, p) => LraFormula::Unary(LraUnary::Prev(iv), Box::new(lra_formula_view(*p))),
+        CoreFormula::Once(iv, p) => LraFormula::Unary(LraUnary::Once(iv), Box::new(lra_formula_view(*p))),
+        CoreFormula::Since(iv, p, q) => LraFormula::Binary(LraBinary::Since(iv), Box::new(lra_formula_view(*p)), Box::new(lra_formula_view(*q))),
+        CoreFormula::Next(iv, p) => LraFormula::Unary(LraUnary::Next(iv), Box::new(lra_formula_view(*p))),
+        CoreFormula::Eventually(iv, p) => LraFormula::Unary(LraUnary::Eventually(iv), Box::new(lra_formula_view(*p))),
+        CoreFormula::Until(iv, p, q) => LraFormula::Binary(LraBinary::Until(iv), Box::new(lra_formula_view(*p)), Box::new(lra_formula_view(*q))),
+        CoreFormula::ExAdom(p) => LraFormula::Unary(LraUnary::ExAdom, Box::new(lra_formula_view(*p))),
+        CoreFormula::ExR(p) => LraFormula::Unary(LraUnary::ExR, Box::new(lra_formula_view(*p))),
+    }
+}
+
+pub open spec fn lra_affine_poly_view(p: ConstAffineExpr) -> LraPoly
+    decreases p,
+{
+    match p {
+        ConstAffineExpr::Const(q) => lra_const_view(q),
+        ConstAffineExpr::Var(v) => LraPoly::Var(v as int),
+        ConstAffineExpr::Add(l, r) => LraPoly::Add(Box::new(lra_affine_poly_view(*l)), Box::new(lra_affine_poly_view(*r))),
+        ConstAffineExpr::Sub(l, r) => LraPoly::Sub(Box::new(lra_affine_poly_view(*l)), Box::new(lra_affine_poly_view(*r))),
+        ConstAffineExpr::Smul(l, r) => LraPoly::Mul(Box::new(lra_const_view(l)), Box::new(lra_affine_poly_view(*r))),
+    }
+}
+
+pub open spec fn lra_affine_var(expr: ConstAffineExpr) -> Option<int> {
+    match expr {
+        ConstAffineExpr::Var(v) => Some(v as int),
+        _ => None,
+    }
+}
+
+pub open spec fn lra_affine_unary(op: LraUnary, part: Option<LraFormula>) -> Option<LraFormula> {
+    match part {
+        Some(p) => Some(LraFormula::Unary(op, Box::new(p))),
+        None => None,
+    }
+}
+
+pub open spec fn lra_affine_binary(
+    op: LraBinary, a: Option<LraFormula>, b: Option<LraFormula>,
+) -> Option<LraFormula> {
+    match (a, b) {
+        (Some(p), Some(q)) => Some(LraFormula::Binary(op, Box::new(p), Box::new(q))),
+        _ => None,
+    }
+}
+
+/// Compiler-normalized relation leaves use variable arguments. Manually assembled
+/// affine query leaves also allow expressions and have no corresponding CoreFormula.
+pub open spec fn lra_query_formula_view(q: QueryPlan) -> Option<LraFormula>
+    decreases q,
+{
+    match q {
+        QueryPlan::Atom(a) => Some(LraFormula::Atom(a.op, lra_affine_poly_view(a.lhs), lra_affine_poly_view(a.rhs))),
+        QueryPlan::Rel { rel, args } => if forall|k: int| 0 <= k < args@.len() ==> #[trigger] lra_affine_var(args@[k]).is_some() {
+            Some(LraFormula::Rel(rel@, Seq::new(args@.len(), |k: int| lra_affine_var(args@[k]).unwrap())))
+        } else {
+            None
+        },
+        QueryPlan::Tp(v) => Some(LraFormula::Tp(v as int)),
+        QueryPlan::Neg(p) => lra_affine_unary(LraUnary::Neg, lra_query_formula_view(*p)),
+        QueryPlan::Conj(p, q) => lra_affine_binary(LraBinary::Conj, lra_query_formula_view(*p), lra_query_formula_view(*q)),
+        QueryPlan::Disj(p, q) => lra_affine_binary(LraBinary::Disj, lra_query_formula_view(*p), lra_query_formula_view(*q)),
+        QueryPlan::Prev(iv, p) => lra_affine_unary(LraUnary::Prev(iv), lra_query_formula_view(*p)),
+        QueryPlan::Once(iv, p) => lra_affine_unary(LraUnary::Once(iv), lra_query_formula_view(*p)),
+        QueryPlan::Since(iv, p, q) => lra_affine_binary(LraBinary::Since(iv), lra_query_formula_view(*p), lra_query_formula_view(*q)),
+        QueryPlan::Next(iv, p) => lra_affine_unary(LraUnary::Next(iv), lra_query_formula_view(*p)),
+        QueryPlan::Eventually(iv, p) => lra_affine_unary(LraUnary::Eventually(iv), lra_query_formula_view(*p)),
+        QueryPlan::Until(iv, p, q) => lra_affine_binary(LraBinary::Until(iv), lra_query_formula_view(*p), lra_query_formula_view(*q)),
+        QueryPlan::Adom(p) => lra_affine_unary(LraUnary::ExAdom, lra_query_formula_view(*p)),
+        QueryPlan::Project(p) => lra_affine_unary(LraUnary::ExR, lra_query_formula_view(*p)),
+    }
+}
+
+/// Projection of an affine executable query back to the source formula grammar.
+pub open spec fn lra_affine_query_view(body: ExecutableQuery) -> Option<LraFormula> {
+    match body {
+        ExecutableQuery::Affine(q) => lra_query_formula_view(q),
+        _ => None,
+    }
+}
 
 pub open spec fn lra_rat_value(q: (int, int)) -> real {
     (q.0 as real) / (q.1 as real)
@@ -1405,13 +1506,104 @@ pub open spec fn lra_philly_compiled_spec(sep_tp: bool, f: CoreFormula, plan: Lr
         #[trigger] lra_philly_eval_sound_spec(f, plan, trace, anchor, env)
 }
 
-/// Check whether f contains zero real quantifiers.
-#[verifier::external_body] /* STAGE3_FILL_EXEC_BODY; Lean: CRV::lraNoExR */
-#[allow(unused_variables)]
-pub fn is_no_ex_r(f: &CoreFormula) -> (result: bool)
-    ensures result == is_no_ex_r_spec(*f),
+spec fn lra_no_ex_r_formula_size(f: CoreFormula) -> nat
+    decreases f,
 {
-    is_no_ex_r_impl(f)
+    match f {
+        CoreFormula::Neg(p)
+        | CoreFormula::Prev(_, p)
+        | CoreFormula::Once(_, p)
+        | CoreFormula::Next(_, p)
+        | CoreFormula::Eventually(_, p)
+        | CoreFormula::ExAdom(p)
+        | CoreFormula::ExR(p) => 1 + lra_no_ex_r_formula_size(*p),
+        CoreFormula::Conj(p, q)
+        | CoreFormula::Disj(p, q)
+        | CoreFormula::Since(_, p, q)
+        | CoreFormula::Until(_, p, q) => 1 + lra_no_ex_r_formula_size(*p) + lra_no_ex_r_formula_size(*q),
+        _ => 1,
+    }
+}
+
+spec fn lra_no_ex_r_work_size(work: Seq<&CoreFormula>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { lra_no_ex_r_work_size(work.drop_last()) + lra_no_ex_r_formula_size(*work.last()) }
+}
+
+spec fn lra_no_ex_r_pending(work: Seq<&CoreFormula>) -> bool {
+    forall|i: int| 0 <= i < work.len() ==> #[trigger] is_no_ex_r_spec(*work[i])
+}
+
+proof fn lemma_lra_no_ex_r_push(work: Seq<&CoreFormula>, node: &CoreFormula)
+    ensures
+        lra_no_ex_r_pending(work.push(node)) == (lra_no_ex_r_pending(work) && is_no_ex_r_spec(*node)),
+        lra_no_ex_r_work_size(work.push(node)) == lra_no_ex_r_work_size(work) + lra_no_ex_r_formula_size(*node),
+{
+    assert(work.push(node).drop_last() =~= work);
+    if lra_no_ex_r_pending(work.push(node)) {
+        assert(is_no_ex_r_spec(*work.push(node)[work.len() as int]));
+        assert forall|i: int| 0 <= i < work.len() implies #[trigger] is_no_ex_r_spec(*work[i]) by {
+            assert(work[i] == work.push(node)[i]);
+            assert(is_no_ex_r_spec(*work.push(node)[i]));
+        }
+    }
+}
+
+/// Check whether f contains zero real quantifiers with an explicit work stack.
+pub fn is_no_ex_r(f: &CoreFormula) -> (result: bool)
+    ensures
+        result == is_no_ex_r_spec(*f),
+{
+    let mut work: Vec<&CoreFormula> = Vec::new();
+    work.push(f);
+    proof {
+        lemma_lra_no_ex_r_push(Seq::empty(), f);
+    }
+    while work.len() > 0
+        invariant
+            lra_no_ex_r_pending(work@) == is_no_ex_r_spec(*f),
+        decreases lra_no_ex_r_work_size(work@),
+    {
+        let ghost before = work@;
+        let node = work.pop().unwrap();
+        let ghost remaining = work@;
+        proof {
+            assert(before =~= remaining.push(node));
+            lemma_lra_no_ex_r_push(remaining, node);
+        }
+        match node {
+            CoreFormula::ExR(_) => return false,
+            CoreFormula::Neg(p)
+            | CoreFormula::Prev(_, p)
+            | CoreFormula::Once(_, p)
+            | CoreFormula::Next(_, p)
+            | CoreFormula::Eventually(_, p)
+            | CoreFormula::ExAdom(p) => {
+                let p = &**p;
+                work.push(p);
+                proof {
+                    lemma_lra_no_ex_r_push(remaining, p);
+                }
+            },
+            CoreFormula::Conj(p, q)
+            | CoreFormula::Disj(p, q)
+            | CoreFormula::Since(_, p, q)
+            | CoreFormula::Until(_, p, q) => {
+                let p = &**p;
+                let q = &**q;
+                work.push(q);
+                work.push(p);
+                proof {
+                    lemma_lra_no_ex_r_push(remaining, q);
+                    lemma_lra_no_ex_r_push(remaining.push(q), p);
+                }
+            },
+            CoreFormula::Atom(_) | CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {},
+        }
+    }
+    true
 }
 
 /// Check constant-coefficient linearity in every real binder.
@@ -1464,6 +1656,15 @@ pub fn rqc_collapse_lra_philly(
     collapse_formula(sep_tp, f)
 }
 
+// The runtime records saturated requirements but the Philly compiler checks
+// the exact width before converting it to usize, including at the last index.
+proof fn lemma_lra_tp_env_limit()
+    ensures
+        core_formula_min_env_spec(CoreFormula::Tp(usize::MAX)) == usize::MAX,
+        core_formula_exact_env_spec(CoreFormula::Tp(usize::MAX)) == (usize::MAX as nat) + 1,
+{
+}
+
 /// Trace-independent LRA Philly RQC and CTRA compilation.
 #[verifier::external_body] /* STAGE3_FILL_EXEC_BODY; Lean: CRV::compileLraPhillyRqc, CRV::compileLraPhillyRqc_sound */
 #[allow(unused_variables)]
@@ -1474,14 +1675,15 @@ pub fn compile_lra_philly_rqc(
     ensures
         match lra_philly_input_error_spec(sep_tp, *f) {
             Some(error) => result == Err(error),
+            None if core_formula_exact_env_spec(*f) > usize::MAX =>
+                result == Err(LraPhillyRqcError::BinderIndexOverflow),
             None => match result {
                 Ok(plan) => lra_philly_compiled_spec(sep_tp, *f, plan),
                 Err(LraPhillyRqcError::Compile(CompileError::NonAffineProduct)) =>
                     lra_compile_body(rqc_collapse_lra_philly_spec(sep_tp, *f)).is_none(),
                 Err(error) => matches!(error, LraPhillyRqcError::BinderIndexOverflow
                     | LraPhillyRqcError::BinderIndexUnderflow)
-                    && (!lra_collapse_indices_fit(sep_tp, lra_formula_view(*f))
-                        || core_formula_min_env_spec(*f) > usize::MAX),
+                    && !lra_collapse_indices_fit(sep_tp, lra_formula_view(*f)),
             },
         },
 {
@@ -1632,22 +1834,6 @@ fn rebuild_formula(branch: FormulaBranch<'_, CoreFormula>) -> CoreFormula {
             }
         }
     }
-}
-
-fn is_no_ex_r_impl(f: &CoreFormula) -> bool {
-    let mut work = vec![f];
-    while let Some(node) = work.pop() {
-        match formula_branch(node) {
-            Some(FormulaBranch::Unary(Unary::ExR, _)) => return false,
-            Some(FormulaBranch::Unary(_, body)) => work.push(body),
-            Some(FormulaBranch::Binary(_, lhs, rhs)) => {
-                work.push(rhs);
-                work.push(lhs);
-            }
-            None => {}
-        }
-    }
-    true
 }
 
 fn check_scoped_formula(

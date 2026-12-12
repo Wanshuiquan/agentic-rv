@@ -20,7 +20,9 @@ use crate::lia_compiler::{
 use crate::lia_rqc::cmp_eval_int_spec;
 use crate::num::ExactRat;
 #[cfg(verus_keep_ghost)]
-use crate::num::{rat_eq, rat_le, rat_wf, rat_zero};
+use crate::num::{rat_add, rat_eq, rat_le, rat_wf, rat_zero};
+#[cfg(verus_keep_ghost)]
+use crate::interval::{Interval, RightBound};
 use crate::rqc::CmpOp;
 use crate::trace::exact_rat_is_wf;
 #[cfg(verus_keep_ghost)]
@@ -76,9 +78,8 @@ pub struct LiaPhillyCollapsedPlan {
     pub(crate) min_env_len: usize,
 }
 
-// The compiler exposes the Rust AST and snapshot types to Verus as opaque types.
-// These ghost views define the contracts of the six executable entrypoints.
-// Their Rust bodies traverse the corresponding constructors and tuples.
+// These ghost projections read the same AST and snapshot storage as the
+// iterative Rust implementation. They retain the data used by the contracts.
 
 /// Polynomial shape retaining exactly the data used by `IntPoly.LinearIn`.
 pub ghost enum IntPolyLinearityView {
@@ -100,7 +101,26 @@ pub ghost enum IntFormulaBinderView {
     ExZ(Box<IntFormulaBinderView>),
 }
 
-pub uninterp spec fn int_formula_binder_view(f: IntFormula) -> IntFormulaBinderView;
+pub open spec fn int_formula_binder_view(f: IntFormula) -> IntFormulaBinderView
+    decreases f,
+{
+    match f {
+        IntFormula::Atom(a) => presburger_atom_binder_view(a),
+        IntFormula::Rel { .. } => IntFormulaBinderView::Rel,
+        IntFormula::Tp(v) => IntFormulaBinderView::Tp(v),
+        IntFormula::Neg(p)
+            | IntFormula::Prev(_, p)
+            | IntFormula::Once(_, p)
+            | IntFormula::Next(_, p)
+            | IntFormula::Eventually(_, p) => IntFormulaBinderView::Unary(Box::new(int_formula_binder_view(*p))),
+        IntFormula::Conj(p, q)
+            | IntFormula::Disj(p, q)
+            | IntFormula::Since(_, p, q)
+            | IntFormula::Until(_, p, q) => IntFormulaBinderView::Binary(Box::new(int_formula_binder_view(*p)), Box::new(int_formula_binder_view(*q))),
+        IntFormula::ExAdom(p) => IntFormulaBinderView::ExAdom(Box::new(int_formula_binder_view(*p))),
+        IntFormula::ExZ(p) => IntFormulaBinderView::ExZ(Box::new(int_formula_binder_view(*p))),
+    }
+}
 
 /// For an affine body, retain the constructors relevant to `LiaQueryPlan.NoProject`.
 pub ghost enum LiaQueryProjectView {
@@ -111,18 +131,207 @@ pub ghost enum LiaQueryProjectView {
 }
 
 /// `Some` identifies an `Affine` executable body and exposes its query shape.
-pub uninterp spec fn lia_affine_query_view(q: LiaExecutableQuery) -> Option<LiaQueryProjectView>;
+pub open spec fn lia_affine_query_view(q: LiaExecutableQuery) -> Option<LiaQueryProjectView> {
+    match q {
+        LiaExecutableQuery::Affine(p) => Some(presburger_query_project_view(p)),
+        LiaExecutableQuery::Parametric(_)
+            | LiaExecutableQuery::Neg(_)
+            | LiaExecutableQuery::Conj(_, _)
+            | LiaExecutableQuery::Disj(_, _)
+            | LiaExecutableQuery::Adom(_)
+            | LiaExecutableQuery::Prev(_, _)
+            | LiaExecutableQuery::Next(_, _)
+            | LiaExecutableQuery::Once(_, _)
+            | LiaExecutableQuery::Eventually(_, _)
+            | LiaExecutableQuery::Since(_, _, _)
+            | LiaExecutableQuery::Until(_, _, _) => None,
+    }
+}
 
 /// Whether a snapshot contains the integer in any relation tuple.
-pub uninterp spec fn int_snapshot_contains_spec(snapshot: IntSnapshot, value: int) -> bool;
+pub open spec fn int_snapshot_contains_spec(snapshot: IntSnapshot, value: int) -> bool {
+    let rels = snapshot.relations_spec();
+    exists|r: int, row: int, col: int|
+        0 <= r < rels.len() && 0 <= row < rels[r].1@.len() && 0 <= col < rels[r].1@[row]@.len()
+            && #[trigger] rels[r].1@[row]@[col].view_int() == value
+}
 
 /// Input checks used by `CRV.compileLiaPhillyRqcWith`.
-pub uninterp spec fn int_formula_intervals_wf_spec(f: IntFormula) -> bool;
-pub uninterp spec fn int_formula_guarded_adom_spec(f: IntFormula) -> bool;
-pub uninterp spec fn int_formula_horizon_spec(f: IntFormula) -> (Option<ExactRat>, Option<ExactRat>);
+pub open spec fn int_formula_intervals_wf_spec(f: IntFormula) -> bool
+    decreases f,
+{
+    match f {
+        IntFormula::Atom(_)
+            | IntFormula::Rel { .. }
+            | IntFormula::Tp(_) => true,
+        IntFormula::Neg(p)
+            | IntFormula::ExAdom(p)
+            | IntFormula::ExZ(p) => int_formula_intervals_wf_spec(*p),
+        IntFormula::Conj(p, q)
+            | IntFormula::Disj(p, q) => (int_formula_intervals_wf_spec(*p) && int_formula_intervals_wf_spec(*q)),
+        IntFormula::Prev(i, p)
+            | IntFormula::Once(i, p)
+            | IntFormula::Next(i, p)
+            | IntFormula::Eventually(i, p) => (i.well_formed_spec() && int_formula_intervals_wf_spec(*p)),
+        IntFormula::Since(i, p, q)
+            | IntFormula::Until(i, p, q) => (i.well_formed_spec() && (int_formula_intervals_wf_spec(*p) && int_formula_intervals_wf_spec(*q))),
+    }
+}
+pub open spec fn int_formula_guarded_adom_spec(f: IntFormula) -> bool
+    decreases f,
+{
+    match f {
+        IntFormula::Atom(_)
+            | IntFormula::Rel { .. }
+            | IntFormula::Tp(_) => true,
+        IntFormula::Neg(p)
+            | IntFormula::Prev(_, p)
+            | IntFormula::Once(_, p)
+            | IntFormula::Next(_, p)
+            | IntFormula::Eventually(_, p)
+            | IntFormula::ExZ(p) => int_formula_guarded_adom_spec(*p),
+        IntFormula::ExAdom(p) => (int_formula_guarded_adom_spec(*p) && presburger_int_binds_at(0, *p)),
+        IntFormula::Conj(p, q)
+            | IntFormula::Disj(p, q)
+            | IntFormula::Since(_, p, q)
+            | IntFormula::Until(_, p, q) => (int_formula_guarded_adom_spec(*p) && int_formula_guarded_adom_spec(*q)),
+    }
+}
+pub open spec fn int_formula_horizon_spec(f: IntFormula) -> (Option<(int, int)>, Option<(int, int)>) {
+    if int_formula_intervals_wf_spec(f) { presburger_horizon(f) } else { (None, None) }
+}
 
 /// Every congruence modulus is positive, as checked by `IntFormula::all_moduli_valid`.
-pub uninterp spec fn int_formula_moduli_valid_spec(f: IntFormula) -> bool;
+pub open spec fn int_formula_moduli_valid_spec(f: IntFormula) -> bool
+    decreases f,
+{
+    match f {
+        IntFormula::Atom(a) => presburger_atom_moduli_valid(a),
+        IntFormula::Rel { .. }
+            | IntFormula::Tp(_) => true,
+        IntFormula::Neg(p)
+            | IntFormula::ExAdom(p)
+            | IntFormula::ExZ(p)
+            | IntFormula::Prev(_, p)
+            | IntFormula::Once(_, p)
+            | IntFormula::Next(_, p)
+            | IntFormula::Eventually(_, p) => int_formula_moduli_valid_spec(*p),
+        IntFormula::Conj(p, q)
+            | IntFormula::Disj(p, q)
+            | IntFormula::Since(_, p, q)
+            | IntFormula::Until(_, p, q) => (int_formula_moduli_valid_spec(*p) && int_formula_moduli_valid_spec(*q)),
+    }
+}
+
+pub open spec fn presburger_poly_binder_view(f: IntPoly) -> IntPolyLinearityView
+    decreases f,
+{
+    match f {
+        IntPoly::Const(_) => IntPolyLinearityView::Const,
+        IntPoly::Var(v) => IntPolyLinearityView::Var(v),
+        IntPoly::Add(p, q)
+            | IntPoly::Sub(p, q) => IntPolyLinearityView::AddOrSub(Box::new(presburger_poly_binder_view(*p)), Box::new(presburger_poly_binder_view(*q))),
+        IntPoly::Mul(p, q) => IntPolyLinearityView::Mul(Box::new(presburger_poly_binder_view(*p)), Box::new(presburger_poly_binder_view(*q))),
+    }
+}
+
+pub open spec fn presburger_atom_binder_view(f: IntArithAtom) -> IntFormulaBinderView {
+    match f {
+        IntArithAtom::Cmp { lhs: p, rhs: q, .. } => IntFormulaBinderView::Cmp(presburger_poly_binder_view(p), presburger_poly_binder_view(q)),
+        IntArithAtom::Congr { expr: p, .. } => IntFormulaBinderView::Congr(presburger_poly_binder_view(p)),
+    }
+}
+
+pub open spec fn presburger_query_project_view(f: LiaQueryPlan) -> LiaQueryProjectView
+    decreases f,
+{
+    match f {
+        LiaQueryPlan::Atom(_)
+            | LiaQueryPlan::Rel { .. }
+            | LiaQueryPlan::Tp(_) => LiaQueryProjectView::Leaf,
+        LiaQueryPlan::Neg(p)
+            | LiaQueryPlan::Adom(p)
+            | LiaQueryPlan::Prev(_, p)
+            | LiaQueryPlan::Once(_, p)
+            | LiaQueryPlan::Next(_, p)
+            | LiaQueryPlan::Eventually(_, p) => LiaQueryProjectView::Unary(Box::new(presburger_query_project_view(*p))),
+        LiaQueryPlan::Conj(p, q)
+            | LiaQueryPlan::Disj(p, q)
+            | LiaQueryPlan::Since(_, p, q)
+            | LiaQueryPlan::Until(_, p, q) => LiaQueryProjectView::Binary(Box::new(presburger_query_project_view(*p)), Box::new(presburger_query_project_view(*q))),
+        LiaQueryPlan::Project(_) => LiaQueryProjectView::Project,
+    }
+}
+
+pub open spec fn presburger_atom_moduli_valid(f: IntArithAtom) -> bool {
+    match f {
+        IntArithAtom::Cmp { .. } => true,
+        IntArithAtom::Congr { modulus, .. } => 0 < modulus,
+    }
+}
+
+pub open spec fn presburger_int_binds_at(depth: nat, f: IntFormula) -> bool
+    decreases f,
+{
+    match f {
+        IntFormula::Atom(_)
+            | IntFormula::Tp(_)
+            | IntFormula::Neg(_) => false,
+        IntFormula::Rel { args, .. } => exists|k: int| 0 <= k < args@.len() && (#[trigger] args@[k]) as nat == depth,
+        IntFormula::Conj(p, q) => (presburger_int_binds_at(depth, *p) || presburger_int_binds_at(depth, *q)),
+        IntFormula::Disj(p, q) => (presburger_int_binds_at(depth, *p) && presburger_int_binds_at(depth, *q)),
+        IntFormula::Prev(_, p)
+            | IntFormula::Once(_, p)
+            | IntFormula::Next(_, p)
+            | IntFormula::Eventually(_, p) => presburger_int_binds_at(depth, *p),
+        IntFormula::Since(_, _, q)
+            | IntFormula::Until(_, _, q) => presburger_int_binds_at(depth, *q),
+        IntFormula::ExAdom(p)
+            | IntFormula::ExZ(p) => presburger_int_binds_at(depth + 1, *p),
+    }
+}
+
+pub open spec fn presburger_horizon(f: IntFormula) -> (Option<(int, int)>, Option<(int, int)>)
+    decreases f,
+{
+    match f {
+        IntFormula::Atom(_)
+            | IntFormula::Rel { .. }
+            | IntFormula::Tp(_) => (Some(rat_zero()), Some(rat_zero())),
+        IntFormula::Neg(p)
+            | IntFormula::ExAdom(p)
+            | IntFormula::ExZ(p) => presburger_horizon(*p),
+        IntFormula::Conj(p, q)
+            | IntFormula::Disj(p, q) => (presburger_horizon_max(presburger_horizon(*p).0, presburger_horizon(*q).0), presburger_horizon_max(presburger_horizon(*p).1, presburger_horizon(*q).1)),
+        IntFormula::Prev(i, p)
+            | IntFormula::Once(i, p) => (presburger_horizon_add(presburger_upper_span(i), presburger_horizon(*p).0), presburger_horizon(*p).1),
+        IntFormula::Since(i, p, q) => (presburger_horizon_add(presburger_upper_span(i), presburger_horizon_max(presburger_horizon(*p).0, presburger_horizon(*q).0)), presburger_horizon_max(presburger_horizon(*p).1, presburger_horizon(*q).1)),
+        IntFormula::Next(i, p)
+            | IntFormula::Eventually(i, p) => (presburger_horizon(*p).0, presburger_horizon_add(presburger_upper_span(i), presburger_horizon(*p).1)),
+        IntFormula::Until(i, p, q) => (presburger_horizon_max(presburger_horizon(*p).0, presburger_horizon(*q).0), presburger_horizon_add(presburger_upper_span(i), presburger_horizon_max(presburger_horizon(*p).1, presburger_horizon(*q).1))),
+    }
+}
+
+pub open spec fn presburger_horizon_add(a: Option<(int, int)>, b: Option<(int, int)>) -> Option<(int, int)> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(rat_add(x, y)),
+        _ => None,
+    }
+}
+
+pub open spec fn presburger_horizon_max(a: Option<(int, int)>, b: Option<(int, int)>) -> Option<(int, int)> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if rat_le(x, y) { y } else { x }),
+        _ => None,
+    }
+}
+
+pub open spec fn presburger_upper_span(i: Interval) -> Option<(int, int)> {
+    match i.right {
+        RightBound::Infinite => None,
+        RightBound::Finite(b) => Some(b.view_rat()),
+    }
+}
 
 pub open spec fn no_ex_z_view(f: IntFormulaBinderView) -> bool
     decreases f,
@@ -794,9 +1003,9 @@ pub fn compile_lia_philly_rqc(
         } else {
             match int_formula_horizon_spec(*f) {
                 (Some(past), Some(future)) =>
-                    !(rat_wf(past.view_rat()) && rat_wf(future.view_rat())
-                        && rat_le(rat_zero(), past.view_rat())
-                        && rat_le(rat_zero(), future.view_rat()))
+                    !(rat_wf(past) && rat_wf(future)
+                        && rat_le(rat_zero(), past)
+                        && rat_le(rat_zero(), future))
                     ==> res == Err(LiaPhillyRqcError::Compile(LiaCompileError::MalformedInterval)),
                 _ => true,
             }
@@ -816,8 +1025,8 @@ pub fn compile_lia_philly_rqc(
                 && int_formula_guarded_adom_spec(*f)
                 && (match int_formula_horizon_spec(*f) {
                     (Some(past), Some(future)) =>
-                        rat_eq(past.view_rat(), plan.past_spec().view_rat())
-                            && rat_eq(future.view_rat(), plan.future_spec().view_rat()),
+                        rat_eq(past, plan.past_spec().view_rat())
+                            && rat_eq(future, plan.future_spec().view_rat()),
                     _ => false,
                 })
                 && (forall|t: IntIndexedTrace, i: usize, env: Seq<ExactInt>|

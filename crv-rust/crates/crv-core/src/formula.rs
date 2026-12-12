@@ -36,6 +36,8 @@ impl fmt::Display for VarRenameError {
 
 impl std::error::Error for VarRenameError {}
 
+verus! {
+
 /// Arithmetic polynomial over real-valued variables.
 pub enum Poly {
     Const(ExactRat),
@@ -44,6 +46,8 @@ pub enum Poly {
     Sub(Box<Poly>, Box<Poly>),
     Mul(Box<Poly>, Box<Poly>),
 }
+
+} // verus!
 
 impl_iter_ast! {
     ty: Poly,
@@ -388,13 +392,18 @@ impl Poly {
     }
 }
 
+verus! {
+
 /// Arithmetic comparison atom over `Poly`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[verifier::allow(autoderive_clone_without_spec)]
 pub struct ArithAtom {
     pub op: CmpOp,
     pub lhs: Poly,
     pub rhs: Poly,
 }
+
+} // verus!
 
 impl ArithAtom {
     pub fn new(op: CmpOp, lhs: Poly, rhs: Poly) -> Self {
@@ -559,6 +568,8 @@ pub fn interval_upper_span(interval: &Interval) -> (res: Option<ExactRat>)
 
 } // verus!
 
+verus! {
+
 /// Two-sided Extended MFOLTL formula matching `CRV.CoreFormula` in `crv-lean/CrvBase.lean`.
 pub enum CoreFormula {
     Atom(ArithAtom),
@@ -576,6 +587,8 @@ pub enum CoreFormula {
     ExAdom(Box<CoreFormula>),
     ExR(Box<CoreFormula>),
 }
+
+} // verus!
 
 impl_iter_ast! {
     ty: CoreFormula,

@@ -12,11 +12,11 @@ use crate::int_num::{ExactInt, lcm_checked_usize};
 use crate::lia_compiler::LiaCompileError;
 use crate::rqc::CmpOp;
 
+verus! {
+
 /// Maximum congruence LCM period allowed for finite cut-neighborhood enumeration
 /// on non-conjunctive Presburger formulas (`Disj`/`Neg` mixing congruences).
 pub const MAX_LIA_ENUM_PERIOD: usize = 16_384;
-
-verus! {
 
 pub open spec fn cmp_eval_int_spec(op: CmpOp, x: int, y: int) -> bool {
     match op {

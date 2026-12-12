@@ -11,14 +11,82 @@ use num_rational::BigRational;
 use num_traits::{Signed, ToPrimitive, Zero};
 use vstd::prelude::*;
 
-/// Arbitrary-precision rational fallback wrapper treated as an opaque external type by Verus.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BigRat(pub BigRational);
+use crate::int_num::SignedLimbs;
+
+/// The immutable num-rational backend. Its arithmetic remains at the
+/// existing trusted boundary; the Verus view uses actual signed limbs.
+
+/// Construct a big value via the original tuple-style call syntax. Preserve
+/// raw numerator and denominator values, including malformed denominators.
+#[allow(non_snake_case)]
+pub fn BigRat(value: BigRational) -> BigRat {
+    fn digits(value: &BigInt) -> SignedLimbs {
+        let (sign, digits) = value.to_u32_digits();
+        SignedLimbs::from_digits(sign == num_bigint::Sign::Minus, digits)
+    }
+    let numerator = digits(value.numer());
+    let denominator = digits(value.denom());
+    BigRat {
+        inner: Box::new(BigRatData { raw: (value,), numerator, denominator }),
+    }
+}
+
+impl std::ops::Deref for BigRat {
+    type Target = (BigRational,);
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner.raw
+    }
+}
+
+impl Clone for BigRat {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Box::new(BigRatData {
+                raw: (self.0.clone(),),
+                numerator: self.inner.numerator.clone(),
+                denominator: self.inner.denominator.clone(),
+            }),
+        }
+    }
+}
+
+impl fmt::Debug for BigRat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BigRat").field(&self.0).finish()
+    }
+}
+
+impl PartialEq for BigRat {
+    fn eq(&self, rhs: &Self) -> bool {
+        self.0.eq(&rhs.0)
+    }
+}
+
+impl Eq for BigRat {}
+
+impl PartialOrd for BigRat {
+    fn partial_cmp(&self, rhs: &Self) -> Option<Ordering> {
+        Some(self.cmp(rhs))
+    }
+}
+
+impl Ord for BigRat {
+    fn cmp(&self, rhs: &Self) -> Ordering {
+        self.0.cmp(&rhs.0)
+    }
+}
+
+impl std::hash::Hash for BigRat {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl BigRat {
     pub fn from_i128_pair(num: i128, den: i128) -> Self {
         assert!(den != 0, "denominator must be non-zero");
-        Self(BigRational::new(BigInt::from(num), BigInt::from(den)))
+        BigRat(BigRational::new(BigInt::from(num), BigInt::from(den)))
     }
 
     pub fn num_bigint(&self) -> &BigInt {
@@ -85,10 +153,49 @@ verus! {
 #[allow(dead_code)]
 #[verifier::external_type_specification]
 #[verifier::external_body]
-pub struct ExBigRat(BigRat);
+#[verifier::reject_recursive_types(T)]
+pub struct ExBigRatio<T>(num_rational::Ratio<T>);
 
-/// Ghost mathematical interpretation of `BigRat` as `(numerator, denominator)` with `denominator > 0`.
-pub uninterp spec fn big_rat_view(b: BigRat) -> (int, int);
+struct BigRatData {
+    raw: (BigRational,),
+    numerator: SignedLimbs,
+    denominator: SignedLimbs,
+}
+
+pub struct BigRat {
+    inner: Box<BigRatData>,
+}
+
+pub open spec fn big_rat_view(b: BigRat) -> (int, int) {
+    b.value_spec()
+}
+
+impl BigRat {
+    pub closed spec fn value_spec(&self) -> (int, int) {
+        (self.inner.numerator.value(), self.inner.denominator.value())
+    }
+
+    pub fn den_is_positive(&self) -> (b: bool)
+        ensures
+            b <==> (self.value_spec().1 > 0),
+    {
+        self.inner.denominator.is_positive()
+    }
+
+    fn numer_is_zero(&self) -> (b: bool)
+        ensures
+            b <==> (self.value_spec().0 == 0),
+    {
+        self.inner.numerator.is_zero()
+    }
+
+    fn numer_is_positive(&self) -> (b: bool)
+        ensures
+            b <==> (self.value_spec().0 > 0),
+    {
+        self.inner.numerator.is_positive()
+    }
+}
 
 pub open spec fn rat_wf(r: (int, int)) -> bool {
     r.1 > 0
@@ -208,7 +315,6 @@ impl ExactRat {
         ExactRat::Small { num: 1, den: 1 }
     }
 
-    #[verifier::external_body]
     pub fn is_zero(&self) -> (b: bool)
         requires
             self.wf(),
@@ -217,11 +323,10 @@ impl ExactRat {
     {
         match self {
             ExactRat::Small { num, den } => *den > 0 && *num == 0,
-            ExactRat::Big(r) => r.0.denom().is_positive() && r.0.numer().is_zero(),
+            ExactRat::Big(r) => r.den_is_positive() && r.numer_is_zero(),
         }
     }
 
-    #[verifier::external_body]
     pub fn is_positive(&self) -> (b: bool)
         requires
             self.wf(),
@@ -230,7 +335,7 @@ impl ExactRat {
     {
         match self {
             ExactRat::Small { num, den } => *den > 0 && *num > 0,
-            ExactRat::Big(r) => r.0.denom().is_positive() && r.0.is_positive(),
+            ExactRat::Big(r) => r.den_is_positive() && r.numer_is_positive(),
         }
     }
 
@@ -813,6 +918,37 @@ impl fmt::Display for ExactRat {
             write!(f, "{}", r.numer())
         } else {
             write!(f, "{}/{}", r.numer(), r.denom())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_big_rat_limbs_preserve_noncanonical_denominators() {
+        let huge = BigInt::from(1u8) << 161usize;
+        let parts = [
+            (BigInt::from(0u8), BigInt::from(0u8)),
+            (BigInt::from(1u8), BigInt::from(0u8)),
+            (BigInt::from(1u8), BigInt::from(-2i8)),
+            (BigInt::from(-1i8), -huge.clone()),
+            (BigInt::from(0u8), huge.clone()),
+            (huge.clone(), &huge + 1u8),
+            (-huge.clone(), &huge + 1u8),
+            (BigInt::from(8u8), BigInt::from(24u8)),
+        ];
+        for (num, den) in parts {
+            let b = BigRat(BigRational::new_raw(num.clone(), den.clone()));
+            assert_eq!(b.num_bigint(), &num);
+            assert_eq!(b.den_bigint(), &den);
+            assert_eq!(b.den_is_positive(), den.is_positive());
+            let x = ExactRat::Big(b.clone());
+            assert_eq!(x.is_zero(), den.is_positive() && num.is_zero());
+            assert_eq!(x.is_positive(), den.is_positive() && num.is_positive());
+            assert_eq!(b.0.numer(), &num);
+            assert_eq!(b.0.denom(), &den);
         }
     }
 }

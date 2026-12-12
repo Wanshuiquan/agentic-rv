@@ -9,10 +9,10 @@ use vstd::prelude::*;
 use crate::compiler::{CompileError, NraEvalError};
 use crate::nra_rqc::{BoolNRA, Sign3, UniPolyRat, cmp_holds_sign, nra_decide_1};
 #[cfg(verus_keep_ghost)]
-use crate::nra_rqc::{bool_nra_wf_spec, nra_decide_1_spec};
+use crate::nra_rqc::{bool_nra_wf_spec, cmp_holds_sign_spec, neg_sign_spec, nra_decide_1_spec, sign_of_rat_spec};
 use crate::num::ExactRat;
 #[cfg(verus_keep_ghost)]
-use crate::num::rat_le;
+use crate::num::{rat_eq, rat_le, rat_zero};
 use crate::rqc::CmpOp;
 use crate::trace::exact_rat_is_wf;
 
@@ -103,7 +103,46 @@ pub open spec fn kleene3_consistent_spec(v: IntervalBool3, truth: bool) -> bool 
 }
 
 /// `CRV.evalTailSignPos` when `positive_inf` is true and `CRV.evalTailSignNeg` otherwise.
-pub uninterp spec fn tail_sign_spec(phi: BoolNRA, positive_inf: bool) -> bool;
+pub open spec fn nra_trim_coeffs_spec(coeffs: Seq<ExactRat>) -> Seq<ExactRat>
+    decreases coeffs.len(),
+{
+    if coeffs.len() == 0 {
+        coeffs
+    } else {
+        let tail = nra_trim_coeffs_spec(coeffs.drop_first());
+        if tail.len() == 0 && rat_eq(coeffs[0].view_rat(), rat_zero()) {
+            tail
+        } else {
+            seq![coeffs[0]] + tail
+        }
+    }
+}
+
+pub open spec fn nra_tail_sign_poly_spec(coeffs: Seq<ExactRat>, positive_inf: bool) -> Sign3 {
+    let trimmed = nra_trim_coeffs_spec(coeffs);
+    if trimmed.len() == 0 {
+        Sign3::Zero
+    } else {
+        let leading = sign_of_rat_spec(trimmed.last().view_rat());
+        if positive_inf || (trimmed.len() - 1) % 2 == 0 {
+            leading
+        } else {
+            neg_sign_spec(leading)
+        }
+    }
+}
+
+pub open spec fn tail_sign_spec(phi: BoolNRA, positive_inf: bool) -> bool
+    decreases phi,
+{
+    match phi {
+        BoolNRA::Guard(b) => b,
+        BoolNRA::Atom { poly, op } => cmp_holds_sign_spec(op, nra_tail_sign_poly_spec(poly.coeffs@, positive_inf)),
+        BoolNRA::Neg(p) => !tail_sign_spec(*p, positive_inf),
+        BoolNRA::Conj(p, q) => tail_sign_spec(*p, positive_inf) && tail_sign_spec(*q, positive_inf),
+        BoolNRA::Disj(p, q) => tail_sign_spec(*p, positive_inf) || tail_sign_spec(*q, positive_inf),
+    }
+}
 
 /// `CRV.tail_sign_pos_sound` and `CRV.tail_sign_neg_sound` provide witnesses for
 /// `CRV.nraDecide1_sound` at the corresponding Cauchy bounds.

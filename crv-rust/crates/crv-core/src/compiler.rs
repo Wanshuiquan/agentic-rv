@@ -9,9 +9,20 @@ use vstd::prelude::*;
 
 use crate::formula::{ArithAtom, CoreFormula, Poly, VarId, var_req_at_depth};
 use crate::interval::Interval;
+#[cfg(verus_keep_ghost)]
+use crate::interval::RightBound;
+#[cfg(verus_keep_ghost)]
+use crate::lra_rqc_philly::{
+    LraBinary, LraFormula, LraPoly, LraUnary, lra_affine_poly_view, lra_formula_view, lra_poly_view,
+    lra_poly_wf, lra_rat_value,
+};
+#[cfg(verus_keep_ghost)]
+use crate::trace::{snapshot_contains_real, snapshot_holds_spec, window_bounds};
 use crate::num::ExactRat;
 use crate::rqc::{BoolLRA, CmpOp, LinearAtom1D, RqcTierUsed, tiered_decide_1};
 use crate::trace::{IndexedTrace, exact_rat_is_wf};
+
+verus! {
 
 /// Executable constant-coefficient affine expression over `VarId` (`ConstAffineExpr`).
 pub enum ConstAffineExpr {
@@ -21,6 +32,8 @@ pub enum ConstAffineExpr {
     Sub(Box<ConstAffineExpr>, Box<ConstAffineExpr>),
     Smul(ExactRat, Box<ConstAffineExpr>),
 }
+
+} // verus!
 
 impl_iter_ast! {
     ty: ConstAffineExpr,
@@ -434,12 +447,17 @@ impl ConstAffineExpr {
     }
 }
 
+verus! {
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[verifier::allow(autoderive_clone_without_spec)]
 pub struct ConstAffineAtom {
     pub op: CmpOp,
     pub lhs: ConstAffineExpr,
     pub rhs: ConstAffineExpr,
 }
+
+} // verus!
 
 fn cmp_op_neg(op: CmpOp) -> CmpOp {
     match op {
@@ -554,6 +572,8 @@ impl ConstAffineAtom {
     }
 }
 
+verus! {
+
 /// Quantifier-free linear Boolean formula (`QFLinearFormula`).
 pub enum QFLinearFormula {
     Atom(ConstAffineAtom),
@@ -561,6 +581,8 @@ pub enum QFLinearFormula {
     Conj(Box<QFLinearFormula>, Box<QFLinearFormula>),
     Disj(Box<QFLinearFormula>, Box<QFLinearFormula>),
 }
+
+} // verus!
 
 fn trivial_qf_linear_leaf() -> QFLinearFormula {
     QFLinearFormula::Atom(ConstAffineAtom {
@@ -1765,13 +1787,18 @@ pub fn and_all<I: IntoIterator<Item = QFLinearFormula>>(it: I) -> QFLinearFormul
     }
 }
 
+verus! {
+
 /// Parametric atom linear in variable `0` after outer variables are instantiated (`ParametricAtom`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[verifier::allow(autoderive_clone_without_spec)]
 pub struct ParametricAtom {
     pub slope: Option<Poly>,
     pub bound: Poly,
     pub op: CmpOp,
 }
+
+} // verus!
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParamSplit {
@@ -1926,12 +1953,16 @@ impl ParametricAtom {
     }
 }
 
+verus! {
+
 pub enum ParametricMatrix {
     Atom(ParametricAtom),
     Neg(Box<ParametricMatrix>),
     Conj(Box<ParametricMatrix>, Box<ParametricMatrix>),
     Disj(Box<ParametricMatrix>, Box<ParametricMatrix>),
 }
+
+} // verus!
 
 fn trivial_parametric_matrix_leaf() -> ParametricMatrix {
     ParametricMatrix::Atom(ParametricAtom {
@@ -2105,6 +2136,8 @@ impl ParametricMatrix {
     }
 }
 
+verus! {
+
 pub enum QueryPlan {
     Atom(ConstAffineAtom),
     Rel { rel: String, args: Vec<ConstAffineExpr> },
@@ -2121,6 +2154,8 @@ pub enum QueryPlan {
     Eventually(Interval, Box<QueryPlan>),
     Until(Interval, Box<QueryPlan>, Box<QueryPlan>),
 }
+
+} // verus!
 
 impl_iter_ast! {
     ty: QueryPlan,
@@ -2454,6 +2489,8 @@ impl QueryPlan {
     }
 }
 
+verus! {
+
 pub enum ExecutableQuery {
     Affine(QueryPlan),
     Parametric(ParametricMatrix),
@@ -2468,6 +2505,8 @@ pub enum ExecutableQuery {
     Since(Interval, Box<ExecutableQuery>, Box<ExecutableQuery>),
     Until(Interval, Box<ExecutableQuery>, Box<ExecutableQuery>),
 }
+
+} // verus!
 
 fn trivial_exec_query_leaf() -> ExecutableQuery {
     ExecutableQuery::Affine(QueryPlan::Tp(0))
@@ -2572,21 +2611,13 @@ pub enum CompileError {
     UnguardedAdom,
 }
 
-#[allow(dead_code)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExExecutableQuery(ExecutableQuery);
-
-#[allow(dead_code)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExCoreFormula(CoreFormula);
-
 pub open spec fn env_rat_wf(env: Seq<ExactRat>) -> bool {
     forall|k: int| 0 <= k < env.len() ==> (#[trigger] env[k]).wf()
 }
 
-pub uninterp spec fn lra_query_wf_spec(q: ExecutableQuery) -> bool;
+pub open spec fn lra_query_wf_spec(q: ExecutableQuery) -> bool {
+    lra_eval_tree_wf(lra_query_eval_tree(q))
+}
 
 #[verifier::external_body]
 pub fn lra_query_is_wf(q: &ExecutableQuery) -> (b: bool)
@@ -2660,15 +2691,320 @@ impl CTRAPlan {
     }
 }
 
-pub uninterp spec fn eval_lra_spec(f: CoreFormula, trace: IndexedTrace, i: usize, env: Seq<ExactRat>) -> bool;
+/// Shared interpretation of rational environments as real valuations.
+pub open spec fn core_lra_real_env(env: Seq<ExactRat>) -> Seq<real> {
+    Seq::new(env.len(), |i: int| lra_rat_value(env[i].view_rat()))
+}
 
-pub uninterp spec fn eval_plan_spec(plan: CTRAPlan, trace: IndexedTrace, i: usize, env: Seq<ExactRat>) -> bool;
+pub open spec fn lra_real_poly_eval(p: LraPoly, env: Seq<real>) -> Option<real>
+    decreases p,
+{
+    match p {
+        LraPoly::Var(v) => if 0 <= v < env.len() { Some(env[v]) } else { None },
+        LraPoly::Const(r) => Some(r),
+        LraPoly::Add(l, r) => match (lra_real_poly_eval(*l, env), lra_real_poly_eval(*r, env)) {
+            (Some(a), Some(b)) => Some(a + b),
+            _ => None,
+        },
+        LraPoly::Sub(l, r) => match (lra_real_poly_eval(*l, env), lra_real_poly_eval(*r, env)) {
+            (Some(a), Some(b)) => Some(a - b),
+            _ => None,
+        },
+        LraPoly::Mul(l, r) => match (lra_real_poly_eval(*l, env), lra_real_poly_eval(*r, env)) {
+            (Some(a), Some(b)) => Some(a * b),
+            _ => None,
+        },
+        LraPoly::MalformedConst => None,
+    }
+}
 
-pub uninterp spec fn formula_past_only_spec(f: CoreFormula) -> bool;
+pub open spec fn lra_real_cmp(op: CmpOp, l: real, r: real) -> bool {
+    match op {
+        CmpOp::Eq => l == r,
+        CmpOp::Ne => l != r,
+        CmpOp::Lt => l < r,
+        CmpOp::Le => l <= r,
+        CmpOp::Gt => r < l,
+        CmpOp::Ge => r <= l,
+    }
+}
 
-pub uninterp spec fn core_formula_min_env_spec(f: CoreFormula) -> nat;
+pub open spec fn lra_real_interval(i: Interval, d: real) -> bool {
+    let l = lra_rat_value(i.left.view_rat());
+    (if i.left_open { l < d } else { l <= d })
+        && match i.right {
+            RightBound::Infinite => true,
+            RightBound::Finite(q) => {
+                let r = lra_rat_value(q.view_rat());
+                if i.right_open { d < r } else { d <= r }
+            },
+        }
+}
 
-pub uninterp spec fn lra_query_min_env_spec(q: ExecutableQuery) -> nat;
+pub open spec fn lra_real_matrix(m: ParametricMatrix, env: Seq<real>, z: real) -> bool
+    decreases m,
+{
+    match m {
+        ParametricMatrix::Atom(a) => {
+            let slope = match a.slope {
+                Some(p) => lra_real_poly_eval(lra_poly_view(p), env),
+                None => Some(0 as real),
+            };
+            match (slope, lra_real_poly_eval(lra_poly_view(a.bound), env)) {
+                (Some(s), Some(b)) => lra_real_cmp(a.op, s * z, b),
+                _ => false,
+            }
+        },
+        ParametricMatrix::Neg(p) => !lra_real_matrix(*p, env, z),
+        ParametricMatrix::Conj(p, q) => lra_real_matrix(*p, env, z) && lra_real_matrix(*q, env, z),
+        ParametricMatrix::Disj(p, q) => lra_real_matrix(*p, env, z) || lra_real_matrix(*q, env, z),
+    }
+}
+
+/// Evaluation nodes shared by source formulas and the compiled query grammar.
+/// Compiled relation arguments can be affine expressions rather than bare variables.
+#[cfg(verus_keep_ghost)]
+pub ghost enum LraEvalTree {
+    Atom(CmpOp, LraPoly, LraPoly),
+    Rel(Seq<char>, Seq<LraPoly>),
+    Tp(int),
+    Matrix(ParametricMatrix),
+    Unary(LraUnary, Box<LraEvalTree>),
+    Binary(LraBinary, Box<LraEvalTree>, Box<LraEvalTree>),
+}
+
+pub open spec fn lra_formula_eval_tree(f: LraFormula) -> LraEvalTree
+    decreases f,
+{
+    match f {
+        LraFormula::Atom(op, l, r) => LraEvalTree::Atom(op, l, r),
+        LraFormula::Rel(rel, args) => LraEvalTree::Rel(rel, Seq::new(args.len(), |k: int| LraPoly::Var(args[k]))),
+        LraFormula::Tp(v) => LraEvalTree::Tp(v),
+        LraFormula::Unary(op, p) => LraEvalTree::Unary(op, Box::new(lra_formula_eval_tree(*p))),
+        LraFormula::Binary(op, p, q) => LraEvalTree::Binary(op, Box::new(lra_formula_eval_tree(*p)), Box::new(lra_formula_eval_tree(*q))),
+    }
+}
+
+pub open spec fn lra_eval_active_domain(t: IndexedTrace, a: real, lo: int, hi: int) -> bool {
+    exists|j: int| lo <= j < hi && #[trigger] snapshot_contains_real(t.snapshots_spec()[j], a)
+}
+
+pub open spec fn lra_eval_tree(
+    f: LraEvalTree, t: IndexedTrace, i: int, env: Seq<real>, lo: int, hi: int,
+) -> bool
+    decreases f,
+{
+    let ts = t.ts_spec();
+    let snapshots = t.snapshots_spec();
+    let time = |j: int| lra_rat_value(ts[j].view_rat());
+    match f {
+        LraEvalTree::Atom(op, l, r) => match (lra_real_poly_eval(l, env), lra_real_poly_eval(r, env)) {
+            (Some(x), Some(y)) => lra_real_cmp(op, x, y),
+            _ => false,
+        },
+        LraEvalTree::Rel(rel, args) => (forall|k: int| 0 <= k < args.len() ==> #[trigger] lra_real_poly_eval(args[k], env).is_some())
+                && snapshot_holds_spec(snapshots[i], rel, Seq::new(args.len(), |k: int|
+                    lra_real_poly_eval(args[k], env).unwrap())),
+        LraEvalTree::Tp(v) => 0 <= v < env.len() && ((t.base_idx_spec() as int + i) as real) == env[v],
+        LraEvalTree::Unary(LraUnary::Neg, p) => !(lra_eval_tree(*p, t, i, env, lo, hi)),
+        LraEvalTree::Binary(LraBinary::Conj, p, q) => (lra_eval_tree(*p, t, i, env, lo, hi) && lra_eval_tree(*q, t, i, env, lo, hi)),
+        LraEvalTree::Binary(LraBinary::Disj, p, q) => (lra_eval_tree(*p, t, i, env, lo, hi) || lra_eval_tree(*q, t, i, env, lo, hi)),
+        LraEvalTree::Unary(LraUnary::Prev(iv), p) => (lo < i && (lra_real_interval(iv, time(i) - time(i - 1)) && lra_eval_tree(*p, t, i - 1, env, lo, hi))),
+        LraEvalTree::Unary(LraUnary::Once(iv), p) => (exists|j: int| lo <= j < hi && ((j <= i) && (lra_real_interval(iv, time(i) - time(j)) && #[trigger] lra_eval_tree(*p, t, j, env, lo, hi)))),
+        LraEvalTree::Binary(LraBinary::Since(iv), p, q) => (exists|j: int| lo <= j < hi && ((j <= i) && (lra_real_interval(iv, time(i) - time(j)) && (#[trigger] lra_eval_tree(*q, t, j, env, lo, hi) && (forall|k: int| 0 <= k < hi && lo <= k ==> ((j < k) ==> ((k <= i) ==> #[trigger] lra_eval_tree(*p, t, k, env, lo, hi)))))))),
+        LraEvalTree::Unary(LraUnary::Next(iv), p) => (i + 1 < hi && (lra_real_interval(iv, time(i + 1) - time(i)) && lra_eval_tree(*p, t, i + 1, env, lo, hi))),
+        LraEvalTree::Unary(LraUnary::Eventually(iv), p) => (exists|j: int| lo <= j < hi && ((i <= j) && (lra_real_interval(iv, time(j) - time(i)) && #[trigger] lra_eval_tree(*p, t, j, env, lo, hi)))),
+        LraEvalTree::Binary(LraBinary::Until(iv), p, q) => (exists|j: int| lo <= j < hi && ((i <= j) && (lra_real_interval(iv, time(j) - time(i)) && (#[trigger] lra_eval_tree(*q, t, j, env, lo, hi) && (forall|k: int| 0 <= k < hi && lo <= k ==> ((i <= k) ==> ((k < j) ==> #[trigger] lra_eval_tree(*p, t, k, env, lo, hi)))))))),
+        LraEvalTree::Unary(LraUnary::ExAdom, p) => (exists|a: real| (lra_eval_active_domain(t, a, lo, hi) && #[trigger] lra_eval_tree(*p, t, i, seq![a] + env, lo, hi))),
+        LraEvalTree::Unary(LraUnary::ExR, p) => (exists|a: real| #[trigger] lra_eval_tree(*p, t, i, seq![a] + env, lo, hi)),
+        LraEvalTree::Matrix(m) => exists|z: real| lra_real_matrix(m, env, z),
+    }
+}
+
+/// Satisfaction on a contiguous inclusive-exclusive range, in original trace coordinates.
+pub open spec fn eval_lra_formula_bounds(
+    f: LraFormula, t: IndexedTrace, i: int, env: Seq<real>, lo: int, hi: int,
+) -> bool {
+    0 <= lo <= i < hi <= t.ts_spec().len() && hi <= t.snapshots_spec().len()
+        && lra_eval_tree(lra_formula_eval_tree(f), t, i, env, lo, hi)
+}
+
+pub open spec fn eval_lra_spec(f: CoreFormula, trace: IndexedTrace, i: usize, env: Seq<ExactRat>) -> bool {
+    eval_lra_formula_bounds(
+        lra_formula_view(f), trace, i as int, core_lra_real_env(env), 0, trace.ts_spec().len() as int,
+    )
+}
+
+pub open spec fn lra_affine_eval_tree(q: QueryPlan) -> LraEvalTree
+    decreases q,
+{
+    match q {
+        QueryPlan::Atom(a) => LraEvalTree::Atom(a.op, lra_affine_poly_view(a.lhs), lra_affine_poly_view(a.rhs)),
+        QueryPlan::Rel { rel, args } => LraEvalTree::Rel(rel@, Seq::new(args@.len(), |k: int| lra_affine_poly_view(args@[k]))),
+        QueryPlan::Tp(v) => LraEvalTree::Tp(v as int),
+        QueryPlan::Neg(p) => LraEvalTree::Unary(LraUnary::Neg, Box::new(lra_affine_eval_tree(*p))),
+        QueryPlan::Conj(p, q) => LraEvalTree::Binary(LraBinary::Conj, Box::new(lra_affine_eval_tree(*p)), Box::new(lra_affine_eval_tree(*q))),
+        QueryPlan::Disj(p, q) => LraEvalTree::Binary(LraBinary::Disj, Box::new(lra_affine_eval_tree(*p)), Box::new(lra_affine_eval_tree(*q))),
+        QueryPlan::Prev(iv, p) => LraEvalTree::Unary(LraUnary::Prev(iv), Box::new(lra_affine_eval_tree(*p))),
+        QueryPlan::Once(iv, p) => LraEvalTree::Unary(LraUnary::Once(iv), Box::new(lra_affine_eval_tree(*p))),
+        QueryPlan::Since(iv, p, q) => LraEvalTree::Binary(LraBinary::Since(iv), Box::new(lra_affine_eval_tree(*p)), Box::new(lra_affine_eval_tree(*q))),
+        QueryPlan::Next(iv, p) => LraEvalTree::Unary(LraUnary::Next(iv), Box::new(lra_affine_eval_tree(*p))),
+        QueryPlan::Eventually(iv, p) => LraEvalTree::Unary(LraUnary::Eventually(iv), Box::new(lra_affine_eval_tree(*p))),
+        QueryPlan::Until(iv, p, q) => LraEvalTree::Binary(LraBinary::Until(iv), Box::new(lra_affine_eval_tree(*p)), Box::new(lra_affine_eval_tree(*q))),
+        QueryPlan::Adom(p) => LraEvalTree::Unary(LraUnary::ExAdom, Box::new(lra_affine_eval_tree(*p))),
+        QueryPlan::Project(p) => LraEvalTree::Unary(LraUnary::ExR, Box::new(lra_affine_eval_tree(*p))),
+    }
+}
+
+pub open spec fn lra_query_eval_tree(q: ExecutableQuery) -> LraEvalTree
+    decreases q,
+{
+    match q {
+        ExecutableQuery::Affine(p) => lra_affine_eval_tree(p),
+        ExecutableQuery::Parametric(m) => LraEvalTree::Matrix(m),
+        ExecutableQuery::Neg(p) => LraEvalTree::Unary(LraUnary::Neg, Box::new(lra_query_eval_tree(*p))),
+        ExecutableQuery::Adom(p) => LraEvalTree::Unary(LraUnary::ExAdom, Box::new(lra_query_eval_tree(*p))),
+        ExecutableQuery::Prev(iv, p) => LraEvalTree::Unary(LraUnary::Prev(iv), Box::new(lra_query_eval_tree(*p))),
+        ExecutableQuery::Next(iv, p) => LraEvalTree::Unary(LraUnary::Next(iv), Box::new(lra_query_eval_tree(*p))),
+        ExecutableQuery::Once(iv, p) => LraEvalTree::Unary(LraUnary::Once(iv), Box::new(lra_query_eval_tree(*p))),
+        ExecutableQuery::Eventually(iv, p) => LraEvalTree::Unary(LraUnary::Eventually(iv), Box::new(lra_query_eval_tree(*p))),
+        ExecutableQuery::Conj(p, q) => LraEvalTree::Binary(LraBinary::Conj, Box::new(lra_query_eval_tree(*p)), Box::new(lra_query_eval_tree(*q))),
+        ExecutableQuery::Disj(p, q) => LraEvalTree::Binary(LraBinary::Disj, Box::new(lra_query_eval_tree(*p)), Box::new(lra_query_eval_tree(*q))),
+        ExecutableQuery::Since(iv, p, q) => LraEvalTree::Binary(LraBinary::Since(iv), Box::new(lra_query_eval_tree(*p)), Box::new(lra_query_eval_tree(*q))),
+        ExecutableQuery::Until(iv, p, q) => LraEvalTree::Binary(LraBinary::Until(iv), Box::new(lra_query_eval_tree(*p)), Box::new(lra_query_eval_tree(*q))),
+    }
+}
+
+pub open spec fn lra_matrix_wf(m: ParametricMatrix) -> bool
+    decreases m,
+{
+    match m {
+        ParametricMatrix::Atom(a) => lra_poly_wf(lra_poly_view(a.bound)) && match a.slope { Some(p) => lra_poly_wf(lra_poly_view(p)), None => true },
+        ParametricMatrix::Neg(p) => lra_matrix_wf(*p),
+        ParametricMatrix::Conj(p, q) | ParametricMatrix::Disj(p, q) => lra_matrix_wf(*p) && lra_matrix_wf(*q),
+    }
+}
+
+pub open spec fn lra_eval_tree_wf(f: LraEvalTree) -> bool
+    decreases f,
+{
+    match f {
+        LraEvalTree::Atom(_, l, r) => lra_poly_wf(l) && lra_poly_wf(r),
+        LraEvalTree::Rel(_, args) => forall|k: int| 0 <= k < args.len() ==> #[trigger] lra_poly_wf(args[k]),
+        LraEvalTree::Tp(_) => true,
+        LraEvalTree::Matrix(m) => lra_matrix_wf(m),
+        LraEvalTree::Unary(op, p) => lra_eval_tree_wf(*p) && match op {
+            LraUnary::Prev(iv) | LraUnary::Once(iv) | LraUnary::Next(iv) | LraUnary::Eventually(iv) =>
+                iv.well_formed_spec(),
+            _ => true,
+        },
+        LraEvalTree::Binary(op, p, q) => lra_eval_tree_wf(*p) && lra_eval_tree_wf(*q) && match op {
+            LraBinary::Since(iv) | LraBinary::Until(iv) => iv.well_formed_spec(),
+            _ => true,
+        },
+    }
+}
+
+pub open spec fn eval_plan_spec(plan: CTRAPlan, trace: IndexedTrace, i: usize, env: Seq<ExactRat>) -> bool {
+    exists|lo: int, hi: int|
+        #[trigger] window_bounds(trace.ts_spec(), i as int, plan.past_spec(), plan.future_spec(), lo, hi)
+        && hi <= trace.snapshots_spec().len()
+        && lra_eval_tree(lra_query_eval_tree(plan.body_spec()), trace, i as int, core_lra_real_env(env), lo, hi)
+}
+
+pub open spec fn lra_past_only(f: LraFormula) -> bool
+    decreases f,
+{
+    match f {
+        LraFormula::Atom(_, _, _)
+            | LraFormula::Rel(_, _)
+            | LraFormula::Tp(_) => true,
+        LraFormula::Unary(LraUnary::Neg, p)
+            | LraFormula::Unary(LraUnary::Prev(_), p)
+            | LraFormula::Unary(LraUnary::Once(_), p)
+            | LraFormula::Unary(LraUnary::ExAdom, p)
+            | LraFormula::Unary(LraUnary::ExR, p) => lra_past_only(*p),
+        LraFormula::Binary(LraBinary::Conj, p, q)
+            | LraFormula::Binary(LraBinary::Disj, p, q)
+            | LraFormula::Binary(LraBinary::Since(_), p, q) => lra_past_only(*p) && lra_past_only(*q),
+        LraFormula::Unary(LraUnary::Next(_), _)
+            | LraFormula::Unary(LraUnary::Eventually(_), _)
+            | LraFormula::Binary(LraBinary::Until(_), _, _) => false,
+    }
+}
+
+pub open spec fn formula_past_only_spec(f: CoreFormula) -> bool {
+    lra_past_only(lra_formula_view(f))
+}
+
+pub open spec fn lra_var_need(v: int, depth: nat, cap: nat) -> nat {
+    if v < depth {
+        0
+    } else if v - (depth as int) + 1 > cap {
+        cap
+    } else {
+        (v - (depth as int) + 1) as nat
+    }
+}
+
+pub open spec fn lra_need_max(a: nat, b: nat) -> nat {
+    if a < b { b } else { a }
+}
+
+pub open spec fn lra_needs_max(args: Seq<nat>) -> nat
+    decreases args.len(),
+{
+    if args.len() == 0 { 0 }
+    else { lra_need_max(args[0], lra_needs_max(args.drop_first())) }
+}
+
+pub open spec fn lra_poly_need(p: LraPoly, depth: nat, cap: nat) -> nat
+    decreases p,
+{
+    match p {
+        LraPoly::Const(_) | LraPoly::MalformedConst => 0,
+        LraPoly::Var(v) => lra_var_need(v, depth, cap),
+        LraPoly::Add(l, r) | LraPoly::Sub(l, r) | LraPoly::Mul(l, r) => lra_need_max(lra_poly_need(*l, depth, cap), lra_poly_need(*r, depth, cap)),
+    }
+}
+
+pub open spec fn lra_matrix_need(m: ParametricMatrix, depth: nat, cap: nat) -> nat
+    decreases m,
+{
+    match m {
+        ParametricMatrix::Atom(a) => lra_need_max(match a.slope { Some(p) => lra_poly_need(lra_poly_view(p), depth, cap), None => 0 }, lra_poly_need(lra_poly_view(a.bound), depth, cap)),
+        ParametricMatrix::Neg(p) => lra_matrix_need(*p, depth, cap),
+        ParametricMatrix::Conj(p, q) | ParametricMatrix::Disj(p, q) => lra_need_max(lra_matrix_need(*p, depth, cap), lra_matrix_need(*q, depth, cap)),
+    }
+}
+
+pub open spec fn lra_eval_tree_need(f: LraEvalTree, depth: nat, cap: nat) -> nat
+    decreases f,
+{
+    match f {
+        LraEvalTree::Atom(_, l, r) => lra_need_max(lra_poly_need(l, depth, cap), lra_poly_need(r, depth, cap)),
+        LraEvalTree::Rel(_, args) => lra_needs_max(Seq::new(args.len(), |k: int| lra_poly_need(args[k], depth, cap))),
+        LraEvalTree::Tp(v) => lra_var_need(v, depth, cap),
+        LraEvalTree::Matrix(m) => lra_matrix_need(m, depth, cap),
+        LraEvalTree::Unary(op, p) => match op {
+            LraUnary::ExAdom | LraUnary::ExR => lra_eval_tree_need(*p, depth + 1, cap),
+            _ => lra_eval_tree_need(*p, depth, cap),
+        },
+        LraEvalTree::Binary(_, p, q) => lra_need_max(lra_eval_tree_need(*p, depth, cap), lra_eval_tree_need(*q, depth, cap)),
+    }
+}
+
+pub open spec fn core_formula_min_env_spec(f: CoreFormula) -> nat {
+    lra_eval_tree_need(lra_formula_eval_tree(lra_formula_view(f)), 0, usize::MAX as nat)
+}
+
+pub open spec fn core_formula_exact_env_spec(f: CoreFormula) -> nat {
+    lra_eval_tree_need(lra_formula_eval_tree(lra_formula_view(f)), 0, (usize::MAX as nat) + 1)
+}
+
+pub open spec fn lra_query_min_env_spec(q: ExecutableQuery) -> nat {
+    lra_eval_tree_need(lra_query_eval_tree(q), 0, usize::MAX as nat)
+}
 
 /// Trace-independent CTRA compilation (`CRV.compileLRA`, `CRV.compileLRA_sound`).
 #[verifier::external_body]

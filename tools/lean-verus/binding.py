@@ -37,7 +37,7 @@ def read_output(lines, origin):
                 or any(not isinstance(v, str) or (not v and k != "owner") for k, v in row.items())
                 or not row["module"].isascii() or not row["module"].isidentifier()
                 or row["kind"] not in ("spec", "exec", "proof")
-                or not row["code"].startswith("pub ") or row["code"].endswith("\n")):
+                or not row["code"].startswith(("pub ", "pub(crate) ")) or row["code"].endswith("\n")):
             raise BindingError(f"{origin}: invalid generated declaration: {row}")
         count += 1
         yield row
@@ -63,7 +63,8 @@ class Patch:
 def replacement(src, decl, record):
     k = key(decl)
     if (not decl["verus"] or decl["bodyless"] or decl["uninterp"]
-            or decl["restricted"] or decl["module_path"] or decl["trait_impl"]
+            or decl["restricted"] != record["code"].startswith("pub(crate) ")
+            or decl["module_path"] or decl["trait_impl"]
             or decl["kind"] != record["kind"]):
         raise BindingError(f"{k}: unsupported target or wrong mode")
     start = decl["start"]

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import binding
-from driver import WORK, build_index, require_complete
+from driver import WORK, build_index, migration, require_complete, require_defined
 
 SOURCE = """// 中文 and fake braces in comments should not shift the edits.
 verus! {
@@ -66,6 +66,35 @@ class BindingTests(unittest.TestCase):
         require_complete(inventory, keys)
         with self.assertRaisesRegex(binding.BindingError, "test::B::run"):
             require_complete(inventory, keys - {"test::B::run"})
+
+    def test_opaque_spec_rejected_even_without_generator(self):
+        inventory = binding.index(self.binary, self.src)
+        with self.assertRaisesRegex(binding.BindingError, "test::opaque"):
+            require_defined(inventory)
+        del inventory["test::opaque"]
+        require_defined(inventory)
+        inventory["test::A::bit"]["external"] = True
+        with self.assertRaisesRegex(binding.BindingError, "test::A::bit"):
+            require_defined(inventory)
+
+    def test_restricted_slots_preserve_visibility(self):
+        self.file.write_text(SOURCE.replace("pub open spec", "pub(crate) open spec"))
+        restricted = record("bit", "pub(crate) open spec fn bit(x: bool) -> bool { x }", kind="spec")
+        self.assertEqual(list(binding.read_output(json.dumps(restricted), "fixture")), [restricted])
+        after = self.plan(restricted)[self.file][1]
+        self.assertIn(b"pub(crate) open spec fn bit(x: bool) -> bool { x }", after)
+        restricted["code"] = restricted["code"].replace("pub(crate)", "pub")
+        with self.assertRaises(binding.BindingError):
+            self.plan(restricted)
+
+    def test_migration_counts_only_generated_nonexternal_bodies(self):
+        inventory = binding.index(self.binary, self.src)
+        prior = {"test::trusted", "test::A::run", "test::B::run", "test::outside", "test::removed"}
+        generated = prior - {"test::B::run"}
+        self.assertEqual(migration(inventory, generated, set(), prior), {"test::A::run"})
+        with self.assertRaisesRegex(binding.BindingError, "missing former opaque"):
+            migration(inventory, generated, {"test::A::bit"}, prior)
+        self.assertEqual(migration(inventory, {"test::A::bit"}, {"test::A::bit"}, prior), set())
 
     def test_round_trip(self):
         spec = record("bit", "pub open spec fn bit(x: bool) -> bool { x }", kind="spec")

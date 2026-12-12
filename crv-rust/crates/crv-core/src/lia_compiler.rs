@@ -27,9 +27,17 @@ use crate::num::{rat_add, rat_eq, rat_le, rat_lt, rat_sub, rat_zero};
 use crate::rqc::CmpOp;
 use crate::trace::exact_rat_is_wf;
 #[cfg(verus_keep_ghost)]
+use crate::lia_rqc::cmp_eval_int_spec;
+#[cfg(verus_keep_ghost)]
+use crate::lia_rqc_philly::int_snapshot_contains_spec;
+#[cfg(verus_keep_ghost)]
+use crate::trace::window_bounds;
+#[cfg(verus_keep_ghost)]
 use crate::trace::{
     lemma_rat_add_window_bounds, lemma_rat_sub_window_bounds, monotone_times_spec,
 };
+
+verus! {
 
 /// Integer arithmetic polynomial over integer-valued variables (`CRV.IntPoly`).
 pub enum IntPoly {
@@ -39,6 +47,8 @@ pub enum IntPoly {
     Sub(Box<IntPoly>, Box<IntPoly>),
     Mul(Box<IntPoly>, Box<IntPoly>),
 }
+
+} // verus!
 
 impl_iter_ast! {
     ty: IntPoly,
@@ -318,8 +328,11 @@ impl IntPoly {
     }
 }
 
+verus! {
+
 /// Integer comparison or modulo-congruence atom over `IntPoly` (`CRV.IntArithAtom`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[verifier::allow(autoderive_clone_without_spec)]
 pub enum IntArithAtom {
     Cmp {
         op: CmpOp,
@@ -332,6 +345,8 @@ pub enum IntArithAtom {
         rem: ExactInt,
     },
 }
+
+} // verus!
 
 impl IntArithAtom {
     pub fn cmp(op: CmpOp, lhs: IntPoly, rhs: IntPoly) -> Self {
@@ -417,10 +432,27 @@ impl IntArithAtom {
     }
 }
 
+verus! {
+
 /// Integer snapshot at one timepoint (`IntIndexedTrace` row store).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[verifier::allow(autoderive_clone_without_spec)]
 pub struct IntSnapshot {
     pub(crate) relations: Vec<(String, Vec<Vec<ExactInt>>)>,
+}
+
+impl IntSnapshot {
+    pub closed spec fn relations_spec(&self) -> Seq<(String, Vec<Vec<ExactInt>>)> {
+        self.relations@
+    }
+}
+
+} // verus!
+
+impl Default for IntSnapshot {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl IntSnapshot {
@@ -488,6 +520,8 @@ impl IntSnapshot {
     }
 }
 
+verus! {
+
 /// Two-sided Extended Integer MFOLTL formula matching `CRV.IntFormula`.
 pub enum IntFormula {
     Atom(IntArithAtom),
@@ -505,6 +539,8 @@ pub enum IntFormula {
     ExAdom(Box<IntFormula>),
     ExZ(Box<IntFormula>),
 }
+
+} // verus!
 
 impl_iter_ast! {
     ty: IntFormula,
@@ -1351,6 +1387,8 @@ impl IntFormula {
     }
 }
 
+verus! {
+
 pub enum ConstIntAffineExpr {
     Const(ExactInt),
     Var(VarId),
@@ -1358,6 +1396,8 @@ pub enum ConstIntAffineExpr {
     Sub(Box<ConstIntAffineExpr>, Box<ConstIntAffineExpr>),
     Smul(ExactInt, Box<ConstIntAffineExpr>),
 }
+
+} // verus!
 
 impl_iter_ast! {
     ty: ConstIntAffineExpr,
@@ -1742,7 +1782,10 @@ impl ConstIntAffineExpr {
     }
 }
 
+verus! {
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[verifier::allow(autoderive_clone_without_spec)]
 pub enum ConstIntAtom {
     Cmp {
         op: CmpOp,
@@ -1755,6 +1798,8 @@ pub enum ConstIntAtom {
         rem: ExactInt,
     },
 }
+
+} // verus!
 
 impl ConstIntAtom {
     pub fn from_int_atom(a: &IntArithAtom) -> Result<Option<Self>, LiaCompileError> {
@@ -3687,7 +3732,10 @@ impl ParamIntSplit {
     }
 }
 
+verus! {
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[verifier::allow(autoderive_clone_without_spec)]
 pub enum ParametricLiaAtom {
     Cmp {
         slope: Option<IntPoly>,
@@ -3701,6 +3749,8 @@ pub enum ParametricLiaAtom {
         rem: ExactInt,
     },
 }
+
+} // verus!
 
 impl ParametricLiaAtom {
     pub fn compile(atom: &IntArithAtom) -> Result<Option<Self>, LiaCompileError> {
@@ -3786,12 +3836,16 @@ impl ParametricLiaAtom {
     }
 }
 
+verus! {
+
 pub enum ParametricLiaMatrix {
     Atom(ParametricLiaAtom),
     Neg(Box<ParametricLiaMatrix>),
     Conj(Box<ParametricLiaMatrix>, Box<ParametricLiaMatrix>),
     Disj(Box<ParametricLiaMatrix>, Box<ParametricLiaMatrix>),
 }
+
+} // verus!
 
 fn trivial_parametric_lia_leaf() -> ParametricLiaMatrix {
     ParametricLiaMatrix::Atom(ParametricLiaAtom::Cmp {
@@ -4022,6 +4076,8 @@ impl ParametricLiaMatrix {
     }
 }
 
+verus! {
+
 pub enum LiaQueryPlan {
     Atom(ConstIntAtom),
     Rel { rel: String, args: Vec<ConstIntAffineExpr> },
@@ -4038,6 +4094,8 @@ pub enum LiaQueryPlan {
     Eventually(Interval, Box<LiaQueryPlan>),
     Until(Interval, Box<LiaQueryPlan>, Box<LiaQueryPlan>),
 }
+
+} // verus!
 
 impl_iter_ast! {
     ty: LiaQueryPlan,
@@ -4079,7 +4137,11 @@ pub fn instantiate_int_rel(
     }
 }
 
+verus! {
+
 const MAX_ABSTRACT_SHAPES: usize = 512;
+
+} // verus!
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BinderKind {
@@ -5943,6 +6005,8 @@ impl LiaExecutableQuery {
     }
 }
 
+verus! {
+
 pub enum LiaExecutableQuery {
     Affine(LiaQueryPlan),
     Parametric(ParametricLiaMatrix),
@@ -5957,6 +6021,8 @@ pub enum LiaExecutableQuery {
     Since(Interval, Box<LiaExecutableQuery>, Box<LiaExecutableQuery>),
     Until(Interval, Box<LiaExecutableQuery>, Box<LiaExecutableQuery>),
 }
+
+} // verus!
 
 impl_iter_ast! {
     ty: LiaExecutableQuery,
@@ -6014,21 +6080,6 @@ pub enum LiaCompileError {
     InvalidModulus,
     ModulusPeriodOverflow,
 }
-
-#[allow(dead_code)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExLiaExecutableQuery(LiaExecutableQuery);
-
-#[allow(dead_code)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExIntFormula(IntFormula);
-
-#[allow(dead_code)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExIntSnapshot(IntSnapshot);
 
 #[verifier::external_body]
 fn clone_int_snapshot(s: &IntSnapshot) -> (res: IntSnapshot)
@@ -6494,7 +6545,293 @@ pub enum LiaEvalError {
     Compile(LiaCompileError),
 }
 
-pub uninterp spec fn lia_query_wf_spec(q: LiaExecutableQuery) -> bool;
+// The Rust admission policy is stricter than mathematical well-formedness.
+// These private ghost helpers mirror check_plan_abstract. All coefficients
+// are mathematical integers until the same explicit machine bounds are tested.
+// Map domains contain only nonzero coefficients.
+type Shape = Map<int, int>;
+type ScaledShape = (Shape, int);
+
+ghost struct Admission {
+    ok: bool,
+    cmps: Set<ScaledShape>,
+    mods: Set<ScaledShape>,
+    forced: Set<Shape>,
+    branch: Set<int>,
+}
+
+spec fn a_abs(a: int) -> int { if a < 0 { -a } else { a } }
+
+spec fn a_gcd(a: int, b: int) -> int
+    decreases a_abs(b),
+{
+    if b == 0 { a_abs(a) } else { a_gcd(a_abs(b), a_abs(a) % a_abs(b)) }
+}
+
+spec fn a_lcm(a: int, b: int) -> int {
+    if a == 0 || b == 0 { 0 } else { (a_abs(a) / a_gcd(a, b)) * a_abs(b) }
+}
+
+spec fn periods(xs: Set<ScaledShape>) -> int {
+    xs.fold(1int, |n: int, x: ScaledShape| a_lcm(n, x.1))
+}
+
+spec fn coeff(a: Shape, k: int) -> int { if a.dom().contains(k) { a[k] } else { 0 } }
+
+spec fn combine_shape(c: int, a: Shape, d: int, b: Shape) -> Shape {
+    let v = |k: int| c * coeff(a, k) + d * coeff(b, k);
+    Map::new(a.dom().union(b.dom()).filter(|k: int| v(k) != 0), v)
+}
+
+spec fn shape_of(e: ConstIntAffineExpr) -> Shape
+    decreases e,
+{
+    match e {
+        ConstIntAffineExpr::Const(_) => Map::empty(),
+        ConstIntAffineExpr::Var(k) => Map::empty().insert(k as int, 1int),
+        ConstIntAffineExpr::Add(l, r) => combine_shape(1, shape_of(*l), 1, shape_of(*r)),
+        ConstIntAffineExpr::Sub(l, r) => combine_shape(1, shape_of(*l), -1, shape_of(*r)),
+        ConstIntAffineExpr::Smul(c, p) => combine_shape(c.view_int(), shape_of(*p), 0, Map::empty()),
+    }
+}
+
+spec fn tail_shape(a: Shape) -> Shape {
+    Map::new(a.dom().filter(|k: int| k > 0).map(|k: int| k - 1), |k: int| a[k + 1])
+}
+
+spec fn bounded_shape(a: Shape) -> bool {
+    forall|k: int| a.dom().contains(k) ==> a_abs(a[k]) <= i128::MAX
+}
+
+// A vector may carry several clamped scales. Recover its effective scale by
+// lcm exactly when consuming it. Each scale divides the content, so their
+// lcm does too. Cardinality is charged per vector, not per insertion.
+spec fn clamped_scale(a: Shape, raw: int) -> int {
+    if raw == 0 { 1 } else { a.dom().fold(raw, |n: int, k: int| a_gcd(n, a[k])) }
+}
+
+spec fn shape_union(xs: Set<ScaledShape>) -> Set<int> {
+    xs.fold(Set::empty(), |ks: Set<int>, x: ScaledShape| ks.union(x.0.dom()))
+}
+
+spec fn nonempty_shapes(xs: Set<ScaledShape>) -> Set<ScaledShape> {
+    xs.filter(|x: ScaledShape| x.0.len() > 0)
+}
+
+spec fn summary(ok: bool, cmps: Set<ScaledShape>, mods: Set<ScaledShape>,
+    forced: Set<Shape>, branch: Set<int>) -> Admission {
+    let c = nonempty_shapes(cmps);
+    let m = nonempty_shapes(mods);
+    Admission {
+        ok: ok && c.map(|x: ScaledShape| x.0).len() <= MAX_ABSTRACT_SHAPES
+            && m.len() <= MAX_ABSTRACT_SHAPES
+            && (forall|x: ScaledShape| c.contains(x) ==> bounded_shape(x.0))
+            && (forall|x: ScaledShape| mods.contains(x) ==> x.1 > 0 && bounded_shape(x.0)),
+        cmps: c, mods: m,
+        forced: forced.filter(|a: Shape| a.len() > 0), branch,
+    }
+}
+
+spec fn no_shapes(ok: bool) -> Admission {
+    summary(ok, Set::empty(), Set::empty(), Set::empty(), Set::empty())
+}
+
+spec fn comparison_shape(a: Shape, eq: bool, branching: bool) -> Admission {
+    summary(true, set![(a, 1int)], Set::empty(), if eq { set![a] } else { Set::empty() },
+        if branching { a.dom() } else { Set::empty() })
+}
+
+spec fn all_shape_vars(s: Admission) -> Set<int> {
+    shape_union(s.cmps).union(shape_union(s.mods)).union(s.branch)
+}
+
+spec fn merge_shapes(s: Admission, t: Admission, disj: bool) -> Admission {
+    summary(s.ok && t.ok, s.cmps.union(t.cmps), s.mods.union(t.mods),
+        if disj { Set::empty() } else { s.forced.union(t.forced) },
+        if disj { all_shape_vars(s).union(all_shape_vars(t)) } else { s.branch.union(t.branch) })
+}
+
+spec fn clear_equalities(s: Admission, branching: bool) -> Admission {
+    summary(s.ok, s.cmps, s.mods, Set::empty(), if branching { all_shape_vars(s) } else { s.branch })
+}
+
+spec fn shift_vars(vars: Set<int>) -> Set<int> {
+    vars.filter(|k: int| k > 0).map(|k: int| k - 1)
+}
+
+spec fn drop_shape_var(s: Admission, independent_only: bool) -> Admission {
+    let keep = |x: ScaledShape| !independent_only || coeff(x.0, 0) == 0;
+    let shift = |x: ScaledShape| (tail_shape(x.0), x.1);
+    summary(s.ok, s.cmps.filter(keep).map(shift), s.mods.filter(keep).map(shift),
+        s.forced.filter(|a: Shape| !independent_only || coeff(a, 0) == 0).map(|a: Shape| tail_shape(a)),
+        shift_vars(s.branch))
+}
+
+spec fn pivot_rhs(e: Shape) -> Shape {
+    combine_shape(if coeff(e, 0) > 0 { -1 } else { 1 }, tail_shape(e), 0, Map::empty())
+}
+
+spec fn pivot_result(e: Shape, v: Shape) -> Shape {
+    let c = a_abs(coeff(e, 0));
+    let d = coeff(v, 0);
+    let g = a_gcd(c, d);
+    combine_shape(d / g, pivot_rhs(e), c / g, tail_shape(v))
+}
+
+spec fn under_pivot(e: ScaledShape, cmps: Set<ScaledShape>, mods: Set<ScaledShape>) -> Admission {
+    let c = a_abs(coeff(e.0, 0));
+    let shifted = mods.map(|x: ScaledShape|
+        (pivot_result(e.0, x.0), c / a_gcd(c, coeff(x.0, 0)) * x.1));
+    let out_c = cmps.map(|x: ScaledShape| {
+        let v = pivot_result(e.0, x.0);
+        (v, clamped_scale(v, e.1 * x.1))
+    });
+    let out_m = if c > 1 { shifted.insert((pivot_rhs(e.0), c)) } else { shifted };
+    summary(c <= usize::MAX && c <= i128::MAX
+            && (forall|x: ScaledShape| shifted.contains(x) ==> x.1 <= MAX_LIA_ENUM_PERIOD),
+        out_c, out_m, Set::empty(), Set::empty())
+}
+
+spec fn pivot_project(s: Admission, cmps: Set<ScaledShape>, mods: Set<ScaledShape>,
+    forced: Set<Shape>) -> Admission {
+    let candidates = cmps.map(|x: ScaledShape| x.0).map(|a: Shape|
+        (a, periods(cmps.filter(|x: ScaledShape| x.0 == a)))).filter(|x: ScaledShape|
+            forall|v: Shape| forced.contains(v) ==> a_abs(coeff(x.0, 0)) / x.1 <= a_abs(coeff(v, 0)));
+    let out = candidates.fold(drop_shape_var(s, true), |a: Admission, e: ScaledShape|
+        merge_shapes(a, under_pivot(e, cmps, mods), false));
+    summary(out.ok, out.cmps, out.mods, out.forced,
+        if s.branch.contains(0) { all_shape_vars(out) } else { out.branch })
+}
+
+spec fn scaled_tail(v: Shape, l: int) -> Shape {
+    let c = coeff(v, 0);
+    let q = if c > 0 { l / c } else { -(l / (-c)) };
+    combine_shape(q, tail_shape(v), 0, Map::empty())
+}
+
+spec fn cooper_project(s: Admission, cmps: Set<ScaledShape>, mods: Set<ScaledShape>) -> Admission {
+    let l = cmps.union(mods).fold(1int, |n: int, x: ScaledShape| a_lcm(n, coeff(x.0, 0)));
+    let gcs = cmps.map(|x: ScaledShape| scaled_tail(x.0, l));
+    let gms = mods.map(|x: ScaledShape|
+        (scaled_tail(x.0, l), l / a_abs(coeff(x.0, 0)) * x.1));
+    let period = a_lcm(l, periods(gms));
+    let pass = drop_shape_var(s, true);
+    // The empty vector represents the constant samples at negative infinity.
+    let out = gcs.insert(Map::empty()).fold(pass, |acc: Admission, cut: Shape| {
+        let diff = |a: Shape| combine_shape(1, a, -1, cut);
+        let c = gcs.map(|v: Shape| (diff(v), clamped_scale(diff(v), l)));
+        let m = gms.map(|x: ScaledShape| (diff(x.0), x.1));
+        merge_shapes(acc, summary(true, c, if l > 1 { m.insert((diff(Map::empty()), l)) } else { m },
+            Set::empty(), Set::empty()), false)
+    });
+    summary(out.ok && period <= MAX_LIA_ENUM_PERIOD && 2 * period + 1 <= usize::MAX,
+        out.cmps, out.mods, out.forced, all_shape_vars(out))
+}
+
+// binders[0] denotes the immediately enclosing binder. true denotes Project.
+spec fn project_shapes(s: Admission, binders: Seq<bool>) -> Admission {
+    let depends = |x: ScaledShape| coeff(x.0, 0) != 0;
+    let cmps = s.cmps.filter(depends);
+    let mods = s.mods.filter(depends);
+    let forced = s.forced.filter(|a: Shape| coeff(a, 0) != 0);
+    let vars = shape_union(s.cmps.union(s.mods));
+    let symbolic = exists|k: int| vars.contains(k) && k > 0
+        && (k > binders.len() || binders[k - 1]);
+    let p = periods(mods);
+    if !s.ok { no_shapes(false) }
+    else if !vars.contains(0) { drop_shape_var(s, false) }
+    else if s.branch.contains(0) && (p > MAX_LIA_ENUM_PERIOD || 2 * p + 1 > usize::MAX) {
+        no_shapes(false)
+    } else if !binders.contains(true) || !symbolic { no_shapes(true) }
+    else if forced.len() > 0 { pivot_project(s, cmps, mods, forced) }
+    else { cooper_project(s, cmps, mods) }
+}
+
+spec fn affine_summary(q: LiaQueryPlan, binders: Seq<bool>) -> Admission
+    decreases q,
+{
+    match q {
+        LiaQueryPlan::Atom(ConstIntAtom::Cmp { op, lhs, rhs }) =>
+            comparison_shape(combine_shape(1, shape_of(lhs), -1, shape_of(rhs)), op == CmpOp::Eq, false),
+        LiaQueryPlan::Atom(ConstIntAtom::Congr { expr, modulus, .. }) =>
+            summary(modulus > 0, Set::empty(), set![(shape_of(expr), modulus as int)], Set::empty(), Set::empty()),
+        LiaQueryPlan::Rel { args, .. } => {
+            let forms = args@.to_set().map(|e: ConstIntAffineExpr| (shape_of(e), 1int));
+            summary(true, forms, Set::empty(), Set::empty(), shape_union(forms))
+        },
+        LiaQueryPlan::Tp(v) => comparison_shape(Map::empty().insert(v as int, 1int), true, false),
+        LiaQueryPlan::Neg(p) => match *p {
+            LiaQueryPlan::Atom(ConstIntAtom::Cmp { op: CmpOp::Ne, lhs, rhs }) =>
+                comparison_shape(combine_shape(1, shape_of(lhs), -1, shape_of(rhs)), true, true),
+            _ => clear_equalities(affine_summary(*p, binders), true),
+        },
+        LiaQueryPlan::Conj(p, r) => merge_shapes(affine_summary(*p, binders), affine_summary(*r, binders), false),
+        LiaQueryPlan::Disj(p, r) => merge_shapes(affine_summary(*p, binders), affine_summary(*r, binders), true),
+        LiaQueryPlan::Prev(iv, p) | LiaQueryPlan::Next(iv, p)
+        | LiaQueryPlan::Once(iv, p) | LiaQueryPlan::Eventually(iv, p) =>
+            if iv.well_formed_spec() {
+                clear_equalities(affine_summary(*p, binders),
+                    matches!(q, LiaQueryPlan::Once(_, _) | LiaQueryPlan::Eventually(_, _)))
+            } else { no_shapes(false) },
+        LiaQueryPlan::Since(iv, p, r) | LiaQueryPlan::Until(iv, p, r) =>
+            if iv.well_formed_spec() {
+                merge_shapes(affine_summary(*p, binders), affine_summary(*r, binders), true)
+            } else { no_shapes(false) },
+        LiaQueryPlan::Adom(p) => clear_equalities(
+            drop_shape_var(affine_summary(*p, seq![false] + binders), false), true),
+        LiaQueryPlan::Project(p) => project_shapes(affine_summary(*p, seq![true] + binders), binders),
+    }
+}
+
+// (positive moduli, conjunction-only, number of comparisons, joint period).
+spec fn matrix_stats(m: ParametricLiaMatrix) -> (bool, bool, int, int)
+    decreases m,
+{
+    match m {
+        ParametricLiaMatrix::Atom(ParametricLiaAtom::Cmp { .. }) => (true, true, 1, 1),
+        ParametricLiaMatrix::Atom(ParametricLiaAtom::Congr { modulus, .. }) =>
+            (modulus > 0, true, 0, modulus as int),
+        ParametricLiaMatrix::Neg(p) => {
+            let a = matrix_stats(*p);
+            (a.0, false, a.2, a.3)
+        },
+        ParametricLiaMatrix::Conj(p, q) | ParametricLiaMatrix::Disj(p, q) => {
+            let a = matrix_stats(*p);
+            let b = matrix_stats(*q);
+            (a.0 && b.0, matches!(m, ParametricLiaMatrix::Conj(_, _)) && a.1 && b.1,
+                a.2 + b.2, a_lcm(a.3, b.3))
+        },
+    }
+}
+
+spec fn matrix_fits(m: ParametricLiaMatrix) -> bool {
+    let a = matrix_stats(m);
+    a.0 && a.2 <= usize::MAX && (a.1 || (a.3 <= MAX_LIA_ENUM_PERIOD
+        && 2 * a.3 + 1 <= usize::MAX
+        && (a.2 + 1) * (a.3 + 1) <= usize::MAX
+        && (a.2 + 1) * (a.3 + 1) * vstd::layout::size_of::<ExactInt>() <= isize::MAX))
+}
+
+pub closed spec fn lia_query_wf_spec(q: LiaExecutableQuery) -> bool
+    decreases q,
+{
+    match q {
+        LiaExecutableQuery::Affine(p) => affine_summary(p, Seq::empty()).ok,
+        LiaExecutableQuery::Parametric(m) => matrix_fits(m),
+        LiaExecutableQuery::Neg(p) => lia_query_wf_spec(*p),
+        LiaExecutableQuery::Adom(p) => lia_query_wf_spec(*p),
+        LiaExecutableQuery::Conj(p, r) => lia_query_wf_spec(*p) && lia_query_wf_spec(*r),
+        LiaExecutableQuery::Disj(p, r) => lia_query_wf_spec(*p) && lia_query_wf_spec(*r),
+        LiaExecutableQuery::Prev(iv, p) => iv.well_formed_spec() && lia_query_wf_spec(*p),
+        LiaExecutableQuery::Next(iv, p) => iv.well_formed_spec() && lia_query_wf_spec(*p),
+        LiaExecutableQuery::Once(iv, p) => iv.well_formed_spec() && lia_query_wf_spec(*p),
+        LiaExecutableQuery::Eventually(iv, p) => iv.well_formed_spec() && lia_query_wf_spec(*p),
+        LiaExecutableQuery::Since(iv, p, r) =>
+            iv.well_formed_spec() && lia_query_wf_spec(*p) && lia_query_wf_spec(*r),
+        LiaExecutableQuery::Until(iv, p, r) =>
+            iv.well_formed_spec() && lia_query_wf_spec(*p) && lia_query_wf_spec(*r),
+    }
+}
 
 /// Runtime well-formedness check verifying all intervals and moduli in `q`.
 #[verifier::external_body]
@@ -6557,9 +6894,175 @@ impl LiaCTRAPlan {
     }
 }
 
-pub uninterp spec fn eval_lia_spec(f: IntFormula, trace: IntIndexedTrace, i: usize, env: Seq<ExactInt>) -> bool;
+pub open spec fn presburger_eval_poly(f: IntPoly, env: Seq<int>) -> int
+    decreases f,
+{
+    match f {
+        IntPoly::Const(n) => n.view_int(),
+        IntPoly::Var(v) => presburger_env_at(env, v),
+        IntPoly::Add(p, q) => (presburger_eval_poly(*p, env) + presburger_eval_poly(*q, env)),
+        IntPoly::Sub(p, q) => (presburger_eval_poly(*p, env) - presburger_eval_poly(*q, env)),
+        IntPoly::Mul(p, q) => (presburger_eval_poly(*p, env) * presburger_eval_poly(*q, env)),
+    }
+}
 
-pub uninterp spec fn eval_lia_plan_spec(plan: LiaCTRAPlan, trace: IntIndexedTrace, i: usize, env: Seq<ExactInt>) -> bool;
+pub open spec fn presburger_eval_affine(f: ConstIntAffineExpr, env: Seq<int>) -> int
+    decreases f,
+{
+    match f {
+        ConstIntAffineExpr::Const(n) => n.view_int(),
+        ConstIntAffineExpr::Var(v) => presburger_env_at(env, v),
+        ConstIntAffineExpr::Add(p, q) => (presburger_eval_affine(*p, env) + presburger_eval_affine(*q, env)),
+        ConstIntAffineExpr::Sub(p, q) => (presburger_eval_affine(*p, env) - presburger_eval_affine(*q, env)),
+        ConstIntAffineExpr::Smul(n, p) => (n.view_int() * presburger_eval_affine(*p, env)),
+    }
+}
+
+pub open spec fn presburger_eval_atom(f: IntArithAtom, env: Seq<int>) -> bool {
+    match f {
+        IntArithAtom::Cmp { op, lhs: p, rhs: q, .. } => cmp_eval_int_spec(op, presburger_eval_poly(p, env), presburger_eval_poly(q, env)),
+        IntArithAtom::Congr { expr: p, modulus, rem, .. } => (0 < (modulus as int) && (presburger_eval_poly(p, env) % (modulus as int)) == (rem.view_int() % (modulus as int))),
+    }
+}
+
+pub open spec fn presburger_eval_const_atom(f: ConstIntAtom, env: Seq<int>) -> bool {
+    match f {
+        ConstIntAtom::Cmp { op, lhs: p, rhs: q, .. } => cmp_eval_int_spec(op, presburger_eval_affine(p, env), presburger_eval_affine(q, env)),
+        ConstIntAtom::Congr { expr: p, modulus, rem, .. } => (0 < (modulus as int) && (presburger_eval_affine(p, env) % (modulus as int)) == (rem.view_int() % (modulus as int))),
+    }
+}
+
+pub open spec fn presburger_eval_param_atom(f: ParametricLiaAtom, env: Seq<int>, z: int) -> bool {
+    match f {
+        ParametricLiaAtom::Cmp { slope, bound, op, .. } => cmp_eval_int_spec(op, (presburger_eval_slope(slope, env) * z), presburger_eval_poly(bound, env)),
+        ParametricLiaAtom::Congr { slope, intercept, modulus, rem, .. } => (0 < (modulus as int) && (((presburger_eval_slope(slope, env) * z) + presburger_eval_poly(intercept, env)) % (modulus as int)) == (rem.view_int() % (modulus as int))),
+    }
+}
+
+pub open spec fn presburger_eval_param(f: ParametricLiaMatrix, env: Seq<int>, z: int) -> bool
+    decreases f,
+{
+    match f {
+        ParametricLiaMatrix::Atom(a) => presburger_eval_param_atom(a, env, z),
+        ParametricLiaMatrix::Neg(p) => !(presburger_eval_param(*p, env, z)),
+        ParametricLiaMatrix::Conj(p, q) => (presburger_eval_param(*p, env, z) && presburger_eval_param(*q, env, z)),
+        ParametricLiaMatrix::Disj(p, q) => (presburger_eval_param(*p, env, z) || presburger_eval_param(*q, env, z)),
+    }
+}
+
+pub open spec fn presburger_eval_formula(f: IntFormula, trace: IntIndexedTrace, i: int, lo: int, hi: int, env: Seq<int>) -> bool
+    decreases f,
+{
+    match f {
+        IntFormula::Atom(a) => presburger_eval_atom(a, env),
+        IntFormula::Rel { rel, args, .. } => presburger_formula_rel_holds(trace.snapshots_spec()[i], rel, args@, env),
+        IntFormula::Tp(v) => ((((trace.base_idx_spec() as int) as int) + (i as int)) == presburger_env_at(env, v)),
+        IntFormula::Neg(p) => !(presburger_eval_formula(*p, trace, i, lo, hi, env)),
+        IntFormula::Conj(p, q) => (presburger_eval_formula(*p, trace, i, lo, hi, env) && presburger_eval_formula(*q, trace, i, lo, hi, env)),
+        IntFormula::Disj(p, q) => (presburger_eval_formula(*p, trace, i, lo, hi, env) || presburger_eval_formula(*q, trace, i, lo, hi, env)),
+        IntFormula::Prev(interval, p) => (lo < i && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[i].view_rat(), trace.ts_spec()[(i - 1)].view_rat())) && presburger_eval_formula(*p, trace, (i - 1), lo, hi, env))),
+        IntFormula::Once(interval, p) => (exists|j: int| lo <= j < hi && (j <= i && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[i].view_rat(), trace.ts_spec()[j].view_rat())) && presburger_eval_formula(*p, trace, j, lo, hi, env)))),
+        IntFormula::Since(interval, p, q) => (exists|j: int| lo <= j < hi && (j <= i && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[i].view_rat(), trace.ts_spec()[j].view_rat())) && (presburger_eval_formula(*q, trace, j, lo, hi, env) && (forall|k: int| lo <= k < hi ==> (j < k ==> (k <= i ==> presburger_eval_formula(*p, trace, k, lo, hi, env)))))))),
+        IntFormula::Next(interval, p) => ((i + 1) < hi && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[(i + 1)].view_rat(), trace.ts_spec()[i].view_rat())) && presburger_eval_formula(*p, trace, (i + 1), lo, hi, env))),
+        IntFormula::Eventually(interval, p) => (exists|j: int| lo <= j < hi && (i <= j && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[j].view_rat(), trace.ts_spec()[i].view_rat())) && presburger_eval_formula(*p, trace, j, lo, hi, env)))),
+        IntFormula::Until(interval, p, q) => (exists|j: int| lo <= j < hi && (i <= j && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[j].view_rat(), trace.ts_spec()[i].view_rat())) && (presburger_eval_formula(*q, trace, j, lo, hi, env) && (forall|k: int| lo <= k < hi ==> (i <= k ==> (k < j ==> presburger_eval_formula(*p, trace, k, lo, hi, env)))))))),
+        IntFormula::ExAdom(p) => (exists|a: int| (presburger_value_in_window(trace, lo, hi, a) && presburger_eval_formula(*p, trace, i, lo, hi, (seq![a] + env)))),
+        IntFormula::ExZ(p) => (exists|a: int| presburger_eval_formula(*p, trace, i, lo, hi, (seq![a] + env))),
+    }
+}
+
+pub open spec fn presburger_eval_affine_query(f: LiaQueryPlan, trace: IntIndexedTrace, i: int, lo: int, hi: int, env: Seq<int>) -> bool
+    decreases f,
+{
+    match f {
+        LiaQueryPlan::Atom(a) => presburger_eval_const_atom(a, env),
+        LiaQueryPlan::Rel { rel, args, .. } => presburger_query_rel_holds(trace.snapshots_spec()[i], rel, args@, env),
+        LiaQueryPlan::Tp(v) => ((((trace.base_idx_spec() as int) as int) + (i as int)) == presburger_env_at(env, v)),
+        LiaQueryPlan::Neg(p) => !(presburger_eval_affine_query(*p, trace, i, lo, hi, env)),
+        LiaQueryPlan::Conj(p, q) => (presburger_eval_affine_query(*p, trace, i, lo, hi, env) && presburger_eval_affine_query(*q, trace, i, lo, hi, env)),
+        LiaQueryPlan::Disj(p, q) => (presburger_eval_affine_query(*p, trace, i, lo, hi, env) || presburger_eval_affine_query(*q, trace, i, lo, hi, env)),
+        LiaQueryPlan::Project(p) => (exists|a: int| presburger_eval_affine_query(*p, trace, i, lo, hi, (seq![a] + env))),
+        LiaQueryPlan::Adom(p) => (exists|a: int| (presburger_value_in_window(trace, lo, hi, a) && presburger_eval_affine_query(*p, trace, i, lo, hi, (seq![a] + env)))),
+        LiaQueryPlan::Prev(interval, p) => (lo < i && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[i].view_rat(), trace.ts_spec()[(i - 1)].view_rat())) && presburger_eval_affine_query(*p, trace, (i - 1), lo, hi, env))),
+        LiaQueryPlan::Once(interval, p) => (exists|j: int| lo <= j < hi && (j <= i && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[i].view_rat(), trace.ts_spec()[j].view_rat())) && presburger_eval_affine_query(*p, trace, j, lo, hi, env)))),
+        LiaQueryPlan::Since(interval, p, q) => (exists|j: int| lo <= j < hi && (j <= i && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[i].view_rat(), trace.ts_spec()[j].view_rat())) && (presburger_eval_affine_query(*q, trace, j, lo, hi, env) && (forall|k: int| lo <= k < hi ==> (j < k ==> (k <= i ==> presburger_eval_affine_query(*p, trace, k, lo, hi, env)))))))),
+        LiaQueryPlan::Next(interval, p) => ((i + 1) < hi && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[(i + 1)].view_rat(), trace.ts_spec()[i].view_rat())) && presburger_eval_affine_query(*p, trace, (i + 1), lo, hi, env))),
+        LiaQueryPlan::Eventually(interval, p) => (exists|j: int| lo <= j < hi && (i <= j && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[j].view_rat(), trace.ts_spec()[i].view_rat())) && presburger_eval_affine_query(*p, trace, j, lo, hi, env)))),
+        LiaQueryPlan::Until(interval, p, q) => (exists|j: int| lo <= j < hi && (i <= j && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[j].view_rat(), trace.ts_spec()[i].view_rat())) && (presburger_eval_affine_query(*q, trace, j, lo, hi, env) && (forall|k: int| lo <= k < hi ==> (i <= k ==> (k < j ==> presburger_eval_affine_query(*p, trace, k, lo, hi, env)))))))),
+    }
+}
+
+pub open spec fn presburger_eval_executable_query(f: LiaExecutableQuery, trace: IntIndexedTrace, i: int, lo: int, hi: int, env: Seq<int>) -> bool
+    decreases f,
+{
+    match f {
+        LiaExecutableQuery::Affine(p) => presburger_eval_affine_query(p, trace, i, lo, hi, env),
+        LiaExecutableQuery::Parametric(p) => (exists|a: int| presburger_eval_param(p, env, a)),
+        LiaExecutableQuery::Neg(p) => !(presburger_eval_executable_query(*p, trace, i, lo, hi, env)),
+        LiaExecutableQuery::Conj(p, q) => (presburger_eval_executable_query(*p, trace, i, lo, hi, env) && presburger_eval_executable_query(*q, trace, i, lo, hi, env)),
+        LiaExecutableQuery::Disj(p, q) => (presburger_eval_executable_query(*p, trace, i, lo, hi, env) || presburger_eval_executable_query(*q, trace, i, lo, hi, env)),
+        LiaExecutableQuery::Adom(p) => (exists|a: int| (presburger_value_in_window(trace, lo, hi, a) && presburger_eval_executable_query(*p, trace, i, lo, hi, (seq![a] + env)))),
+        LiaExecutableQuery::Prev(interval, p) => (lo < i && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[i].view_rat(), trace.ts_spec()[(i - 1)].view_rat())) && presburger_eval_executable_query(*p, trace, (i - 1), lo, hi, env))),
+        LiaExecutableQuery::Next(interval, p) => ((i + 1) < hi && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[(i + 1)].view_rat(), trace.ts_spec()[i].view_rat())) && presburger_eval_executable_query(*p, trace, (i + 1), lo, hi, env))),
+        LiaExecutableQuery::Once(interval, p) => (exists|j: int| lo <= j < hi && (j <= i && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[i].view_rat(), trace.ts_spec()[j].view_rat())) && presburger_eval_executable_query(*p, trace, j, lo, hi, env)))),
+        LiaExecutableQuery::Eventually(interval, p) => (exists|j: int| lo <= j < hi && (i <= j && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[j].view_rat(), trace.ts_spec()[i].view_rat())) && presburger_eval_executable_query(*p, trace, j, lo, hi, env)))),
+        LiaExecutableQuery::Since(interval, p, q) => (exists|j: int| lo <= j < hi && (j <= i && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[i].view_rat(), trace.ts_spec()[j].view_rat())) && (presburger_eval_executable_query(*q, trace, j, lo, hi, env) && (forall|k: int| lo <= k < hi ==> (j < k ==> (k <= i ==> presburger_eval_executable_query(*p, trace, k, lo, hi, env)))))))),
+        LiaExecutableQuery::Until(interval, p, q) => (exists|j: int| lo <= j < hi && (i <= j && (interval.contains_rat_spec(rat_sub(trace.ts_spec()[j].view_rat(), trace.ts_spec()[i].view_rat())) && (presburger_eval_executable_query(*q, trace, j, lo, hi, env) && (forall|k: int| lo <= k < hi ==> (i <= k ==> (k < j ==> presburger_eval_executable_query(*p, trace, k, lo, hi, env)))))))),
+    }
+}
+
+pub open spec fn presburger_eval_slope(slope: Option<IntPoly>, env: Seq<int>) -> int {
+    match slope {
+        Some(p) => presburger_eval_poly(p, env),
+        None => 0,
+    }
+}
+
+pub open spec fn presburger_env_at(env: Seq<int>, v: usize) -> int {
+    if v < env.len() { env[v as int] } else { 0 }
+}
+
+pub open spec fn presburger_rows_for(rels: Seq<(String, Vec<Vec<ExactInt>>)>, name: String) -> Seq<Vec<ExactInt>>
+    decreases rels.len(),
+{
+    if rels.len() == 0 {
+        Seq::empty()
+    } else if rels[0].0@ == name@ {
+        rels[0].1@
+    } else {
+        presburger_rows_for(rels.drop_first(), name)
+    }
+}
+
+pub open spec fn presburger_formula_rel_holds(s: IntSnapshot, rel: String, args: Seq<usize>, env: Seq<int>) -> bool {
+    let rows = presburger_rows_for(s.relations_spec(), rel);
+    exists|r: int| 0 <= r < rows.len() && (#[trigger] rows[r])@.len() == args.len()
+        && (forall|k: int| 0 <= k < args.len() ==> (#[trigger] rows[r]@[k]).view_int() == presburger_env_at(env, args[k]))
+}
+
+pub open spec fn presburger_query_rel_holds(s: IntSnapshot, rel: String, args: Seq<ConstIntAffineExpr>, env: Seq<int>) -> bool {
+    let rows = presburger_rows_for(s.relations_spec(), rel);
+    exists|r: int| 0 <= r < rows.len() && (#[trigger] rows[r])@.len() == args.len()
+        && (forall|k: int| 0 <= k < args.len() ==> (#[trigger] rows[r]@[k]).view_int() == presburger_eval_affine(args[k], env))
+}
+
+pub open spec fn presburger_value_in_window(trace: IntIndexedTrace, lo: int, hi: int, value: int) -> bool {
+    exists|k: int| lo <= k < hi
+        && #[trigger] int_snapshot_contains_spec(trace.snapshots_spec()[k], value)
+}
+
+pub open spec fn eval_lia_spec(f: IntFormula, trace: IntIndexedTrace, i: usize, env: Seq<ExactInt>) -> bool {
+    trace.wf_spec() && i < trace.ts_spec().len()
+        && presburger_eval_formula(f, trace, i as int, 0, trace.ts_spec().len() as int,
+            env.map_values(|value: ExactInt| value.view_int()))
+}
+
+pub open spec fn eval_lia_plan_spec(plan: LiaCTRAPlan, trace: IntIndexedTrace, i: usize, env: Seq<ExactInt>) -> bool {
+    trace.wf_spec() && i < trace.ts_spec().len()
+        && (exists|lo: int, hi: int| window_bounds(trace.ts_spec(), i as int, plan.past_spec(), plan.future_spec(), lo, hi)
+            && presburger_eval_executable_query(plan.body_spec(), trace, i as int, lo, hi,
+                env.map_values(|value: ExactInt| value.view_int())))
+}
 
 pub open spec fn int_trace_wf_spec(trace: IntIndexedTrace) -> bool {
     trace.wf_spec()
@@ -6569,9 +7072,145 @@ pub open spec fn int_trace_len_spec(trace: IntIndexedTrace) -> nat {
     trace.ts_spec().len()
 }
 
-pub uninterp spec fn int_formula_min_env_spec(f: IntFormula) -> nat;
+pub open spec fn presburger_env_max(a: nat, b: nat) -> nat {
+    if a <= b { b } else { a }
+}
 
-pub uninterp spec fn lia_query_min_env_spec(q: LiaExecutableQuery) -> nat;
+pub open spec fn presburger_var_req(depth: nat, v: nat) -> nat {
+    if (usize::MAX as nat) <= (if (v + 1nat) < depth { 0nat } else { ((v + 1nat) - depth) as nat }) { (usize::MAX as nat) } else { (if (v + 1nat) < depth { 0nat } else { ((v + 1nat) - depth) as nat }) }
+}
+
+pub open spec fn presburger_slope_env_len(depth: nat, slope: Option<IntPoly>) -> nat {
+    match slope {
+        Some(p) => presburger_poly_env_len(depth, p),
+        None => 0,
+    }
+}
+
+pub open spec fn presburger_poly_env_len(depth: nat, f: IntPoly) -> nat
+    decreases f,
+{
+    match f {
+        IntPoly::Const(_) => 0nat,
+        IntPoly::Var(v) => presburger_var_req(depth, (v as nat)),
+        IntPoly::Add(p, q)
+            | IntPoly::Sub(p, q)
+            | IntPoly::Mul(p, q) => presburger_env_max(presburger_poly_env_len(depth, *p), presburger_poly_env_len(depth, *q)),
+    }
+}
+
+pub open spec fn presburger_affine_env_len(depth: nat, f: ConstIntAffineExpr) -> nat
+    decreases f,
+{
+    match f {
+        ConstIntAffineExpr::Const(_) => 0nat,
+        ConstIntAffineExpr::Var(v) => presburger_var_req(depth, (v as nat)),
+        ConstIntAffineExpr::Add(p, q)
+            | ConstIntAffineExpr::Sub(p, q) => presburger_env_max(presburger_affine_env_len(depth, *p), presburger_affine_env_len(depth, *q)),
+        ConstIntAffineExpr::Smul(_, p) => presburger_affine_env_len(depth, *p),
+    }
+}
+
+pub open spec fn presburger_atom_env_len(depth: nat, f: IntArithAtom) -> nat {
+    match f {
+        IntArithAtom::Cmp { lhs: p, rhs: q, .. } => presburger_env_max(presburger_poly_env_len(depth, p), presburger_poly_env_len(depth, q)),
+        IntArithAtom::Congr { expr: p, .. } => presburger_poly_env_len(depth, p),
+    }
+}
+
+pub open spec fn presburger_const_atom_env_len(depth: nat, f: ConstIntAtom) -> nat {
+    match f {
+        ConstIntAtom::Cmp { lhs: p, rhs: q, .. } => presburger_env_max(presburger_affine_env_len(depth, p), presburger_affine_env_len(depth, q)),
+        ConstIntAtom::Congr { expr: p, .. } => presburger_affine_env_len(depth, p),
+    }
+}
+
+pub open spec fn presburger_parametric_atom_env_len(depth: nat, f: ParametricLiaAtom) -> nat {
+    match f {
+        ParametricLiaAtom::Cmp { slope, bound, .. } => presburger_env_max(presburger_slope_env_len(depth, slope), presburger_poly_env_len(depth, bound)),
+        ParametricLiaAtom::Congr { slope, intercept, .. } => presburger_env_max(presburger_slope_env_len(depth, slope), presburger_poly_env_len(depth, intercept)),
+    }
+}
+
+pub open spec fn presburger_parametric_env_len(depth: nat, f: ParametricLiaMatrix) -> nat
+    decreases f,
+{
+    match f {
+        ParametricLiaMatrix::Atom(a) => presburger_parametric_atom_env_len(depth, a),
+        ParametricLiaMatrix::Neg(p) => presburger_parametric_env_len(depth, *p),
+        ParametricLiaMatrix::Conj(p, q)
+            | ParametricLiaMatrix::Disj(p, q) => presburger_env_max(presburger_parametric_env_len(depth, *p), presburger_parametric_env_len(depth, *q)),
+    }
+}
+
+pub open spec fn presburger_formula_env_len(depth: nat, f: IntFormula) -> nat
+    decreases f,
+{
+    match f {
+        IntFormula::Atom(a) => presburger_atom_env_len(depth, a),
+        IntFormula::Rel { args, .. } => args@.fold_left(0nat, |acc: nat, v: usize| presburger_env_max(acc, presburger_var_req(depth, (v as nat)))),
+        IntFormula::Tp(v) => presburger_var_req(depth, (v as nat)),
+        IntFormula::Neg(p)
+            | IntFormula::Prev(_, p)
+            | IntFormula::Once(_, p)
+            | IntFormula::Next(_, p)
+            | IntFormula::Eventually(_, p) => presburger_formula_env_len(depth, *p),
+        IntFormula::Conj(p, q)
+            | IntFormula::Disj(p, q)
+            | IntFormula::Since(_, p, q)
+            | IntFormula::Until(_, p, q) => presburger_env_max(presburger_formula_env_len(depth, *p), presburger_formula_env_len(depth, *q)),
+        IntFormula::ExAdom(p)
+            | IntFormula::ExZ(p) => presburger_formula_env_len((depth + 1nat), *p),
+    }
+}
+
+pub open spec fn presburger_query_env_len(depth: nat, f: LiaQueryPlan) -> nat
+    decreases f,
+{
+    match f {
+        LiaQueryPlan::Atom(a) => presburger_const_atom_env_len(depth, a),
+        LiaQueryPlan::Rel { args, .. } => args@.fold_left(0nat, |acc: nat, v: ConstIntAffineExpr| presburger_env_max(acc, presburger_affine_env_len(depth, v))),
+        LiaQueryPlan::Tp(v) => presburger_var_req(depth, (v as nat)),
+        LiaQueryPlan::Neg(p)
+            | LiaQueryPlan::Prev(_, p)
+            | LiaQueryPlan::Once(_, p)
+            | LiaQueryPlan::Next(_, p)
+            | LiaQueryPlan::Eventually(_, p) => presburger_query_env_len(depth, *p),
+        LiaQueryPlan::Conj(p, q)
+            | LiaQueryPlan::Disj(p, q)
+            | LiaQueryPlan::Since(_, p, q)
+            | LiaQueryPlan::Until(_, p, q) => presburger_env_max(presburger_query_env_len(depth, *p), presburger_query_env_len(depth, *q)),
+        LiaQueryPlan::Adom(p)
+            | LiaQueryPlan::Project(p) => presburger_query_env_len((depth + 1nat), *p),
+    }
+}
+
+pub open spec fn presburger_exec_env_len(depth: nat, f: LiaExecutableQuery) -> nat
+    decreases f,
+{
+    match f {
+        LiaExecutableQuery::Affine(p) => presburger_query_env_len(depth, p),
+        LiaExecutableQuery::Parametric(p) => presburger_parametric_env_len(depth, p),
+        LiaExecutableQuery::Neg(p)
+            | LiaExecutableQuery::Prev(_, p)
+            | LiaExecutableQuery::Once(_, p)
+            | LiaExecutableQuery::Next(_, p)
+            | LiaExecutableQuery::Eventually(_, p) => presburger_exec_env_len(depth, *p),
+        LiaExecutableQuery::Conj(p, q)
+            | LiaExecutableQuery::Disj(p, q)
+            | LiaExecutableQuery::Since(_, p, q)
+            | LiaExecutableQuery::Until(_, p, q) => presburger_env_max(presburger_exec_env_len(depth, *p), presburger_exec_env_len(depth, *q)),
+        LiaExecutableQuery::Adom(p) => presburger_exec_env_len((depth + 1nat), *p),
+    }
+}
+
+pub open spec fn int_formula_min_env_spec(f: IntFormula) -> nat {
+    presburger_formula_env_len(0nat, f)
+}
+
+pub open spec fn lia_query_min_env_spec(q: LiaExecutableQuery) -> nat {
+    presburger_exec_env_len(0nat, q)
+}
 
 /// Trace-independent Presburger CTRA compilation (`CRV.compileLIA`, `CRV.compileLIA_sound`).
 #[verifier::external_body]

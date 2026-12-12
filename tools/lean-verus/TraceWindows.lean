@@ -21,6 +21,7 @@ private structure Env where
   contains : Option FVarId := none
   triggerIndex : Option FVarId := none
   signed : Bool := false
+  clockOnly : Bool := false
 
 private def fvar (x : Expr) : MetaM FVarId :=
   if let .fvar id := x then pure id else throwError "expected local binder: {x}"
@@ -76,6 +77,9 @@ private partial def lower (env : Env) (raw : Expr) : MetaM String := do
   if let some spec := [(``Storage.times, "ts_spec"), (``Storage.snapshots, "snapshots_spec"),
                         (``Storage.baseIdx, "base_idx_spec")].lookup f then
     unless args.size == 2 do throwError "unexpected projection arity: {e}"
+    if env.clockOnly then
+      unless f == ``Storage.times do throwError "expected clock-only projection: {e}"
+      return ← lower env args[1]!
     return call (← lower env args[1]!) spec
   if [``Storage.bounded, ``Storage.len, ``Storage.globalIdx, ``Storage.sliceTimes].contains f then
     return ← lower env (← unfoldDefinition e)
@@ -88,7 +92,8 @@ private partial def lower (env : Env) (raw : Expr) : MetaM String := do
     return (← lower env args[1]!) ++ ".subrange(" ++ (← lower env args[2]!) ++ ", " ++
       (← lower env args[3]!) ++ ")"
   if e.isAppOfArity ``Storage.timeAt 3 then
-    let seq := call (← lower env args[1]!) "ts_spec"
+    let source ← lower env args[1]!
+    let seq := if env.clockOnly then source else call source "ts_spec"
     let idx ← lower env args[2]!
     let trigger := env.triggerIndex.isSome && args[2]!.fvarId? == env.triggerIndex
     let cast := if !trigger && !env.signed then idx ++ " as int" else idx
@@ -244,7 +249,24 @@ private def emitSlice (layout : Layout) : MetaM Unit := do
   LeanVerus.emit layout.moduleName layout.owner "slice_trace" "exec" (``Storage.slicePost).toString
     (signature ++ "\n    requires\n" ++ formatClauses pre ++ "\n    ensures\n" ++ formatClauses post)
 
+/-- Reuse the exact window constraints from slice_trace for evaluating
+plans on the original storage. The upper endpoint is exclusive. -/
+def planWindow (t : Storage Unit) (anchor : Nat) (past future : Pair) (lo hi : Nat) : Prop :=
+  0 ≤ lo ∧ lo ≤ anchor ∧ anchor < hi ∧ hi ≤ t.len ∧
+  t.sliceTimes lo hi anchor past future
+
+private def emitWindow : MetaM Unit := do
+  let name := ``planWindow
+  withBody name fun xs body => do
+    unless xs.size == 6 do throwError "window arity changed"
+    let env ← listBinders xs [(0,"ts"), (1,"anchor"), (2,"dm"), (3,"dp"), (4,"lo"), (5,"hi")]
+    let expr ← lower {env with signed := true, clockOnly := true} body
+    LeanVerus.emit "trace" "" "window_bounds" "spec" name.toString
+      ("pub open spec fn window_bounds(ts: Seq<ExactRat>, anchor: int, dm: ExactRat, dp: ExactRat, lo: int, hi: int) -> bool {\n" ++
+        indent 4 expr ++ "\n}")
+
 run_meta do
+  emitWindow
   emitDataDomain
   layouts.forM emitTryNew
   layouts.forM emitSlice

@@ -1198,6 +1198,20 @@ proof fn lemma_lower_hist_wf(hist: Seq<OneSidedLowerInput>)
     };
 }
 
+/// Swap the middle factors without asking the solver to normalize a quartic.
+proof fn lemma_mul_swap_middle(a: int, b: int, c: int, d: int)
+    ensures
+        (a * b) * (c * d) == (a * c) * (b * d),
+{
+    use vstd::arithmetic::mul::{lemma_mul_is_associative, lemma_mul_is_commutative};
+
+    lemma_mul_is_associative(a, b, c * d);
+    lemma_mul_is_associative(b, c, d);
+    lemma_mul_is_commutative(b, c);
+    lemma_mul_is_associative(c, b, d);
+    lemma_mul_is_associative(a, c, b * d);
+}
+
 proof fn lemma_rat_sub_mono_left(prev_ts: (int, int), now_ts: (int, int), j_ts: (int, int))
     requires
         prev_ts.1 > 0,
@@ -1209,38 +1223,31 @@ proof fn lemma_rat_sub_mono_left(prev_ts: (int, int), now_ts: (int, int), j_ts: 
         rat_wf(rat_sub(now_ts, j_ts)),
         rat_le(rat_sub(prev_ts, j_ts), rat_sub(now_ts, j_ts)),
 {
-    let p0 = prev_ts.0;
-    let p1 = prev_ts.1;
-    let n0 = now_ts.0;
-    let n1 = now_ts.1;
-    let j0 = j_ts.0;
-    let j1 = j_ts.1;
-    assert(p1 * j1 > 0 && n1 * j1 > 0) by (nonlinear_arith)
-        requires p1 > 0, n1 > 0, j1 > 0;
-    let ghost lhs = p0 * n1;
-    let ghost rhs = n0 * p1;
-    let ghost jj = j1 * j1;
-    assert(jj > 0) by (nonlinear_arith)
-        requires
-            j1 > 0,
-            jj == j1 * j1,
-    ;
-    assert(lhs * jj <= rhs * jj) by (nonlinear_arith)
-        requires
-            lhs <= rhs,
-            jj > 0,
-    ;
-    assert((p0 * j1 - j0 * p1) * (n1 * j1) == lhs * jj - j0 * p1 * n1 * j1) by (nonlinear_arith)
-        requires
-            lhs == p0 * n1,
-            jj == j1 * j1,
-    ;
-    assert((n0 * j1 - j0 * n1) * (p1 * j1) == rhs * jj - j0 * p1 * n1 * j1) by (nonlinear_arith)
-        requires
-            rhs == n0 * p1,
-            jj == j1 * j1,
-    ;
-    assert((p0 * j1 - j0 * p1) * (n1 * j1) <= (n0 * j1 - j0 * n1) * (p1 * j1));
+    use vstd::arithmetic::mul::{
+        lemma_mul_inequality, lemma_mul_is_distributive_sub_other_way, lemma_mul_strictly_positive,
+    };
+
+    let (p0, p1) = prev_ts;
+    let (n0, n1) = now_ts;
+    let (j0, j1) = j_ts;
+    let p_den = p1 * j1;
+    let n_den = n1 * j1;
+    let scale = j1 * j1;
+    lemma_mul_strictly_positive(p1, j1);
+    lemma_mul_strictly_positive(n1, j1);
+    lemma_mul_strictly_positive(j1, j1);
+
+    // Scaling the original cross-product inequality gives the new terms.
+    lemma_mul_inequality(p0 * n1, n0 * p1, scale);
+    lemma_mul_is_distributive_sub_other_way(n_den, p0 * j1, j0 * p1);
+    lemma_mul_is_distributive_sub_other_way(p_den, n0 * j1, j0 * n1);
+    lemma_mul_swap_middle(p0, j1, n1, j1);
+    lemma_mul_swap_middle(n0, j1, p1, j1);
+    lemma_mul_swap_middle(j0, p1, n1, j1);
+
+    let offset = (j0 * n1) * p_den;
+    assert((p0 * j1 - j0 * p1) * n_den == (p0 * n1) * scale - offset);
+    assert((n0 * j1 - j0 * n1) * p_den == (n0 * p1) * scale - offset);
 }
 
 /// Equivalence between `one_sided_shared_since_spec(..., None, hist)` and full `shared_since_spec`

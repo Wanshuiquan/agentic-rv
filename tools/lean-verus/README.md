@@ -6,6 +6,19 @@
 
 目前覆盖所有已索引、非外部且有定义的公开 Verus 规格、执行函数合约和证明函数合约。登记的直接来源分为原工程、工具内的 Lean 模型与定理、Lean 库声明。工具内的模型负责表示约定、错误优先级等工程语义。每一类都可能用到手写的翻译规则。
 
+## 从无解释规格迁移到可检查定义
+
+[baseline.py](baseline.py) 固定了 `2fc1065` 时的 31 个公开无解释规格及 55 个公开外部函数。检查要求这 31 个符号逐一保留、具有定义并关联 Lean 生成入口。Rust 索引器也会拒绝在所解析的生产 `verus!` 块中引入私有无解释规格。删除函数、移到普通 Rust 或只生成外部合约都不会计为已验证实现。
+
+这轮有 14 个原有外部函数改由 Verus 检查实现。整数比较、符号和转换占 7 个，有理数符号占 2 个，快照及轨迹检查占 3 个，实数公式和 NRA 公式的迭代遍历各占 1 个。公开外部函数剩 41 个，另有 4 个私有外部函数。外部类型规格从 11 个降为 2 个。完整的私有函数和外部类型边界见 [TRUSTED.md](../../crv-rust/TRUSTED.md)。
+
+以下表示选择会影响接入代码。
+
+- `BigIntVal(value)` 和 `BigRat(value)` 仍能构造大数，`.0` 通过只读解引用访问。原元组结构体的解构、移出字段和原地修改不再支持。大数分支为带符号的 32 位数位及其封装增加堆存储。小数值分支不需要这份存储。
+- `int_formula_horizon_spec` 的 ghost 端点采用可选的数学整数对，便于精确表示有理数运算。Rust 的运行时端点类型保持不变。
+- LRA 的常规环境长度按 `usize::MAX` 饱和。Philly 编译器在转换前用 `core_formula_exact_env_spec` 计算精确需求。变量下标至多为 `usize::MAX`，因此需求上界为 `usize::MAX + 1`。Verus 检查了边界 `Tp(usize::MAX)` 的两种长度。
+- `IndexedTrace::active_domain_values` 在一次遍历中按有理数值全局去重。后置条件保证合法性、无重复、来源及覆盖，返回顺序由测试检查。逐项查重的最坏比较次数随输入元素个数呈平方增长，未证明 Rust 的复杂度界。
+
 ## 使用
 
 在仓库根目录运行。默认命令只检查源码，临时产物在根目录的 `.tmp/lean-verus/`。
@@ -16,7 +29,7 @@
 | `./tools/lean-verus/run.sh check` | 生成、解析并比较生产声明及覆盖清单。出现差异时输出 diff 并返回非零。 |
 | `./tools/lean-verus/run.sh write` | 通过签名和范围检查后，原位更新受管理的声明和清单。保留执行体与证明体。 |
 | `./tools/lean-verus/run.sh test` | 运行 check、覆盖完整性检查、Lean 输入变更测试、Rust 解析测试和 Python 绑定测试。 |
-| `./tools/lean-verus/run.sh verify` | 运行 test、`cargo verus verify -p crv-core`、两个错误实现的反例测试和 `cargo test -p crv-core`。 |
+| `./tools/lean-verus/run.sh verify` | 运行 test、`cargo verus verify -p crv-core`、四个错误实现的反例测试和 `cargo test -p crv-core`。 |
 
 Linux 环境需要 Bash、Python 3.10+、Elan、[项目指定的 Lean](../../formalization/crv-lean/lean-toolchain)、Rust 2024 工具链、Cargo 和仓库的共享 Mathlib 构建缓存。先按根目录 [AGENTS.md](../../AGENTS.md) 准备 `formalization/.lake/packages`。Rust 索引器有独立的 [Cargo.lock](index/Cargo.lock)，首次构建可能需要下载依赖。已有缓存时可以设 `CARGO_NET_OFFLINE=true`。验证还需仓库 [Rust 环境](../../crv-rust/README.md) 的 Verus、Z3 和路径依赖。脚本优先使用 `dependency/verus-0.2026.09.20-x86-linux`。
 
@@ -36,7 +49,7 @@ ensures
 
 [test_source.py](test_source.py) 在隔离副本中把 Lean 模型 `Interval.wf` 中左右边界判定的 `∧` 改为 `∨`，重新编译这个模块，并要求生成的 Verus 表达式从 `&&` 变成 `||`。各 Lean 入口还在编译时检查不支持的实例、缺少的构造器、布尔优先级等情况。
 
-[verify.sh](verify.sh) 在临时工作区中分别删掉负系数时的比较翻转、让 `horizon_max` 总取左值。两个变体必须在指定的生成后置条件处被 Verus 拒绝。编译失败或任意其他错误不能代替该检查。日志保存在 `verify.log`、`mutant-rqc.log`、`mutant-formula.log` 和 `tests.log`。
+[verify.sh](verify.sh) 在临时工作区中分别删掉负系数时的比较翻转、让 `horizon_max` 总取左值、让快照检查接受非法值、颠倒整数小于比较。每个变体必须改变源文件并在指定的生成后置条件处被 Verus 拒绝。编译失败或任意其他错误不能代替该检查。日志保存在 `verify.log`、`mutant-*.log` 和 `tests.log`。
 
 ## 接入新声明
 
@@ -56,8 +69,12 @@ ensures
 | [TraceWindowsModel](TraceWindowsModel.lean)、[PlansModel](PlansModel.lean) | 轨迹切片、索引和查询计划投影。快照、查询编码和环境大小的对应关系有显式前提。 |
 | [LiaSamples](LiaSamples.lean)、[LiaHellyContracts](LiaHellyContracts.lean)、[RqcExtras](RqcExtras.lean) | 样本数量、有序性、原始根的覆盖及是否进入排除表扫描路径。这些结论不提供整个 Rust 程序的工作量、并行跨度或墙钟时间保证。 |
 | [LraTemplates](LraTemplates.lean)、[LraVirtual](LraVirtual.lean)、[LraCollapseIndices](LraCollapseIndices.lean) | 模板变量重编号、消去目标变量后的投影、候选下标范围等。依赖合法非负下标、机器范围和公式编码。 |
-| [LraRuntimeModel](LraRuntimeModel.lean) | 区分输入错误、执行错误和求值语义。将原始折叠与编译定理用于满足视图对应条件的输入。Rust 中公式与仿射查询的抽象视图仍是信任边界。 |
-| [Audit](Audit.lean) 和各入口的检查 | 模型定理使用的公理限于 `propext`、`Classical.choice`、`Quot.sound`。Verus 重新证明 Rust 满足生成的合约。 |
+| [LraRuntimeModel](LraRuntimeModel.lean) | 区分输入错误、执行错误和求值语义。将原始折叠与编译定理用于满足视图对应条件的输入。公式与仿射查询的视图已有定义。编译、求值和部分判定仍依赖外部合约。 |
+| [Big](Big.lean)、[Snapshot](Snapshot.lean) | 数位的数学值、嵌套关系、合法性和快照成员谓词。第三方大数与数位的一致性依赖构造和克隆代码，第三方算术实现仍受信任。 |
+| [RealAst](RealAst.lean)、[RealEnv](RealEnv.lean)、[RealEval](RealEval.lean)、[RealExpr](RealExpr.lean) | 实数表达式、公式和计划视图、环境需求、窗口内求值与时间索引。外部入口尚未证明其实现满足这些定义。 |
+| [PresburgerEvalModel](PresburgerEvalModel.lean)、[PresburgerEnv](PresburgerEnv.lean)、[LiaAdmission](LiaAdmission.lean) | Lean 模型中的整数公式与计划求值、重定基址、编译正确性和查询结构。私有 Verus 辅助定义描述准入策略，集合折叠与 Rust 有序映射的对应、形状预算和实现的一致性仍需证明。 |
+| [NraPrimitives](NraPrimitives.lean)、[NraPlan](NraPlan.lean) | 布尔公式良定义、无穷远符号、实数存在量词语义和计划求值。Sturm 实根隔离及精确判定程序仍受信任。 |
+| [Audit](Audit.lean) 和各入口的检查 | 模型定理使用的公理限于 `propext`、`Classical.choice`、`Quot.sound`。Verus 检查非外部实现的证明义务。 |
 
 [LraSeparation](LraSeparation.lean) 按 Lean 方程修正了原手写规格在两种边界输入上的行为。穿过绑定器时，负数表示的缺失目标仍然缺失。关系分离的剩余计数超过参数个数时，先递减到有效范围再处理。正常调用使用实际参数长度和非负变量下标。两处变动都在 ghost 定义中。
 

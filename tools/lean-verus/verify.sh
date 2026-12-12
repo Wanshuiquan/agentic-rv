@@ -24,6 +24,10 @@ sed '/^members = /,/^]/c members = ["crates/crv-core"]' crv-rust/Cargo.toml |
 
 expect_rejection() {
     local module=$1 expected=$2 log="$work/mutant-$1.log"
+    if cmp -s "crv-rust/crates/crv-core/src/$module.rs" "$mutant/crates/crv-core/src/$module.rs"; then
+        echo "$module mutation did not apply" >&2
+        exit 1
+    fi
     if (cd "$mutant" && cargo verus focus -p crv-core -- --verify-module "$module") > "$log" 2>&1; then
         echo "Verus accepted the $module mutant" >&2
         exit 1
@@ -44,6 +48,20 @@ cp crv-rust/crates/crv-core/src/rqc.rs "$rqc"
 formula="$mutant/crates/crv-core/src/formula.rs"
 sed -i '/^pub fn horizon_max(/,/^}/s/Some(y.clone_rat())/Some(x.clone_rat())/' "$formula"
 expect_rejection formula 'match (*a, *b, res)'
+
+cp crv-rust/crates/crv-core/src/formula.rs "$formula"
+
+# Check two former trust boundaries against their now verified bodies.
+trace="$mutant/crates/crv-core/src/trace.rs"
+grep -Fq 'if !exact_rat_is_wf(&row[k])' "$trace"
+sed -i '/if !exact_rat_is_wf(\&row\[k\])/,+3 s/return false;/return true;/' "$trace"
+expect_rejection trace 'b == snapshot_wf_spec(*s)'
+cp crv-rust/crates/crv-core/src/trace.rs "$trace"
+
+integer="$mutant/crates/crv-core/src/int_num.rs"
+grep -Fq 'matches!(self.compare_verified(rhs), Ordering::Less)' "$integer"
+sed -i 's/matches!(self.compare_verified(rhs), Ordering::Less)/matches!(self.compare_verified(rhs), Ordering::Greater)/' "$integer"
+expect_rejection int_num 'b <==> (self.view_int() < rhs.view_int())'
 
 (
     cd crv-rust

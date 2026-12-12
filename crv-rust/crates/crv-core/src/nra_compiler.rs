@@ -12,7 +12,11 @@ use vstd::prelude::*;
 
 use crate::compiler::{CompileError, ConstAffineAtom, ConstAffineExpr, QFLinearFormula};
 #[cfg(verus_keep_ghost)]
-use crate::compiler::{core_formula_min_env_spec, env_rat_wf};
+use crate::compiler::{core_formula_min_env_spec, core_lra_real_env, env_rat_wf, eval_lra_formula_bounds, eval_lra_spec};
+#[cfg(verus_keep_ghost)]
+use crate::lra_rqc_philly::{core_formula_all_wf_spec, lra_formula_view};
+#[cfg(verus_keep_ghost)]
+use crate::trace::window_bounds;
 pub use crate::compiler::NraEvalError;
 use crate::formula::{ArithAtom, CoreFormula, Poly, VarId, var_req_at_depth};
 use crate::interval::Interval;
@@ -23,6 +27,8 @@ use crate::num::ExactRat;
 use crate::rqc::CmpOp;
 use crate::trace::{IndexedTrace, exact_rat_is_wf};
 
+verus! {
+
 /// Quantifier-free polynomial Boolean formula (`CRV.QFPolyFormula`).
 pub enum QFPolyFormula {
     Atom(ArithAtom),
@@ -30,6 +36,8 @@ pub enum QFPolyFormula {
     Conj(Box<QFPolyFormula>, Box<QFPolyFormula>),
     Disj(Box<QFPolyFormula>, Box<QFPolyFormula>),
 }
+
+} // verus!
 
 fn trivial_qf_poly_leaf() -> QFPolyFormula {
     QFPolyFormula::Atom(ArithAtom::new(CmpOp::Eq, Poly::Var(0), Poly::Var(0)))
@@ -97,6 +105,8 @@ impl_iter_ast! {
     binary_scalar: [],
 }
 
+verus! {
+
 /// Compiled bounded-horizon two-sided temporal NRA query AST (`CRV.NraProgram`).
 pub enum NraExecutableQuery {
     PureQF(QFPolyFormula),
@@ -115,6 +125,8 @@ pub enum NraExecutableQuery {
     Until(Interval, Box<NraExecutableQuery>, Box<NraExecutableQuery>),
 }
 
+} // verus!
+
 impl_iter_ast! {
     ty: NraExecutableQuery,
     eq: true,
@@ -129,12 +141,53 @@ impl_iter_ast! {
 
 verus! {
 
-#[allow(dead_code)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExNraExecutableQuery(NraExecutableQuery);
+pub open spec fn nra_qf_formula_spec(f: QFPolyFormula) -> CoreFormula
+    decreases f,
+{
+    match f {
+        QFPolyFormula::Atom(a) => CoreFormula::Atom(a),
+        QFPolyFormula::Neg(p) => CoreFormula::Neg(Box::new(nra_qf_formula_spec(*p))),
+        QFPolyFormula::Conj(p, q) => CoreFormula::Conj(
+            Box::new(nra_qf_formula_spec(*p)), Box::new(nra_qf_formula_spec(*q)),
+        ),
+        QFPolyFormula::Disj(p, q) => CoreFormula::Disj(
+            Box::new(nra_qf_formula_spec(*p)), Box::new(nra_qf_formula_spec(*q)),
+        ),
+    }
+}
 
-pub uninterp spec fn nra_query_wf_spec(q: NraExecutableQuery) -> bool;
+pub open spec fn nra_query_formula_spec(q: NraExecutableQuery) -> CoreFormula
+    decreases q,
+{
+    match q {
+        NraExecutableQuery::PureQF(p) => nra_qf_formula_spec(p),
+        NraExecutableQuery::Rel { rel, args } => CoreFormula::Rel { rel, args },
+        NraExecutableQuery::Tp(v) => CoreFormula::Tp(v),
+        NraExecutableQuery::Neg(p) => CoreFormula::Neg(Box::new(nra_query_formula_spec(*p))),
+        NraExecutableQuery::Conj(p, q) => CoreFormula::Conj(
+            Box::new(nra_query_formula_spec(*p)), Box::new(nra_query_formula_spec(*q)),
+        ),
+        NraExecutableQuery::Disj(p, q) => CoreFormula::Disj(
+            Box::new(nra_query_formula_spec(*p)), Box::new(nra_query_formula_spec(*q)),
+        ),
+        NraExecutableQuery::ExAdom(p) => CoreFormula::ExAdom(Box::new(nra_query_formula_spec(*p))),
+        NraExecutableQuery::ExR(p) => CoreFormula::ExR(Box::new(nra_query_formula_spec(*p))),
+        NraExecutableQuery::Prev(iv, p) => CoreFormula::Prev(iv, Box::new(nra_query_formula_spec(*p))),
+        NraExecutableQuery::Once(iv, p) => CoreFormula::Once(iv, Box::new(nra_query_formula_spec(*p))),
+        NraExecutableQuery::Since(iv, p, q) => CoreFormula::Since(
+            iv, Box::new(nra_query_formula_spec(*p)), Box::new(nra_query_formula_spec(*q)),
+        ),
+        NraExecutableQuery::Next(iv, p) => CoreFormula::Next(iv, Box::new(nra_query_formula_spec(*p))),
+        NraExecutableQuery::Eventually(iv, p) => CoreFormula::Eventually(iv, Box::new(nra_query_formula_spec(*p))),
+        NraExecutableQuery::Until(iv, p, q) => CoreFormula::Until(
+            iv, Box::new(nra_query_formula_spec(*p)), Box::new(nra_query_formula_spec(*q)),
+        ),
+    }
+}
+
+pub open spec fn nra_query_wf_spec(q: NraExecutableQuery) -> bool {
+    core_formula_all_wf_spec(nra_query_formula_spec(q))
+}
 
 /// Runtime well-formedness check verifying all rational constants and temporal intervals in `q`.
 #[verifier::external_body]
@@ -198,21 +251,32 @@ impl NraCTRAPlan {
     }
 }
 
-pub uninterp spec fn eval_nra_spec(
+pub open spec fn eval_nra_spec(
     f: CoreFormula,
     trace: IndexedTrace,
     i: usize,
     env: Seq<ExactRat>,
-) -> bool;
+) -> bool {
+    eval_lra_spec(f, trace, i, env)
+}
 
-pub uninterp spec fn eval_nra_plan_spec(
+pub open spec fn eval_nra_plan_spec(
     plan: NraCTRAPlan,
     trace: IndexedTrace,
     i: usize,
     env: Seq<ExactRat>,
-) -> bool;
+) -> bool {
+    exists|lo: int, hi: int|
+        #[trigger] window_bounds(trace.ts_spec(), i as int, plan.past_spec(), plan.future_spec(), lo, hi)
+        && eval_lra_formula_bounds(
+            lra_formula_view(nra_query_formula_spec(plan.body_spec())),
+            trace, i as int, core_lra_real_env(env), lo, hi,
+        )
+}
 
-pub uninterp spec fn nra_query_min_env_spec(q: NraExecutableQuery) -> nat;
+pub open spec fn nra_query_min_env_spec(q: NraExecutableQuery) -> nat {
+    core_formula_min_env_spec(nra_query_formula_spec(q))
+}
 
 /// Trace-independent NRA CTRA compilation (`CRV.compileNRA`, `CRV.compileNRA_sound`).
 #[verifier::external_body]

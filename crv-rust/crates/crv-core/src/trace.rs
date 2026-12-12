@@ -5,28 +5,41 @@
 //! Extracted from `crv-lean/CrvBase.lean`, `CrvBlock1/StrictBridge.lean`, and
 //! `CrvBlock1/HorizonLocality.lean`.
 
-use num_traits::Signed;
 use vstd::prelude::*;
 
 use crate::num::ExactRat;
 #[cfg(verus_keep_ghost)]
 use crate::num::{rat_add, rat_eq, rat_le, rat_lt, rat_sub, rat_wf, rat_zero};
 
+verus! {
+
 /// Relation tuples at one timepoint indexed by relation name.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[verifier::allow(autoderive_clone_without_spec)]
 pub struct Snapshot {
     pub(crate) relations: Vec<(String, Vec<Vec<ExactRat>>)>,
 }
+
+impl Snapshot {
+    pub closed spec fn relations_spec(&self) -> Seq<(String, Vec<Vec<ExactRat>>)> {
+        self.relations@
+    }
+
+    pub fn relations(&self) -> (out: &[(String, Vec<Vec<ExactRat>>)])
+        ensures
+            out@ == self.relations_spec(),
+    {
+        self.relations.as_slice()
+    }
+}
+
+} // verus!
 
 impl Snapshot {
     pub fn new() -> Self {
         Self {
             relations: Vec::new(),
         }
-    }
-
-    pub fn relations(&self) -> &[(String, Vec<Vec<ExactRat>>)] {
-        &self.relations
     }
 
     pub fn insert(&mut self, rel: impl Into<String>, tuples: Vec<Vec<ExactRat>>) {
@@ -58,9 +71,7 @@ impl Snapshot {
     }
 
     pub fn is_wf(&self) -> bool {
-        self.relations
-            .iter()
-            .all(|(_, tuples)| tuples.iter().all(|t| t.iter().all(exact_rat_is_wf)))
+        snapshot_is_wf(self)
     }
 
     pub fn tuples_for(&self, rel: &str) -> &[Vec<ExactRat>] {
@@ -135,11 +146,6 @@ impl Snapshot {
 
 verus! {
 
-#[allow(dead_code)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExSnapshot(Snapshot);
-
 #[verifier::external_body]
 fn clone_snapshot(s: &Snapshot) -> (res: Snapshot)
     ensures
@@ -149,27 +155,80 @@ fn clone_snapshot(s: &Snapshot) -> (res: Snapshot)
 }
 
 /// Runtime check for `ExactRat::wf()` (`den > 0`).
-#[verifier::external_body]
 pub fn exact_rat_is_wf(r: &ExactRat) -> (b: bool)
     ensures
         b == r.wf(),
 {
     match r {
         ExactRat::Small { den, .. } => *den > 0,
-        ExactRat::Big(b) => b.den_bigint().is_positive(),
+        ExactRat::Big(b) => b.den_is_positive(),
     }
 }
 
 /// Ghost well-formedness predicate asserting every rational in `s` satisfies `ExactRat::wf()`.
-pub uninterp spec fn snapshot_wf_spec(s: Snapshot) -> bool;
+pub open spec fn snapshot_wf_spec(s: Snapshot) -> bool {
+    forall|i: int, j: int, k: int|
+        0 <= i < s.relations_spec().len()
+        && 0 <= j < s.relations_spec()[i].1@.len()
+        && 0 <= k < s.relations_spec()[i].1@[j]@.len()
+        ==> (#[trigger] s.relations_spec()[i].1@[j]@[k]).wf()
+}
 
-/// Runtime check for `snapshot_wf_spec(s)`.
-#[verifier::external_body]
+/// Check the same nested bounds as the ghost predicate, with early exit.
 pub fn snapshot_is_wf(s: &Snapshot) -> (b: bool)
     ensures
         b == snapshot_wf_spec(*s),
 {
-    s.is_wf()
+    let mut i = 0;
+    while i < s.relations.len()
+        invariant
+            i <= s.relations@.len(),
+            forall|r: int| 0 <= r < i ==> {
+                let ts = #[trigger] s.relations@[r].1@;
+                forall|j: int| 0 <= j < ts.len() ==> {
+                    let row = #[trigger] ts[j]@;
+                    forall|k: int| 0 <= k < row.len() ==> (#[trigger] row[k]).wf()
+                }
+            },
+        decreases s.relations@.len() - i,
+    {
+        let tuples = &s.relations[i].1;
+        let mut j = 0;
+        while j < tuples.len()
+            invariant
+                i < s.relations@.len(),
+                *tuples == s.relations@[i as int].1,
+                j <= tuples@.len(),
+                forall|r: int| 0 <= r < j ==> {
+                    let row = #[trigger] tuples@[r]@;
+                    forall|k: int| 0 <= k < row.len() ==> (#[trigger] row[k]).wf()
+                },
+            decreases tuples@.len() - j,
+        {
+            let row = &tuples[j];
+            let mut k = 0;
+            while k < row.len()
+                invariant
+                    i < s.relations@.len(),
+                    *tuples == s.relations@[i as int].1,
+                    j < tuples@.len(),
+                    *row == tuples@[j as int],
+                    k <= row@.len(),
+                    forall|r: int| 0 <= r < k ==> (#[trigger] row@[r]).wf(),
+                decreases row@.len() - k,
+            {
+                if !exact_rat_is_wf(&row[k]) {
+                    assert(!s.relations_spec()[i as int].1@[j as int]@[k as int].wf());
+                    assert(!snapshot_wf_spec(*s));
+                    return false;
+                }
+                k += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
 }
 
 pub open spec fn monotone_times_spec(ts: Seq<ExactRat>) -> bool {
@@ -324,13 +383,158 @@ pub open spec fn all_snapshot_values_wf(snaps: Seq<Snapshot>) -> bool {
 }
 
 /// Ghost membership predicate for values appearing in any relation tuple of a `Snapshot`.
-pub uninterp spec fn snapshot_contains_rat(s: Snapshot, val: (int, int)) -> bool;
+pub open spec fn snapshot_contains_rat(s: Snapshot, val: (int, int)) -> bool {
+    rat_wf(val)
+        && exists|i: int, j: int, k: int|
+        0 <= i < s.relations_spec().len()
+        && 0 <= j < s.relations_spec()[i].1@.len()
+        && 0 <= k < s.relations_spec()[i].1@[j]@.len()
+        && (#[trigger] s.relations_spec()[i].1@[j]@[k]).wf()
+        && rat_eq(s.relations_spec()[i].1@[j]@[k].view_rat(), val)
+}
+
+/// The active domain contains the real values of all well-formed cells.
+pub open spec fn snapshot_contains_real(s: Snapshot, val: real) -> bool {
+    exists|q: (int, int)| #[trigger] snapshot_contains_rat(s, q)
+        && (q.0 as real) / (q.1 as real) == val
+}
+
+/// Lookup matches the first occurrence of the relation name, as tuples_for does.
+pub open spec fn snapshot_holds_spec(s: Snapshot, rel: Seq<char>, args: Seq<real>) -> bool {
+    exists|i: int, j: int|
+        0 <= i < s.relations_spec().len()
+        && 0 <= j < s.relations_spec()[i].1@.len()
+        && s.relations_spec()[i].0@ == rel
+        && (forall|h: int| 0 <= h < i ==> (#[trigger] s.relations_spec()[h].0@) != rel)
+        && (#[trigger] s.relations_spec()[i].1@[j]@).len() == args.len()
+        && (forall|k: int| 0 <= k < args.len() ==> {
+            let v = #[trigger] s.relations_spec()[i].1@[j]@[k];
+            v.wf() && (v.view_rat().0 as real) / (v.view_rat().1 as real) == args[k]
+        })
+}
+
+/// The half-open interval of indices selected by a closed timestamp window.
+pub open spec fn window_bounds(ts: Seq<ExactRat>, anchor: int, dm: ExactRat, dp: ExactRat, lo: int, hi: int) -> bool {
+    0 <= lo
+        && lo <= anchor
+        && anchor < hi
+        && hi <= ts.len() as int
+        && (forall|k: int|
+            lo <= k <= anchor
+                ==> rat_le(rat_sub(ts[anchor].view_rat(), (#[trigger] ts[k]).view_rat()), dm.view_rat())
+                && rat_le(rat_sub(ts[anchor].view_rat(), dm.view_rat()), (#[trigger] ts[k]).view_rat()))
+            && (forall|k: int|
+                0 <= k < lo
+                    ==> rat_lt(dm.view_rat(), rat_sub(ts[anchor].view_rat(), (#[trigger] ts[k]).view_rat()))
+                    && rat_lt((#[trigger] ts[k]).view_rat(), rat_sub(ts[anchor].view_rat(), dm.view_rat())))
+            && (forall|k: int|
+                anchor <= k < hi
+                    ==> rat_le(rat_sub((#[trigger] ts[k]).view_rat(), ts[anchor].view_rat()), dp.view_rat())
+                    && rat_le((#[trigger] ts[k]).view_rat(), rat_add(ts[anchor].view_rat(), dp.view_rat())))
+            && (forall|k: int|
+                hi <= k < ts.len() as int
+                    ==> rat_lt(dp.view_rat(), rat_sub((#[trigger] ts[k]).view_rat(), ts[anchor].view_rat()))
+                    && rat_lt(rat_add(ts[anchor].view_rat(), dp.view_rat()), (#[trigger] ts[k]).view_rat()))
+}
 
 /// Ghost membership predicate for the trace-wide active domain (`CRV.IndexedTrace.dataDomain`).
 pub open spec fn trace_active_domain_contains(t: IndexedTrace, val: (int, int)) -> bool {
     exists|k: int|
         0 <= k < t.snapshots_spec().len()
             && #[trigger] snapshot_contains_rat(t.snapshots_spec()[k], val)
+}
+
+// The four coordinates follow the storage order: snapshot, relation, row, cell.
+type Position = (int, int, int, int);
+
+spec fn cell_at(t: IndexedTrace, p: Position) -> ExactRat {
+    t.snapshots_spec()[p.0].relations_spec()[p.1].1@[p.2]@[p.3]
+}
+
+spec fn valid_cell(t: IndexedTrace, p: Position) -> bool {
+    0 <= p.0 < t.snapshots_spec().len()
+        && 0 <= p.1 < t.snapshots_spec()[p.0].relations_spec().len()
+        && 0 <= p.2 < t.snapshots_spec()[p.0].relations_spec()[p.1].1@.len()
+        && 0 <= p.3 < t.snapshots_spec()[p.0].relations_spec()[p.1].1@[p.2]@.len()
+}
+
+spec fn before(p: Position, stop: Position) -> bool {
+    p.0 < stop.0 || (p.0 == stop.0 && (p.1 < stop.1 || (p.1 == stop.1
+        && (p.2 < stop.2 || (p.2 == stop.2 && p.3 < stop.3)))))
+}
+
+spec fn sound_domain(t: IndexedTrace, out: Seq<ExactRat>) -> bool {
+    &&& forall|k: int| 0 <= k < out.len() ==> (#[trigger] out[k]).wf()
+        && trace_active_domain_contains(t, out[k].view_rat())
+    &&& forall|a: int, b: int| 0 <= a < b < out.len()
+        ==> !rat_eq((#[trigger] out[a]).view_rat(), (#[trigger] out[b]).view_rat())
+}
+
+spec fn domain_so_far(t: IndexedTrace, out: Seq<ExactRat>, stop: Position) -> bool {
+    sound_domain(t, out)
+        && (forall|p: Position| #[trigger] valid_cell(t, p) && before(p, stop)
+            ==> crate::rqc::contains_rat_elem(out, cell_at(t, p).view_rat()))
+}
+
+// Search in encounter order and clone only a new value.
+fn domain_insert(_t: &IndexedTrace, mut xs: Vec<ExactRat>, v: &ExactRat) -> (ys: Vec<ExactRat>)
+    requires
+        sound_domain(*_t, xs@),
+        v.wf(),
+        trace_active_domain_contains(*_t, v.view_rat()),
+    ensures
+        sound_domain(*_t, ys@),
+        crate::rqc::contains_rat_elem(ys@, v.view_rat()),
+        forall|r: (int, int)| #[trigger] crate::rqc::contains_rat_elem(xs@, r)
+            ==> crate::rqc::contains_rat_elem(ys@, r),
+{
+    let mut i = 0;
+    while i < xs.len()
+        invariant
+            sound_domain(*_t, xs@),
+            v.wf(),
+            i <= xs@.len(),
+            forall|a: int| 0 <= a < i ==> !rat_eq((#[trigger] xs@[a]).view_rat(), v.view_rat()),
+        decreases xs@.len() - i,
+    {
+        if xs[i].eq_rat(v) {
+            assert(crate::rqc::contains_rat_elem(xs@, v.view_rat()));
+            return xs;
+        }
+        i += 1;
+    }
+    let ghost prev = xs@;
+    xs.push(v.clone_rat());
+    assert(xs@[i as int] == *v);
+    assert forall|r: (int, int)| #[trigger] crate::rqc::contains_rat_elem(prev, r)
+        implies crate::rqc::contains_rat_elem(xs@, r) by {
+        let j = choose|j: int| 0 <= j < prev.len() && rat_eq((#[trigger] prev[j]).view_rat(), r);
+        assert(xs@[j] == prev[j]);
+    }
+    xs
+}
+
+proof fn domain_complete(t: IndexedTrace, out: Seq<ExactRat>, r: (int, int))
+    requires
+        domain_so_far(t, out, (t.snapshots_spec().len() as int, 0, 0, 0)),
+        rat_wf(r),
+        trace_active_domain_contains(t, r),
+    ensures
+        crate::rqc::contains_rat_elem(out, r),
+{
+    let i = choose|i: int| 0 <= i < t.snapshots_spec().len()
+        && #[trigger] snapshot_contains_rat(t.snapshots_spec()[i], r);
+    let rels = t.snapshots_spec()[i].relations_spec();
+    let (a, b, c) = choose|a: int, b: int, c: int|
+        0 <= a < rels.len() && 0 <= b < rels[a].1@.len() && 0 <= c < rels[a].1@[b]@.len()
+        && (#[trigger] rels[a].1@[b]@[c]).wf()
+        && rat_eq(rels[a].1@[b]@[c].view_rat(), r);
+    let p = (i, a, b, c);
+    let v = cell_at(t, p);
+    assert(valid_cell(t, p));
+    assert(crate::rqc::contains_rat_elem(out, v.view_rat()));
+    let j = choose|j: int| 0 <= j < out.len() && rat_eq((#[trigger] out[j]).view_rat(), v.view_rat());
+    ExactRat::lemma_rat_eq_trans(out[j].view_rat(), v.view_rat(), r);
 }
 
 impl IndexedTrace {
@@ -836,35 +1040,102 @@ impl IndexedTrace {
 
     /// Collect deduplicated active-domain values across all snapshots in
     /// first-occurrence encounter order (unsorted).
-    #[verifier::external_body]
     pub fn active_domain_values(&self) -> (out: Vec<ExactRat>)
         requires
             self.wf(),
         ensures
             forall|k: int| 0 <= k < out@.len() ==> (#[trigger] out@[k]).wf(),
-            forall|a: int, b: int|
-                0 <= a < b < out@.len()
-                    ==> !rat_eq(
-                        (#[trigger] out@[a]).view_rat(),
-                        (#[trigger] out@[b]).view_rat(),
-                    ),
-            forall|k: int|
-                0 <= k < out@.len()
-                    ==> trace_active_domain_contains(*self, (#[trigger] out@[k]).view_rat()),
-            forall|r: (int, int)|
-                rat_wf(r) && #[trigger] trace_active_domain_contains(*self, r)
-                    ==> exists|k: int|
-                        0 <= k < out@.len() && rat_eq((#[trigger] out@[k]).view_rat(), r),
+            forall|a: int, b: int| 0 <= a < b < out@.len()
+                ==> !rat_eq((#[trigger] out@[a]).view_rat(), (#[trigger] out@[b]).view_rat()),
+            forall|k: int| 0 <= k < out@.len() ==> trace_active_domain_contains(*self, (#[trigger] out@[k]).view_rat()),
+            forall|r: (int, int)| rat_wf(r) && #[trigger] trace_active_domain_contains(*self, r)
+                ==> exists|k: int| 0 <= k < out@.len() && rat_eq((#[trigger] out@[k]).view_rat(), r),
     {
-        let mut out = Vec::new();
+        let mut out: Vec<ExactRat> = Vec::new();
         let mut i = 0;
-        while i < self.snapshots.len() {
-            for v in self.snapshots[i].active_domain_values() {
-                if !out.iter().any(|existing: &ExactRat| existing.eq_rat(&v)) {
-                    out.push(v);
+        while i < self.snapshots.len()
+            invariant
+                self.wf(),
+                i <= self.snapshots@.len(),
+                domain_so_far(*self, out@, (i as int, 0, 0, 0)),
+            decreases self.snapshots@.len() - i,
+        {
+            let s = &self.snapshots[i];
+            let mut j = 0;
+            while j < s.relations.len()
+                invariant
+                    self.wf(),
+                    i < self.snapshots@.len(),
+                    *s == self.snapshots@[i as int],
+                    j <= s.relations@.len(),
+                    domain_so_far(*self, out@, (i as int, j as int, 0, 0)),
+                decreases s.relations@.len() - j,
+            {
+                let rows = &s.relations[j].1;
+                let mut k = 0;
+                while k < rows.len()
+                    invariant
+                        self.wf(),
+                        i < self.snapshots@.len(),
+                        *s == self.snapshots@[i as int],
+                        j < s.relations@.len(),
+                        *rows == s.relations@[j as int].1,
+                        k <= rows@.len(),
+                        domain_so_far(*self, out@, (i as int, j as int, k as int, 0)),
+                    decreases rows@.len() - k,
+                {
+                    let row = &rows[k];
+                    let mut l = 0;
+                    while l < row.len()
+                        invariant
+                            self.wf(),
+                            i < self.snapshots@.len(),
+                            *s == self.snapshots@[i as int],
+                            j < s.relations@.len(),
+                            *rows == s.relations@[j as int].1,
+                            k < rows@.len(),
+                            *row == rows@[k as int],
+                            l <= row@.len(),
+                            domain_so_far(*self, out@, (i as int, j as int, k as int, l as int)),
+                        decreases row@.len() - l,
+                    {
+                        let v = &row[l];
+                        let ghost previous = out@;
+                        let ghost pos = (i as int, j as int, k as int, l as int);
+                        assert(snapshot_wf_spec(*s));
+                        assert(s.relations_spec()[j as int].1@[k as int]@[l as int].wf());
+                        assert(v.wf());
+                        // Preserve the filter for ordinary Rust callers with malformed traces.
+                        if exact_rat_is_wf(v) {
+                            proof {
+                                assert(s.relations_spec()[j as int].1@[k as int]@[l as int] == *v);
+                                assert(snapshot_contains_rat(*s, v.view_rat()));
+                                assert(trace_active_domain_contains(*self, v.view_rat()));
+                            }
+                            out = domain_insert(self, out, v);
+                        }
+                        assert forall|p: Position| #[trigger] valid_cell(*self, p)
+                            && before(p, (i as int, j as int, k as int, l + 1))
+                            implies crate::rqc::contains_rat_elem(out@, cell_at(*self, p).view_rat()) by {
+                            if p == pos {
+                                assert(cell_at(*self, p) == *v);
+                            } else {
+                                assert(before(p, pos));
+                                assert(crate::rqc::contains_rat_elem(previous, cell_at(*self, p).view_rat()));
+                            }
+                        }
+                        l += 1;
+                    }
+                    k += 1;
                 }
+                j += 1;
             }
             i += 1;
+        }
+        assert forall|r: (int, int)|
+            rat_wf(r) && #[trigger] trace_active_domain_contains(*self, r)
+            implies crate::rqc::contains_rat_elem(out@, r) by {
+            domain_complete(*self, out@, r);
         }
         out
     }
@@ -901,5 +1172,44 @@ impl IndexedTrace {
             snapshots,
             base_idx,
         })
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::num::BigRat;
+
+    #[test]
+    fn domain_uses_cells_in_first_occurrence_order_across_empty_rows_and_ties() {
+        let mut a = Snapshot::new();
+        let mut b = Snapshot::new();
+        let half = ExactRat::Big(BigRat::from_i128_pair(1, 2));
+        let other_half = ExactRat::Small { num: 3, den: 6 };
+        a.insert("empty", vec![]);
+        a.insert("名字", vec![vec![], vec![half, ExactRat::from_i64(-3)]]);
+        b.insert("R", vec![vec![other_half, ExactRat::from_i64(8)], vec![]]);
+        b.insert("S", vec![vec![ExactRat::from_i64(-3)]]);
+        let t = IndexedTrace::from_parts(
+            vec![ExactRat::from_i64(22), ExactRat::from_i64(22)], vec![a, b], 37,
+        ).unwrap();
+        let out = t.active_domain_values();
+        assert_eq!(out.len(), 3);
+        assert!(matches!(out.first(), Some(ExactRat::Big(_))));
+        assert!(out[0].eq_rat(&ExactRat::new(1, 2)));
+        assert!(out[1].eq_rat(&ExactRat::from_i64(-3)));
+        assert!(out[2].eq_rat(&ExactRat::from_i64(8)));
+    }
+
+    #[test]
+    fn reject_invalid_final_cell_without_accepting_an_earlier_row() {
+        let mut s = Snapshot::new();
+        s.insert("ok", vec![vec![ExactRat::one()]]);
+        s.insert("bad", vec![vec![], vec![ExactRat::zero(), ExactRat::Small { num: 1, den: 0 }]]);
+        assert!(!snapshot_is_wf(&s));
+        assert!(s.try_active_domain_values().is_err());
+        assert!(IndexedTrace::try_new(vec![ExactRat::zero()], vec![s.clone()], 0).is_none());
+        let t = IndexedTrace { ts: vec![ExactRat::zero()], snapshots: vec![s], base_idx: 0 };
+        assert_eq!(t.active_domain_values(), vec![ExactRat::one(), ExactRat::zero()]);
     }
 }

@@ -161,7 +161,23 @@ impl Index<'_> {
     }
 
     fn function(&mut self, fun: Function<'_>, context: &Context) -> verus_syn::Result<()> {
-        if matches!(fun.vis, Visibility::Inherited) || only_in_tests(fun.attrs) {
+        if only_in_tests(fun.attrs) {
+            return Ok(());
+        }
+        if matches!(fun.vis, Visibility::Inherited) {
+            // A private opaque bridge could otherwise evade the public census.
+            if context.verus
+                && matches!(fun.sig.mode, FnMode::Spec(_) | FnMode::SpecChecked(_))
+                && (matches!(fun.sig.publish, Publish::Uninterp(_))
+                    || fun.semi.is_some()
+                    || context.external
+                    || has_external_attr(fun.attrs))
+            {
+                return Err(verus_syn::Error::new(
+                    fun.sig.ident.span(),
+                    "private specification must have a checked body",
+                ));
+            }
             return Ok(());
         }
         let sig_end_span = if let Some(where_clause) = &fun.sig.generics.where_clause {
@@ -359,6 +375,17 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_private_opaque_bridges() {
+        for source in [
+            "verus! { uninterp spec fn hidden() -> bool; }",
+            "verus! { #[verifier::external_body] spec fn hidden() -> bool { true } }",
+        ] {
+            let error = index_file(source, "hidden").unwrap_err();
+            assert!(error.to_string().contains("private specification"));
+        }
+    }
 
     #[test]
     fn exact_utf8_signature_and_body_spans_ignore_comments_and_strings() {
