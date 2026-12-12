@@ -154,3 +154,103 @@ $$\Phi(z) \equiv \Big(\bigwedge_{g \in G_0} g\Big) \wedge \Big(\bigwedge_{i \in 
 针对后续 Months 7–9 的单变量有界次数多项式约束 $P_k(z) \bowtie 0$（例如 $\exists z.\ z^2 = 2$），**绝不能只取孤立区间的中点/端点**，因为有理采样点无法命中无理根单点 $\sqrt{2}$！完整 NRA 扩展层必须：
 1. 使用实代数数表示每个隔离实根 $\alpha_i = (P_{\mathrm{def}, i}, (l_i, r_i))$（其中 $P_{\mathrm{def}, i}$ 无平方因子且 $(l_i, r_i)$ 内恰含唯一实根，利用结式/最大公因式消去处理跨多项式共享根与重根，单独截断恒零多项式 $P_k \equiv 0$）；
 2. 对每个单点胞腔 $\{\alpha_i\}$ 直接通过 Sturm 序列/符号表判定多项式在代数根 $\alpha_i$ 处的精确三值符号（$<0,=0,>0$）；对开区间胞腔 $(\alpha_i, \alpha_{i+1})$ 则仍选取有理中点或端点代表元进行快速有理求值！
+
+---
+
+## 4. Quantifier Elimination (QE) & RQC Mode Selection Guide
+
+在完成两阶段 LRA/LIA/NRA/区间过滤扩展后，工作区共提供 **6 条量化消去（QE）与受限量词坍缩（RQC）路径**（对应 Rust `crv-core` / `crv-cuda` / `crv-cli` 统一调度）。下表与分节给出各模式的目标片段、理论依据、关键前提/错误处理及选型策略，避免误选导致编译拒绝或性能退化。
+
+### 4.1 Window LRA（`--rqc window`：`crv_core::compiler::compile_lra`）
+- **目标片段**：双侧有界视界（`horizon()` 两端有限）且满足 `EventGuardedAdom` 的 LRA 扩展 MFOLTL（含 `CoreFormula::Tp`、`Once`/`Eventually`/`Since`/`Until`/`Prev`/`Next` 及多层嵌套实数量词 `ExR`）。允许最内层（或唯一未绑定）`ExR` 变量出现由自由变量/已绑定 `ExAdom` 变量构造的多项式系数 $A(\bar{x}) \cdot z \bowtie B(\bar{x})$（即 §3.1 `SupportedLRA`）；禁止外层仍含未消去 `ExR` 变量与内层 `ExR` 相乘（返回 `CompileError::NonAffineProduct`）。
+- **核心机制（`CrvBlock3/{SymbolicNested, CompiledRuntime, CompilerSoundness}.lean`）**：完全独立于具体轨迹进行单次编译，生成 `CTRAPlan`（封装 `ExecutableQuery` 与双侧视界 `(past, future)`）。采用单边 NNF Loos–Weispfenning 虚代换（`QFLinearFormula::symbolic_elim_1` / `symbolic_elim_many`）配合参数化 `SignSplit` + 1D `Helly1DReduce` + 有序采样 `SortedCellSample`。运行时按锚点切片 `IndexedTrace::slice_trace` 在局部窗口 $[t_i - \Delta^-, t_i + \Delta^+]$ 内求值（`try_eval_plan` / `try_eval_plan_trace`）。
+- **优势与边界**：无需全局快照包含事件全局时间点（`Tp(v)` 可直接处于有界窗内而无需 `sep_tp` 或 `TimesInDataDomain`）；若公式含高次实数项 `z * z`、非仿射产品、无界区间（`CompileError::UnboundedHorizon`）或未经守卫的 `ExAdom`（`CompileError::UnguardedAdom`），必须切换至 NRA 路径或改写公式。
+
+### 4.2 Philly LRA（`--rqc philly [--sep-tp]`：`crv_core::lra_rqc_philly::compile_lra_philly_rqc`）
+- **目标片段**：双侧有界视界、`EventGuardedAdom` 成立且**所有 `ExR` 绑定变量在线性约束中仅以有理常数系数出现**（`has_linear_ex_r_targets`）的 LRA 公式；支持 `ExR` 量化的变量出现在关系原子 `Rel` 参数或（开启 `--sep-tp` 时）时间点谓词 `Tp(v)` 中。
+- **核心机制（`CrvBlock3/RqcLRA.lean`）**：严格按 Philly 1996 文献自底向上执行 `rqc_collapse_lra_philly(sep_tp, f)`：
+  1. **数据库分离（`separate_db`）**：将所有出现目标 `ExR` 变量的 `Rel(..., target, ...)` 原子替换为新鲜 `ExAdom` 槽位约束 $\exists^{\mathrm{adom}} s.\ (s = v \wedge \dots)$，从而将实数自由变量与离散关系查找解耦；
+  2. **1-slot 虚点模板坍缩**：收集分离后的单位化线性边界模板 `(slots, boundary)`，在虚点集 `NegInf`、`Exact(t)` 与 `After(t)` 上分别做虚代换并析取（`eliminate_one_ex_r`），产出完全无 `ExR` 的 `CoreFormula`（`is_no_ex_r == true`），随后直接编译为 `LraPhillyCollapsedPlan`（内含 `CTRAPlan`、`sep_tp`、`requires_times_in_data_domain` 与 `min_env_len`）。
+- **`--sep-tp` 关闭 vs 开启的关键差异**：
+  - **`sep_tp = false`（默认）**：要求公式**绝不能**在任何 `ExR` 量词作用域内引用绑定实变量的 `Tp(v)`（`has_no_bound_real_lra_tp`），否则静态拒绝并返回 `LraPhillyRqcError::BoundRealTpRequiresTimesInDomain`。运行时 `try_eval_lra_philly_plan` 无需额外快照检查（`requires_times_in_data_domain == false`）。
+  - **`sep_tp = true`（`--sep-tp`）**：`separate_db` 将 `ExR` 作用域内的 `Tp(v)` 改写为 $\exists^{\mathrm{adom}} s.\ (s = v+1 \wedge \mathrm{Tp}(0))$；此时编译期置位 `requires_times_in_data_domain = true`，求值器在运行前强制校验 **`CRV.LraEventTimesInSnapshot`**（即轨迹中每个事件 `base_idx + i` 的全局下标值都必须出现在**自身快照** $S_i$ 的活动域中，否则返回 `LraPhillyRqcError::TimesNotInDataDomain`）。该逐快照条件严格强于全局 `TimesInDataDomain`，并在 `CrvBlock3/RqcLRA.lean` 中被证明在窗口切片 `slice_trace` 下保持不变（`lemma_event_times_in_snapshot_slice`）。
+- **错误与限制**：若 `ExR` 目标含参数化乘法 `x_bound * z`（违反 `hasLinearExRTargets`），返回 `LraPhillyRqcError::NonLinearExRTarget`（此时应改用 `--rqc window`）；`compile_body_direct` 对剩余自由/活动域变量仍拒绝非仿射积（`LraPhillyRqcError::Compile(CompileError::NonAffineProduct)`）。
+
+### 4.3 Window LIA（`check-lia` / `eval-lia --rqc window`：`crv_core::lia_compiler::compile_lia`）
+- **目标片段**：整数时间域/快照 `IntIndexedTrace` 上的双侧有界视界 Presburger/LIA MFOLTL（含线性整数不等式 `IntArithAtom::Cmp`、显式同余模原子 `IntArithAtom::Congr`、`EventGuardedAdom`、`ExAdom`、`ExZ` 与 `Tp`）。
+- **核心机制（`CrvBlock5/{LiaSignSplit, LiaHelly, LiaCutSampling, LiaSymbolicElim, LiaCompiler}.lean`）**：
+  - 支持系数 LCM 缩放后的带余切割邻域消去（`QFIntFormula::symbolic_elim_1_norm`）与单点精确高斯等式消去（`try_elim_one_point_eq` / `subst_scaled_var0`，不引入枚举周期）；
+  - 通过 `compile_time_elim_pure_projects` 静态消除纯算术 `LiaQueryPlan::Project` 节点，并在编译期由抽象域总结器 `check_exec_abstract` / `check_plan_abstract`（跟踪 `must_eqs`、`cmp_scales`、`homog_content` 与 `MAX_LIA_ENUM_PERIOD = 16_384`）验证所有可达投影周期均在预算内（`LiaCTRAPlan::is_wf() == lia_query_is_wf`），彻底杜绝运行期周期溢出；
+  - 保留参数化仿射矩阵 `ParametricLiaMatrix` 与 3 级整数 RQC 判定（`lia_sign_split_bound`、`lia_helly_decide_with_probe`、`try_build_lia_sample_points` + 任意精度 `BigInt` 扩展欧几里得 CRT 求解器）。
+- **优势与限制**：允许未绑定整数与已绑定/自由整数之间的条件（符合 Presburger 线性规范）及任意 `Tp` 使用；若静/动态同余联立周期超过 `MAX_LIA_ENUM_PERIOD = 16_384`，返回 `LiaCompileError::ModulusPeriodOverflow`；非线性整数乘积返回 `LiaCompileError::NonAffineProduct`。
+
+### 4.4 Philly LIA（`check-lia` / `eval-lia --rqc philly [--sep-tp]`：`crv_core::lia_rqc_philly::compile_lia_philly_rqc`）
+- **目标片段**：双侧有界视界、`EventGuardedAdom` 成立、所有同余模数为正（`InvalidModulus`）且每个 `ExZ` 量化变量在所有原子中仅以整数常数系数线性出现的 Presburger 公式（`is_linear_in_ex_z`）。
+- **核心机制（`CrvBlock5/RqcLIA.lean`）**：
+  1. **关系/时间点数据库分离（`separate_db`）**：与 Philly LRA 同构，将出现 `target` 的 `Rel` 原子与（当 `sep_tp == true` 时）`Tp(v)` 剥离进新鲜 `ExAdom` 相等绑定；若 `sep_tp == false` 且存在受 `ExZ` 绑定的 `Tp(v)`（`!has_no_bound_ex_z_tp`），静态拒绝并返回 `LiaPhillyRqcError::BoundIntTpRequiresTimesInDomain`。
+  2. **系数 LCM 缩放与真联合周期 $M$ 计算（`target_coeff_lcm` & `scale_formula`）**：
+     - 先扫描分离后子公式中所有引用当前 `ExZ` 目标的 `Cmp`/`Congr` 原子，计算非零整数系数绝对值的最小公倍数：
+       $$L = \mathrm{lcm}\big(\{1\} \cup \{\,|c| \neq 0\,\}\big).$$
+     - 令 $x = L \cdot z'$ 并将各原子中目标系数归一为单位 $\pm 1$：对系数 $c \neq 0$ 取倍乘因子 $q = L / |c| \ge 1$，比较算子按符号翻转（`scaled_cmp_op`），而每个带模同余原子 $(c \cdot x + \mathrm{rest} \equiv r \pmod{m_k})$ 在乘以 $\pm q$ 后等价模数膨胀为 $q \cdot m_k$。算法沿同一步遍历累积**真联合周期**：
+       $$M = \mathrm{lcm}\big(\{L\} \cup \{\,q_k \cdot m_k : c_k \neq 0\,\}\big),$$
+       并由 Verus 验证的 `checked_lcm_philly_period` 与 `check_lia_philly_period_budget` 强制 $1 \le M \le \mathrm{MAX\_LIA\_ENUM\_PERIOD} = 16\_384$（越界或零/整数溢出即返回 `LiaPhillyRqcError::PeriodOverflow`）。
+  3. **整除守卫 + 割集 $\pm M$ 邻域代换（`eliminate_ex_z`）**：附带整除约束 $L \mid x_0$，在有限剩余类 `0..M` 以及由分离后单位原子提取的每个模板 `(slots, expr)` 的切割邻域 `expr + delta`（`-M <= delta <= M`）上展开析取，完全消去 `ExZ`。
+  4. **无 `Project` 认证编译与逐快照 `Tp` 闭包特性**：折叠后的无 `ExZ` 公式编译为 **`LiaExecutableQuery::Affine`**，编译器强制 `matches_no_project` / `lia_query_no_project_spec` 成立（对应 Lean 定理 `compileLiaPhillyRqc_noProject` 与 `compileLiaPhillyRqcWith_noProject`）；当 `sep_tp == true` 时，`try_eval_lia_philly_plan` 强制验证逐快照条件 `CRV.LiaEventTimesInSnapshot`（由 `liaEventTimesInSnapshot_window` 定理保证在局部窗口切片下封闭），缺失事件时间点时返回 `LiaPhillyRqcError::TimesNotInDataDomain`。
+
+### 4.5 General Two-Sided NRA（`--rqc nra` vs `--rqc nra-collapse`）
+当公式包含非线性多项式约束（如 $z^2 \le x \cdot y$、多实变量乘积、或高次代数不等式）时，LRA/LIA 路径会返回 `NonAffineProduct`，必须选用 NRA 路径：
+1. **`--rqc nra`（`crv_core::nra_compiler::compile_nra` -> `NraCTRAPlan` + `eval_nra_plan`）**：
+   - **定位**：通用双侧有界视界（`horizon()` 有限）+ `EventGuardedAdom` 下的**轨迹无关**一次性编译方案（`CrvBlock6/SymbolicNRA.lean`）。
+   - **机制**：先通过 `tighten_real_scopes` 收紧量词作用域，再编译为 `NraExecutableQuery`（内部按层级运行参数化 Cohen–Hörmander 实量词消去 `elim_nra_core_iter`、首项系数分层 `ParamPoly`、以及构造性 Sturm 实根隔离 `nra_decide_1`）。编译产物可跨多条未见 `IndexedTrace` 复用，每条轨迹按局部视界切片求值，无需 `TimesInDataDomain`。
+2. **`--rqc nra-collapse`（`crv_core::nra_compiler::rqc_collapse_core_with` -> `CollapsedCoreFormula` + `eval_collapsed_core` / `eval_core_no_ex_r_window_local`）**：
+   - **定位**：Libkin (`reference/fmt.pdf` Chapter 13 §13.4 Theorem 13.19) **RQC 预坍缩**模式（`CrvBlock6/RqcNRA.lean`）。
+   - **机制**：编译期在公式（及 `sep_tp == true` 且含绑定 `Tp` 时的具体输入轨迹 `Some(trace)`）上直接执行 DB 分离与实代数根模板展开（`separate_db_with` + `elim_one_exr`），生成私有封装的无 `ExR` 证书 `CollapsedCoreFormula`。
+   - **关键差异与限制**：
+     - 当 `sep_tp == true` 且公式在 `ExR` 下绑定了 `Tp` 时，必须提供具体轨迹以核验全局 `trace_times_in_data_domain(trace)`（`TimesInDataDomain`，否则报 `RqcCollapseError::BoundRealTpRequiresTimesInDomain` / `TimesNotInDataDomain`），且结果只能通过 `eval_collapsed_core` 在**完整轨迹**上求值（不可无条件导出为裸 `CoreFormula` 或按局部窗口切片求值！）。
+     - 若不含 `ExR` 绑定 `Tp`（`sep_tp == false` 或 `has_no_bound_real_tp`），且满足 `event_guarded_adom` 与有限 `horizon`，`try_formula()` 可安全导出后交由 `eval_core_no_ex_r_window_local` 做局部切片求值。
+   - **形式化覆盖与 CLI 触发行为**：`check-policy --rqc nra-collapse --sep-tp` 因不传轨迹（`trace = None`），会对 `ExR` 下绑定 `Tp` 的公式直接报 `BoundRealTpRequiresTimesInDomain`；请在有具体轨迹时改用 `eval-core --rqc nra-collapse --sep-tp --trace <path>`（此时校验全局 `TimesInDataDomain` 并经 `eval_collapsed_core` 全轨迹求值）。`CrvBlock6/RqcNRA.lean` 中的有序实根集合由非可计算的 `Finset ℝ` 构造，而 Rust 侧构造性 Sturm 实根隔离 `nra_decide_1` 位于 `[Trusted external_body Boundary + Z3]` 边界内并通过 `/usr/bin/z3` 差动回归验证。
+
+### 4.6 Route-3 非凸 1D NRA 区间过滤（`filter-nra (--batch <path> | --batch-json <json>) --mode <auto|software|cpu-sim|cuda-hw>`）
+- **目标片段**：**无嵌套量词、无时序算子、单实数变量 $z$** 的布尔组合非线性实代数判定批处理（形式如 $\exists z \in \mathbb{R}.\ \Phi(z)$，其中 $\Phi$ 为 `BoolNRA::{Guard, Atom(UniPolyRat, CmpOp), Neg, Conj, Disj}`；全称查询 $\forall z.\ \Psi(z)$ 等价于判 $\neg \exists z.\ \neg\Psi(z)$）。当业务需要一次判定成百上千条互不耦合的 1D 非凸多项式约束（尤其常见于先提取出单变量窗口/参数约束后的大规模叶子判定）时，其吞吐远超通用 `compile_nra` / CAD 路径。
+- **三阶段认证管线（`CrvBlock6/CertifiedIntervalFilter.lean` + `crv_core::nra_interval_filter` + `crv_cuda::{nra_filter, backend}`）**：
+  1. **渐近尾部快捷判定（`tail_sign_at_inf`）**：精确计算当 $z \to +\infty$ 与 $z \to -\infty$ 时每个非零 `UniPolyRat` 的首项符号；若任一端渐近满足 $\Phi$，无需任何网格即直接认证 `NraFilterVerdict::DefiniteTrue`。
+  2. **Cauchy 界与硬件定向外舍入区间网格过滤**：计算全局 Cauchy 根界 $B \ge 1$，将紧区间 $[-B, B]$ 均匀剖分为 `grid_cells`（默认 `DEFAULT_NRA_FILTER_GRID_CELLS = 64`）个子区间。host 打包函数 `marshal_nra_filter_batch` 将有理系数通过 `rational_outward` 外舍入为 IEEE-754 `f64` 区间 `[lo, hi]`；在 GPU 端 `k_filter_nra_windows`（`crv_kernels.cu`）中于 `#ifdef __CUDA_ARCH__` 下启用真硬件 IEEE-754 定向舍入指令 `__d{add,sub,mul}_{rd,ru}`（在 CPU host stub / `CpuSimBackend` 上采用 `next_down`/`next_up` 外扩），按 Kleene 三值真值表 `IntervalBool3`（`not3`/`and3`/`or3`）求值。任意格点输出 `CertTrue` 即认证 `DefiniteTrue`；若全部格点覆盖 $[-B, B]$ 且均为 `CertFalse`，认证 `DefiniteFalse`；否则返回 `Unknown`。
+  3. **Verus 验证精确回退（`resolve_nra_batch_with_fallback`）**：对所有返回 `Unknown` 的公式——或者在 `AdaptiveDispatcher` 路径（`--mode auto` / `cpu-sim` / `cuda-hw`）下当硬件不可用（`HardwareUnavailable`）、批量小于阈值（`BelowGpuThreshold`，`--min-batch` 默认 **`64`**）、或系数超出 `f64` 有限表示范围（`ScaledValueOverflow`）触发 `CpuFallback` 时——自动逐条回退至 `nra_decide_1`（在多核 CPU 上通过 `resolve_nra_exact_parallel` 并行执行）。注意 `--mode cuda-hw` 在无 CUDA 硬件时直接报错退出（exit `1`），`--mode auto` 在无硬件时自动回退至 `CpuSimBackend`，而 `--mode software` 直接执行软件滤波 `filter_bool_nra_software` + `resolve_nra_batch_with_fallback`（不受 `--min-batch` 阈值切换）。Verus 定理 `resolve_nra_filter_with_fallback` 与 Lean 定理 `filterThenDecide_eq_nraDecide1` 保证：过滤+回退的最终布尔输出与直接运行精确 `nra_decide_1` **逐位等价**。
+
+---
+
+### 4.7 选型决策表与快速决策树
+
+| 维度 / 适用场景 | Window LRA (`window`) | Philly LRA (`philly`) | Window LIA (`window`) | Philly LIA (`philly`) | General NRA (`nra` / `nra-collapse`) | Route-3 1D Filter (`filter-nra`) |
+|---|---|---|---|---|---|---|
+| **数值域** | 实数/有理 (`ExactRat`) | 实数/有理 (`ExactRat`) | 整数 (`ExactInt`) | 整数 (`ExactInt`) | 实数/有理 (`ExactRat`) | 实数/有理 (`ExactRat`) |
+| **算术与阶数** | 仿射（支持参数系数 $A(\bar{x})z$） | 仿射（仅常数系数 $c \cdot z$） | Presburger 线性 + 同余 | Presburger 线性 + 同余 | 任意次数多项式 $P(\bar{x}, \bar{z})$ | 1D 单变量任意次数非凸多项式 |
+| **时序算子 / 视界** | 双侧有界视界 | 双侧有界视界 | 双侧有界视界 | 双侧有界视界 | `nra` 需有界；`nra-collapse` 可无界/全局 | **无时序算子**（纯布尔 `BoolNRA`） |
+| **量词结构** | 多层嵌套 `ExR`/`ExAdom` | 线性目标 `ExR` + `ExAdom` | 多层嵌套 `ExZ`/`ExAdom` | 线性目标 `ExZ` + `ExAdom` | 多层嵌套实变量 `ExR` + `ExAdom` | **单层 1D `ExR` 批查询** |
+| **`Ex*` 下绑定 `Tp(v)`** | 直接支持，无快照条件 | **需 `--sep-tp`** + 逐快照时间点条件 | 直接支持，无快照条件 | **需 `--sep-tp`** + 逐快照时间点条件 | `nra` 直接支持；`nra-collapse --sep-tp` 需全局 `TimesInDataDomain` | 不适用 |
+| **周期 / 预算上限** | 无周期参数 | 无周期参数 | 联合周期 $\le 16\_384$ | $M = \mathrm{lcm}(\{L\} \cup \{q_k m_k\}) \le 16\_384$ | 无整数周期，但高次多变量呈指数上升 | 默认 `--grid-cells 64` / `--min-batch 64`，超界外溢自动回退 |
+| **CUDA 硬件加速** | 时序布尔算子可通过 `eval-temporal cuda-hw-*` | 同左（坍缩后为普通 LRA CTRA） | CPU 并行/在线 | CPU 并行/在线 | CPU 构造性 Sturm/Hörmander | **原生 CUDA GPU 批过滤 + `CpuFallback`** |
+| **形式化覆盖** | Lean `CrvBlock3` + Z3 | Lean `RqcLRA` + Verus 辅助 + Z3 | Lean `CrvBlock5` + Z3 | Lean `RqcLIA` + Verus 引理 + Z3 | Lean `CrvBlock6`（Sturm 为 `external_body` + Z3） | Lean `CertifiedIntervalFilter` + Verus Kleene/回退 + Z3 |
+
+```text
+待求解公式 / 查询批处理
+  ├─ 无时序算子、无嵌套量词、单变量 1D BoolNRA 批查询？
+  │    └─ 是 ──▶ Route-3: `crv filter-nra (--batch <path> | --batch-json <json>)`（批量 >= min-batch [默认 64] 时 `auto`/`cuda-hw` 走硬件过滤，否则 `software`/`cpu-sim`）
+  ├─ 仅含整数变量 + Presburger 线性不等式/同余？
+  │    ├─ 需严格按照 Philly RQC 消去全量 ExZ 并保证无 Project 节点（且无 Tp-under-ExZ 或已满足每快照 Tp∈adom）？
+  │    │    └─ 是 ──▶ Philly LIA: `crv check-lia / eval-lia [--anchor <usize>] --rqc philly [--sep-tp]`
+  │    └─ 否则（含参数整数矩阵、不满足每快照 Tp∈adom）──▶ Window LIA: `crv check-lia / eval-lia [--anchor <usize>] --rqc window`
+  ├─ 实数/有理线性公式（每个未消去实量词在每步保持线性）？
+  │    ├─ 满足所有 ExR 目标仅具常数系数，且无 Tp-under-ExR 或满足每快照 LraEventTimesInSnapshot？
+  │    │    └─ 是 ──▶ Philly LRA: `crv check-policy / eval-core --rqc philly [--sep-tp]`
+  │    └─ 否则（需参数化系数 A(x_bound)*z 或自由 Tp-under-ExR）──▶ Window LRA: `crv check-policy / eval-core --rqc window`
+  └─ 含非线性乘积 / 高次多项式（NonAffineProduct）？
+       ├─ 需独立于具体轨迹一次性编译并在有界窗内跨轨迹评估 ──▶ `crv check-policy / eval-core --rqc nra`
+       └─ 需显式导出/验证 ExR-free RQC 折叠证书（或含无界区间需全轨迹求值）──▶ `crv check-policy / eval-core --rqc nra-collapse [--sep-tp]`
+```
+
+### 4.8 常见选型陷阱与拒绝规则
+1. **何时会因缺少 `--sep-tp` 失败**：只要 `ExR`/`ExZ` 作用域内引用了对应被量化变量的时间点原子 `Tp(v)`，Philly LRA/LIA 与 `nra-collapse` 在默认 `sep_tp = false` 下均直接返回 `BoundRealTpRequiresTimesInDomain` / `BoundIntTpRequiresTimesInDomain`；此时**要么**切回 `--rqc window` / `--rqc nra`（无需快照包含时间点），**要么**加上 `--sep-tp` 并确保输入轨迹每个快照都包含该事件全局时间点（Philly LRA/LIA 检查逐快照 `LraEventTimesInSnapshot` / `LiaEventTimesInSnapshot`；`nra-collapse` 检查全局 `TimesInDataDomain`）。
+2. **不要对纯常数系数以外的 `A(x)*z` 参数化 LRA 强行使用 `--rqc philly`**：`Philly LRA` 只允许有理常数系数（`has_linear_ex_r_targets`），遇到已绑定变量乘以量化变量时会报 `NonLinearExRTarget`；此时应选择 `--rqc window`。
+3. **不要用通用 `--rqc nra` 处理大规模无时序 1D 布尔批量检查**：通用 `compile_nra` 每次都要运行多维符号分层与构造性 Sturm 隔离；针对纯 1D `BoolNRA` 批量，`filter-nra` 可先用尾部测试与 GPU/软件定向舍入区间网筛掉绝大多数 `DefiniteTrue` / `DefiniteFalse` 项，再仅对极少数 `Unknown` 回退精确判定，且输出与 `nra_decide_1` 完全等价。
+4. **Philly LIA 的 16,384 周期预算**：若公式包含多个大系数与带模同余，使 $M = \mathrm{lcm}(\{L\} \cup \{q_k m_k\}) > 16\_384$，Philly/Window LIA 均会安全拒绝并报 `PeriodOverflow` / `ModulusPeriodOverflow`，不会静默截断或溢出崩溃。

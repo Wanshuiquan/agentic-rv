@@ -37,7 +37,7 @@ Required toolchain:
 
 ## 2. Materialized Datasets, Manifest Policies & Suite II Policies
 
-All materialized benchmark trace files are indexed in `benchmarks/traces/DATASET_MANIFEST.json` (`57` files, `48,071,677` bytes = `45.84 MiB` total) with SHA-256 checksums, byte sizes, event counts, and exact reproduction commands:
+All materialized benchmark trace files are indexed in `benchmarks/traces/DATASET_MANIFEST.json` (`71` files, `50,340,792` bytes = `48.01 MiB` total) with SHA-256 checksums, byte sizes, event counts, and exact reproduction commands:
 
 | Directory | Contents | Scale / Count | Format |
 |---|---|---|---|
@@ -45,11 +45,14 @@ All materialized benchmark trace files are indexed in `benchmarks/traces/DATASET
 | `benchmarks/traces/suite1/` | Suite I (`p1_1`–`p1_4`, `tau-bench`, multi-tenant `K=256`) | `4` files (`10k`–`50k` events, ~`13.06 MiB`) | `crv-dogwood` JSONL |
 | `benchmarks/traces/suite2/` | Suite II deterministic sanity & edge-case fixtures | `8` files (`3–4` events) | Core LRA / LIA JSONL |
 | `benchmarks/traces/suite2_scale/` | Suite II (`Q-FX`, `Q-SPLIT`, `Q-CROSS`, `Q-CALIB`) | `12` files (`10k`, `50k`, `100k` each, ~`30.38 MiB`) | Core LRA / LIA JSONL |
+| `benchmarks/traces/suite3_nra/` | Suite III NRA deterministic micro fixtures (`Q-ENERGY`, `Q-CIRCLE`, `Q-AMM`, `Q-COLLINEAR`) | `8` files (`2–4` events) | Core NRA JSONL |
+| `benchmarks/traces/suite3_nra_scale/` | Suite III NRA scale traces + Route-3 1D barrier batches | `6` files (`2k`–`10k` traces, `4k`/`16k` batches, ~`2.16 MiB`) | Core NRA JSONL / `NraFilterBatchSpec` |
 | `benchmarks/traces/rq4/` | RQ4 `p2_3` prime-denominator & `i128` boundary traces | `2` files (`50k` + `10k` events, ~`2.40 MiB`) | Core LRA JSONL |
 
 Manifest policy counts:
 - **`benchmarks/policies/manifest.json`**: **`30`** total policies (`22` `core`, `4` `core_error`, `4` `dogwood`), indexing **`35`** `core` micro trace cases across **`64`** verdict points and `7` `dogwood` micro traces (`16` leaf verdicts), plus `2` `negative_trace_rejections`.
 - **`benchmarks/policies/suite2/manifest.json`**: **`4`** Suite II policies across **`8`** sanity traces totaling **`25`** verdict points.
+- **`benchmarks/policies/suite3_nra/manifest.json`**: **`4`** Temporal NRA policies (`Q-ENERGY`, `Q-CIRCLE`, `Q-AMM`, `Q-COLLINEAR`) across **`8`** sanity traces totaling **`24`** verdict points, plus **`1`** Route-3 1D barrier batch (`Q-BARRIER-BATCH`, `12` formulas).
 
 To regenerate or verify checksums, per-ID schema/generator binding, member completeness, recomputed byte totals, and line counts:
 
@@ -57,7 +60,7 @@ To regenerate or verify checksums, per-ID schema/generator binding, member compl
 # Regenerate all materialized scale datasets (seed=42) and DATASET_MANIFEST.json
 python3 -sB benchmarks/prepare_datasets.py
 
-# Verify per-ID metadata/file binding, in-memory stream regeneration SHA-256 (all 18 SCALE_SPECS), byte totals, and event counts for all 57 datasets
+# Verify per-ID metadata/file binding, in-memory stream regeneration SHA-256, byte totals, and event counts for all 71 datasets
 python3 -sB benchmarks/prepare_datasets.py --verify
 ```
 
@@ -87,9 +90,10 @@ python3 -s benchmarks/run_paper_eval.py --profile full
 Outputs land in `benchmarks/results/paper_full/`.
 
 ### Useful Flags
-- `--rq {all,0,1,2,3,4}`: Run a single research question (e.g., `--rq 2`).
+- `--rq {all,0,1,2,3,4,5,6}`: Run a single research question (e.g., `--rq 5` for Suite III NRA, `--rq 6` for 2-QE-Algorithm comparison).
 - `--out-dir <path>`: Override output directory.
 - `--cuda-mode {sim,hw}`: Select `CpuSimBackend` (`sim`, default) or live CUDA GPU (`hw`).
+- `--colab-gpu-dir <path>`: Optional Colab GPU results directory to overlay onto `Fig 5` (`rq5_nra_batch_filter.csv`).
 - `--skip-existing`: Reuse existing `dogwood_compare` or `rq*.csv` / `rq0_sanity_gate.json` outputs (unconditionally validates `rq0_sanity_gate.json` via `validate_rq0_gate_file`, verifies `rq3_throughput.csv` backend compatibility with `--cuda-mode`, preserves original producer metadata in `provenance.json` / inline `# provenance:` headers, and appends audit entries under `reuse_checks` / `last_reused_by`).
 - `--skip-build`: Skip `cargo build --release`.
 - `--no-plot`: Skip automatic figure generation.

@@ -346,11 +346,23 @@ def plot_rq2(results_dir: Path, out_dir: Path, required: bool = False) -> None:
     save_fig(fig, out_dir, "fig2_rq2_window_and_tails")
 
 
-def plot_rq3(results_dir: Path, out_dir: Path, required: bool = False) -> None:
+def plot_rq3(
+    results_dir: Path,
+    out_dir: Path,
+    required: bool = False,
+    colab_gpu_dir: Optional[Path] = None,
+) -> None:
     df_tp = load_csv(results_dir / "rq3_throughput.csv", required=required)
     df_mem = load_csv(results_dir / "rq3_memory.csv", required=required)
     if df_tp is None and df_mem is None:
         return
+
+    if df_tp is not None and colab_gpu_dir is not None and (colab_gpu_dir / "rq3_throughput.csv").exists():
+        colab_tp = load_csv(colab_gpu_dir / "rq3_throughput.csv", required=False)
+        if colab_tp is not None and "backend" in colab_tp.columns:
+            colab_hw = colab_tp[colab_tp["backend"].astype(str).str.strip() == "cuda-hw"]
+            if not colab_hw.empty:
+                df_tp = pd.concat([df_tp, colab_hw], ignore_index=True)
 
     fig, axes = plt.subplots(1, 2, figsize=(9.4, 3.5))
     ax0, ax1 = axes
@@ -681,19 +693,201 @@ def plot_rq4(results_dir: Path, out_dir: Path, required: bool = False) -> None:
     save_fig(fig, out_dir, "fig4_rq4_ablation_rss")
 
 
+def plot_rq5(
+    results_dir: Path,
+    out_dir: Path,
+    required: bool = False,
+    colab_gpu_dir: Optional[Path] = None,
+) -> None:
+    df_tp = load_csv(results_dir / "rq5_nra_temporal.csv", required=required)
+    df_bf = load_csv(results_dir / "rq5_nra_batch_filter.csv", required=required)
+    if df_tp is None and df_bf is None:
+        return
+
+    if df_bf is not None and colab_gpu_dir is not None and (colab_gpu_dir / "rq5_nra_batch_filter.csv").exists():
+        colab_bf = load_csv(colab_gpu_dir / "rq5_nra_batch_filter.csv", required=False)
+        if colab_bf is not None and "backend" in colab_bf.columns:
+            colab_hw = colab_bf[colab_bf["backend"].astype(str).str.contains("cuda_hw", na=False)]
+            if not colab_hw.empty:
+                df_bf = pd.concat([df_bf, colab_hw], ignore_index=True)
+
+    t3_lines = ["# Table 3: Suite III NRA Temporal & Route-3 Batch Filter Summary", ""]
+    if df_tp is not None:
+        t3_lines.extend([
+            "## Temporal NRA (`rq5_nra_temporal.csv`)",
+            "",
+            "| Workload | Engine | RQC Mode | Parallel | Threads | W | Events | Compile (us) | p50 (us) | p99 (us) | Throughput (ev/s) | Timeout Rate | Parity Mismatch |",
+            "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for _, r in df_tp.iterrows():
+            t3_lines.append(
+                f"| `{r['workload']}` | `{r['engine']}` | `{r['rqc_mode']}` | `{r['parallel_mode']}` | "
+                f"{int(r['threads'])} | {int(r['window_size'])} | {int(r['events']):,} | "
+                f"{float(r['compile_us']):.1f} | {float(r['per_event_p50_us']):.1f} | {float(r['per_event_p99_us']):.1f} | "
+                f"{float(r['throughput_ev_s']):,.1f} | {float(r['timeout_rate']):.3f} | {int(r['parity_mismatch'])} |"
+            )
+        t3_lines.append("")
+
+    if df_bf is not None:
+        t3_lines.extend([
+            "## Route-3 1D Barrier Batch Filter (`rq5_nra_batch_filter.csv`)",
+            "",
+            "| Workload | Backend | Batch Size | Fallback Target | Actual Fallback | Total (ms) | Kernel (ms) | Throughput (qps) | GPU Device | Parity Mismatch |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---|---:|",
+        ])
+        for _, r in df_bf.iterrows():
+            t3_lines.append(
+                f"| `{r['workload']}` | `{r['backend']}` | {int(r['batch_size']):,} | "
+                f"{float(r['fallback_rate_target']):.2f} | {float(r['actual_fallback_rate']):.3f} | "
+                f"{float(r['total_ms']):.3f} | {float(r['kernel_ms']):.3f} | "
+                f"{float(r['throughput_qps']):,.1f} | `{r['gpu_device']}` | {int(r['parity_mismatch'])} |"
+            )
+        t3_lines.append("")
+
+    table_path = out_dir / "table3_nra.md"
+    table_path.write_text("\n".join(t3_lines), encoding="utf-8")
+    print(f"Wrote {table_path}", flush=True)
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.2, 3.8))
+    ax0, ax1 = axes
+
+    if df_tp is not None:
+        df_tp = df_tp.copy()
+        df_tp["label"] = df_tp["engine"].astype(str) + " (" + df_tp["rqc_mode"].astype(str) + ", " + df_tp["parallel_mode"].astype(str) + ")"
+        grp = df_tp.groupby(["workload", "label"], as_index=False)["throughput_ev_s"].mean()
+        workloads = sorted(grp["workload"].unique())
+        labels = sorted(grp["label"].unique())
+        x = np.arange(len(workloads))
+        width = 0.8 / max(len(labels), 1)
+        for idx, lbl in enumerate(labels):
+            sub = grp[grp["label"] == lbl].set_index("workload")
+            vals = [float(sub.loc[w, "throughput_ev_s"]) if w in sub.index else 0.0 for w in workloads]
+            ax0.bar(x + (idx - (len(labels) - 1) / 2.0) * width, vals, width=width, label=lbl, alpha=0.88)
+        ax0.set_yscale("log")
+        ax0.set_xticks(x)
+        ax0.set_xticklabels(workloads, rotation=15, ha="right")
+        ax0.set_ylabel("Throughput (events/s)")
+        ax0.set_title("(a) Temporal NRA: Symbolic vs. Collapse vs. Z3")
+        ax0.legend(loc="best", fontsize=6.0, frameon=True)
+    else:
+        ax0.text(0.5, 0.5, "Missing rq5_nra_temporal.csv", ha="center", va="center", transform=ax0.transAxes)
+
+    if df_bf is not None:
+        bf_grp = df_bf.groupby(["backend", "batch_size"], as_index=False)["throughput_qps"].mean()
+        for backend, sub in bf_grp.groupby("backend"):
+            sub = sub.sort_values("batch_size")
+            ax1.plot(
+                sub["batch_size"],
+                sub["throughput_qps"],
+                marker="o",
+                linewidth=1.5,
+                markersize=4.2,
+                label=str(backend),
+            )
+        ax1.set_xscale("log")
+        ax1.set_yscale("log")
+        ax1.set_xlabel("Batch Size (1D NRA Queries)")
+        ax1.set_ylabel("Throughput (queries/s)")
+        ax1.set_title("(b) Route-3 1D Barrier Batch Filter")
+        ax1.legend(loc="best", fontsize=6.5, frameon=True)
+    else:
+        ax1.text(0.5, 0.5, "Missing rq5_nra_batch_filter.csv", ha="center", va="center", transform=ax1.transAxes)
+
+    fig.tight_layout()
+    save_fig(fig, out_dir, "fig5_rq5_nra")
+
+
+def plot_rq6(
+    results_dir: Path,
+    out_dir: Path,
+    required: bool = False,
+    colab_gpu_dir: Optional[Path] = None,
+) -> None:
+    df = load_csv(results_dir / "rq6_qe_paradigm_compare.csv", required=required)
+    if df is None:
+        return
+
+    if colab_gpu_dir is not None and (colab_gpu_dir / "rq6_qe_paradigm_compare.csv").exists():
+        colab_qe = load_csv(colab_gpu_dir / "rq6_qe_paradigm_compare.csv", required=False)
+        if colab_qe is not None and "exec_mode" in colab_qe.columns:
+            mask = (
+                colab_qe["exec_mode"].astype(str).str.contains("gpu_batch|cuda_hw", case=False, na=False)
+                | colab_qe["gpu_device"].astype(str).str.contains("Tesla|NVIDIA|GeForce|A100|L4", case=False, na=False)
+            )
+            colab_hw = colab_qe[mask]
+            if not colab_hw.empty:
+                df = pd.concat([df, colab_hw], ignore_index=True)
+
+    lines = [
+        "# Table 4: 2-QE-Algorithm Comparison Across Theories & Parallel Backends",
+        "",
+        "| Theory | Workload | RQC Paradigm | Exec Mode | Threads | W | Tenants | Total Events | Compile (us) | Per-Event (us) | Throughput (ev/s) | Speedup vs 1T | GPU Device | Parity Mismatch |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|",
+    ]
+    for _, r in df.iterrows():
+        lines.append(
+            f"| `{r['theory']}` | `{r['workload']}` | `{r['rqc_paradigm']}` | `{r['exec_mode']}` | "
+            f"{int(r['threads'])} | {int(r['window_size'])} | {int(r['tenants'])} | {int(r['total_events']):,} | "
+            f"{float(r['compile_us']):.1f} | {float(r['per_event_us']):.3f} | {float(r['throughput_ev_s']):,.1f} | "
+            f"{float(r['speedup_vs_1t']):.2f}x | `{r['gpu_device']}` | {int(r['parity_mismatch'])} |"
+        )
+    table_path = out_dir / "table4_qe_compare.md"
+    table_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"Wrote {table_path}", flush=True)
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.2, 3.8))
+    ax0, ax1 = axes
+
+    serial = df[df["exec_mode"].astype(str).str.contains("serial", case=False, na=False)].copy()
+    if serial.empty:
+        serial = df.copy()
+    grp0 = serial.groupby(["theory", "rqc_paradigm"], as_index=False)[["compile_us", "per_event_us"]].mean()
+    x0 = np.arange(len(grp0))
+    lbls0 = [f"{r['theory']}\n({r['rqc_paradigm']})" for _, r in grp0.iterrows()]
+    w0 = 0.36
+    ax0.bar(x0 - w0 / 2, grp0["compile_us"], width=w0, label="Compile/Collapse (us)", color="#1f77b4", alpha=0.88)
+    ax0.bar(x0 + w0 / 2, grp0["per_event_us"], width=w0, label="Per-Event Eval (us)", color="#ff7f0e", alpha=0.88)
+    ax0.set_yscale("log")
+    ax0.set_xticks(x0)
+    ax0.set_xticklabels(lbls0, rotation=22, ha="right", fontsize=7.0)
+    ax0.set_ylabel("Time (us)")
+    ax0.set_title("(a) Compile/Collapse vs. Per-Event Eval Time")
+    ax0.legend(loc="best", frameon=True)
+
+    grp1 = df.groupby(["rqc_paradigm", "exec_mode"], as_index=False)["throughput_ev_s"].mean()
+    paradigms = sorted(grp1["rqc_paradigm"].unique())
+    modes = sorted(grp1["exec_mode"].unique())
+    x1 = np.arange(len(paradigms))
+    w1 = 0.8 / max(len(modes), 1)
+    for idx, mode in enumerate(modes):
+        sub = grp1[grp1["exec_mode"] == mode].set_index("rqc_paradigm")
+        vals = [float(sub.loc[p, "throughput_ev_s"]) if p in sub.index else 0.0 for p in paradigms]
+        ax1.bar(x1 + (idx - (len(modes) - 1) / 2.0) * w1, vals, width=w1, label=mode, alpha=0.88)
+    ax1.set_yscale("log")
+    ax1.set_xticks(x1)
+    ax1.set_xticklabels(paradigms, rotation=20, ha="right", fontsize=7.5)
+    ax1.set_ylabel("Mean Throughput (events/s)")
+    ax1.set_title("(b) Parallel & Online Scaling by QE Paradigm")
+    ax1.legend(loc="best", fontsize=6.5, frameon=True)
+
+    fig.tight_layout()
+    save_fig(fig, out_dir, "fig6_rq6_qe_paradigm_compare")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Plot CAV Section 5 figures and tables")
     parser.add_argument("--results-dir", type=Path, required=True, help="Directory containing rq*.csv files")
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory for figures/tables (defaults to --results-dir)")
+    parser.add_argument("--colab-gpu-dir", type=Path, default=None, help="Optional Colab GPU results directory to overlay")
     parser.add_argument(
         "--require-rqs",
         default="",
-        help="Comma-separated RQ IDs (subset of 1,2,3,4) that must have non-empty valid CSVs",
+        help="Comma-separated RQ IDs (subset of 1,2,3,4,5,6) that must have non-empty valid CSVs",
     )
     args = parser.parse_args()
 
     require_rqs: Set[str] = {tok.strip() for tok in args.require_rqs.split(",") if tok.strip()}
-    invalid_rqs = sorted(require_rqs - {"1", "2", "3", "4"})
+    invalid_rqs = sorted(require_rqs - {"1", "2", "3", "4", "5", "6"})
     if invalid_rqs:
         raise ValueError(f"Unsupported --require-rqs IDs: {invalid_rqs}")
 
@@ -701,11 +895,14 @@ def main() -> int:
     results_dir = args.results_dir.resolve()
     out_dir = args.out_dir.resolve() if args.out_dir else results_dir
     out_dir.mkdir(parents=True, exist_ok=True)
+    colab_gpu_dir = args.colab_gpu_dir.resolve() if args.colab_gpu_dir else None
 
     plot_rq1(results_dir, out_dir, required=("1" in require_rqs))
     plot_rq2(results_dir, out_dir, required=("2" in require_rqs))
-    plot_rq3(results_dir, out_dir, required=("3" in require_rqs))
+    plot_rq3(results_dir, out_dir, required=("3" in require_rqs), colab_gpu_dir=colab_gpu_dir)
     plot_rq4(results_dir, out_dir, required=("4" in require_rqs))
+    plot_rq5(results_dir, out_dir, required=("5" in require_rqs), colab_gpu_dir=colab_gpu_dir)
+    plot_rq6(results_dir, out_dir, required=("6" in require_rqs), colab_gpu_dir=colab_gpu_dir)
     return 0
 
 

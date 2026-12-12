@@ -71,6 +71,40 @@ RQ4_PRESETS = {
     },
 }
 
+RQ5_PRESETS = {
+    "pilot": {
+        "windows": "5,10,20",
+        "events": "40",
+        "threads": "16",
+        "batches": "64,512,4096",
+        "fallback_rates": "0.0,0.05,0.20",
+        "timeout_ms": "500",
+    },
+    "full": {
+        "windows": "5,10,20,50",
+        "events": "100",
+        "threads": "16",
+        "batches": "64,512,4096,16384,50000",
+        "fallback_rates": "0.0,0.05,0.20",
+        "timeout_ms": "1000",
+    },
+}
+
+RQ6_PRESETS = {
+    "pilot": {
+        "threads": "16",
+        "tenants": "64",
+        "events_per_tenant": "20",
+        "windows": "10,50,100",
+    },
+    "full": {
+        "threads": "16",
+        "tenants": "256",
+        "events_per_tenant": "50",
+        "windows": "10,50,100,500",
+    },
+}
+
 
 def run_cmd(
     cmd: List[str],
@@ -203,8 +237,12 @@ def parse_json_from_stdout(raw: str) -> Any:
 def _assert_parity_gate(label: str, payload: Any) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise RuntimeError(f"RQ0 {label} parity output is not a JSON object: {payload!r}")
-    required_keys = {"cases", "points", "parity_mismatch"}
-    allowed_keys = {"cases", "points", "parity_mismatch", "passed"}
+    if label == "nra_parity":
+        required_keys = {"temporal_cases", "temporal_points", "batch_cases", "batch_formulas", "parity_mismatch"}
+        allowed_keys = required_keys | {"passed"}
+    else:
+        required_keys = {"cases", "points", "parity_mismatch"}
+        allowed_keys = {"cases", "points", "parity_mismatch", "passed"}
     extra_keys = sorted(set(payload.keys()) - allowed_keys)
     if extra_keys:
         raise RuntimeError(f"RQ0 {label} contains disallowed keys {extra_keys}: {payload!r}")
@@ -214,7 +252,15 @@ def _assert_parity_gate(label: str, payload: Any) -> Dict[str, Any]:
             raise RuntimeError(f"RQ0 {label} missing integer field `{key}`: {payload!r}")
     if "passed" in payload and payload["passed"] is not True:
         raise RuntimeError(f"RQ0 {label} `passed` must be True: {payload!r}")
-    if payload["cases"] <= 0 or payload["points"] <= 0:
+    if label == "nra_parity":
+        if (
+            payload["temporal_cases"] <= 0
+            or payload["temporal_points"] <= 0
+            or payload["batch_cases"] <= 0
+            or payload["batch_formulas"] <= 0
+        ):
+            raise RuntimeError(f"RQ0 {label} reported zero cases/points/formulas: {payload!r}")
+    elif payload["cases"] <= 0 or payload["points"] <= 0:
         raise RuntimeError(f"RQ0 {label} reported zero cases/points: {payload!r}")
     if payload["parity_mismatch"] != 0:
         raise RuntimeError(f"RQ0 {label} parity mismatch != 0: {payload!r}")
@@ -230,13 +276,13 @@ def validate_rq0_gate_file(gate_path: Path) -> Dict[str, Any]:
         raise RuntimeError(f"Invalid RQ0 sanity gate JSON `{gate_path}`: {exc}") from exc
     if not isinstance(gate, dict):
         raise RuntimeError(f"RQ0 sanity gate `{gate_path}` root is not a JSON object")
-    expected_sections = {"micro_parity", "suite2_parity"}
+    expected_sections = {"micro_parity", "suite2_parity", "nra_parity"}
     if set(gate.keys()) != expected_sections:
         raise RuntimeError(
             f"RQ0 sanity gate `{gate_path}` section keys mismatch: "
             f"got {sorted(gate.keys())}, expected {sorted(expected_sections)}"
         )
-    for section in ("micro_parity", "suite2_parity"):
+    for section in ("micro_parity", "suite2_parity", "nra_parity"):
         sub = gate.get(section)
         if not isinstance(sub, dict):
             raise RuntimeError(f"RQ0 sanity gate `{gate_path}` missing `{section}` object")
@@ -252,8 +298,10 @@ def run_rq0(
     cmd_log: List[str],
 ) -> None:
     manifest_path = repo_root / "benchmarks" / "policies" / "suite2" / "manifest.json"
+    nra_manifest_path = repo_root / "benchmarks" / "policies" / "suite3_nra" / "manifest.json"
     micro_cmd = [str(smt_bin), "parity"]
     suite2_cmd = [str(smt_bin), "suite2-parity", "--manifest", str(manifest_path)]
+    nra_cmd = [str(smt_bin), "nra-parity", "--manifest", str(nra_manifest_path)]
 
     cmd_log.append(" ".join(micro_cmd))
     res_micro = run_cmd(micro_cmd, cwd=repo_root / "crv-rust", env=env, capture=True)
@@ -261,12 +309,17 @@ def run_rq0(
     cmd_log.append(" ".join(suite2_cmd))
     res_suite2 = run_cmd(suite2_cmd, cwd=repo_root / "crv-rust", env=env, capture=True)
 
+    cmd_log.append(" ".join(nra_cmd))
+    res_nra = run_cmd(nra_cmd, cwd=repo_root / "crv-rust", env=env, capture=True)
+
     micro_gate = _assert_parity_gate("micro_parity", parse_json_from_stdout(res_micro.stdout))
     suite2_gate = _assert_parity_gate("suite2_parity", parse_json_from_stdout(res_suite2.stdout))
+    nra_gate = _assert_parity_gate("nra_parity", parse_json_from_stdout(res_nra.stdout))
 
     gate = {
         "micro_parity": micro_gate,
         "suite2_parity": suite2_gate,
+        "nra_parity": nra_gate,
     }
     out_path = out_dir / "rq0_sanity_gate.json"
     out_path.write_text(json.dumps(gate, indent=2) + "\n", encoding="utf-8")
@@ -875,6 +928,87 @@ def run_rq4(
     run_cmd(cmd, cwd=repo_root / "crv-rust", env=env)
 
 
+def validate_rq5_outputs(out_dir: Path) -> None:
+    tp_path = out_dir / "rq5_nra_temporal.csv"
+    tp_rows, _ = _read_nonempty_csv_checked(
+        tp_path,
+        {"workload", "engine", "rqc_mode", "parallel_mode", "window_size", "events", "throughput_ev_s", "parity_mismatch"},
+    )
+    for idx, r in enumerate(tp_rows):
+        if int(str(r["parity_mismatch"]).strip()) != 0:
+            raise RuntimeError(f"{tp_path} row {idx} has parity_mismatch={r['parity_mismatch']!r}")
+
+    bf_path = out_dir / "rq5_nra_batch_filter.csv"
+    bf_rows, _ = _read_nonempty_csv_checked(
+        bf_path,
+        {"workload", "backend", "batch_size", "total_ms", "throughput_qps", "parity_mismatch"},
+    )
+    for idx, r in enumerate(bf_rows):
+        if int(str(r["parity_mismatch"]).strip()) != 0:
+            raise RuntimeError(f"{bf_path} row {idx} has parity_mismatch={r['parity_mismatch']!r}")
+
+
+def run_rq5(
+    smt_bin: Path,
+    repo_root: Path,
+    out_dir: Path,
+    profile: str,
+    cuda_mode: str,
+    env: Dict[str, str],
+    cmd_log: List[str],
+) -> None:
+    p = RQ5_PRESETS[profile]
+    cmd = [
+        str(smt_bin),
+        "bench-nra",
+        "--windows", p["windows"],
+        "--events", p["events"],
+        "--threads", p["threads"],
+        "--batches", p["batches"],
+        "--fallback-rates", p["fallback_rates"],
+        "--cuda-mode", cuda_mode,
+        "--timeout-ms", p["timeout_ms"],
+        "--out-dir", str(out_dir),
+    ]
+    cmd_log.append(" ".join(cmd))
+    run_cmd(cmd, cwd=repo_root / "crv-rust", env=env)
+
+
+def validate_rq6_outputs(out_dir: Path) -> None:
+    qe_path = out_dir / "rq6_qe_paradigm_compare.csv"
+    qe_rows, _ = _read_nonempty_csv_checked(
+        qe_path,
+        {"theory", "workload", "rqc_paradigm", "exec_mode", "throughput_ev_s", "parity_mismatch"},
+    )
+    for idx, r in enumerate(qe_rows):
+        if int(str(r["parity_mismatch"]).strip()) != 0:
+            raise RuntimeError(f"{qe_path} row {idx} has parity_mismatch={r['parity_mismatch']!r}")
+
+
+def run_rq6(
+    smt_bin: Path,
+    repo_root: Path,
+    out_dir: Path,
+    profile: str,
+    cuda_mode: str,
+    env: Dict[str, str],
+    cmd_log: List[str],
+) -> None:
+    p = RQ6_PRESETS[profile]
+    cmd = [
+        str(smt_bin),
+        "bench-qe-compare",
+        "--threads", p["threads"],
+        "--tenants", p["tenants"],
+        "--events-per-tenant", p["events_per_tenant"],
+        "--windows", p["windows"],
+        "--cuda-mode", cuda_mode,
+        "--out-dir", str(out_dir),
+    ]
+    cmd_log.append(" ".join(cmd))
+    run_cmd(cmd, cwd=repo_root / "crv-rust", env=env)
+
+
 _PRODUCER_KEYS = (
     "timestamp_utc",
     "git_commit",
@@ -958,9 +1092,10 @@ def _merge_reused_producer(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Unified CAV Section 5 Experiment Runner")
     parser.add_argument("--profile", choices=["pilot", "full"], default="pilot")
-    parser.add_argument("--rq", choices=["all", "0", "1", "2", "3", "4"], default="all")
+    parser.add_argument("--rq", choices=["all", "0", "1", "2", "3", "4", "5", "6"], default="all")
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--cuda-mode", choices=["sim", "hw"], default="sim")
+    parser.add_argument("--colab-gpu-dir", type=Path, default=None, help="Optional Colab GPU results directory to overlay in plots")
     parser.add_argument("--plot", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--skip-existing", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
@@ -989,7 +1124,7 @@ def main() -> int:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     cmd_log: List[str] = []
-    need_rust = args.rq in ("all", "0", "2", "3", "4")
+    need_rust = args.rq in ("all", "0", "2", "3", "4", "5", "6")
     if need_rust and not args.skip_build:
         build_cmd = ["cargo", "build", "--release", "-p", "crv-smt-baseline", "-p", "crv-bench"]
         cmd_log.append(" ".join(build_cmd))
@@ -1004,6 +1139,8 @@ def main() -> int:
         "2": ["rq2_window_scaling.csv", "rq2_tail_trace.csv"],
         "3": ["rq3_throughput.csv", "rq3_memory.csv"],
         "4": ["rq4_bitwidth_ablation.csv", "rq4_structure_ablation.csv", "rq4_rss_curve.csv"],
+        "5": ["rq5_nra_temporal.csv", "rq5_nra_batch_filter.csv"],
+        "6": ["rq6_qe_paradigm_compare.csv"],
     }
     rq_status: Dict[str, str] = {}
     rq1_meta: Optional[Dict[str, Any]] = None
@@ -1080,6 +1217,28 @@ def main() -> int:
             run_rq4(smt_bin, repo_root, out_dir, args.profile, env, cmd_log)
             validate_rq4_outputs(out_dir)
             rq_status["4"] = "executed"
+
+    if args.rq in ("all", "5"):
+        if (
+            args.skip_existing
+            and (out_dir / "rq5_nra_temporal.csv").exists()
+            and (out_dir / "rq5_nra_batch_filter.csv").exists()
+        ):
+            validate_rq5_outputs(out_dir)
+            rq_status["5"] = "reused_existing"
+        else:
+            run_rq5(smt_bin, repo_root, out_dir, args.profile, args.cuda_mode, env, cmd_log)
+            validate_rq5_outputs(out_dir)
+            rq_status["5"] = "executed"
+
+    if args.rq in ("all", "6"):
+        if args.skip_existing and (out_dir / "rq6_qe_paradigm_compare.csv").exists():
+            validate_rq6_outputs(out_dir)
+            rq_status["6"] = "reused_existing"
+        else:
+            run_rq6(smt_bin, repo_root, out_dir, args.profile, args.cuda_mode, env, cmd_log)
+            validate_rq6_outputs(out_dir)
+            rq_status["6"] = "executed"
 
     detected_cuda_backends: List[str] = []
     rq3_tp_path = out_dir / "rq3_throughput.csv"
@@ -1241,7 +1400,7 @@ def main() -> int:
     print(f"Wrote {prov_path}", flush=True)
 
     if args.plot:
-        required_plot_rqs = ["1", "2", "3", "4"] if args.rq == "all" else ([args.rq] if args.rq in ("1", "2", "3", "4") else [])
+        required_plot_rqs = ["1", "2", "3", "4", "5", "6"] if args.rq == "all" else ([args.rq] if args.rq in ("1", "2", "3", "4", "5", "6") else [])
         plot_cmd = [
             sys.executable,
             "-sB",
@@ -1249,6 +1408,8 @@ def main() -> int:
             "--results-dir",
             str(out_dir),
         ]
+        if args.colab_gpu_dir is not None:
+            plot_cmd.extend(["--colab-gpu-dir", str(args.colab_gpu_dir)])
         if required_plot_rqs:
             plot_cmd.extend(["--require-rqs", ",".join(required_plot_rqs)])
         run_cmd(plot_cmd, cwd=repo_root, env=env)
@@ -1257,6 +1418,8 @@ def main() -> int:
             "2": ["fig2_rq2_window_and_tails.pdf", "fig2_rq2_window_and_tails.png"],
             "3": ["fig3_rq3_multitenant_throughput_mem.pdf", "fig3_rq3_multitenant_throughput_mem.png"],
             "4": ["fig4_rq4_ablation_rss.pdf", "fig4_rq4_ablation_rss.png", "table2_rq4.md"],
+            "5": ["fig5_rq5_nra.pdf", "fig5_rq5_nra.png", "table3_nra.md"],
+            "6": ["fig6_rq6_qe_paradigm_compare.pdf", "fig6_rq6_qe_paradigm_compare.png", "table4_qe_compare.md"],
         }
         for rq_id in required_plot_rqs:
             for out_name in expected_plot_outputs[rq_id]:

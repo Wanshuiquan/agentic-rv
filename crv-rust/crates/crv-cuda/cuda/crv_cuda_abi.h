@@ -193,6 +193,81 @@ crv_cuda_status_t crv_cuda_eval_helly_csr_timed(
     uint8_t* h_out_scanned,
     crv_cuda_phase_timings_t* out_timings);
 
+/* Route 3: Certified 1D NRA Interval Filtering CSR C ABI (aligns with `crv-cuda/src/nra_filter.rs`). */
+
+#define CRV_NRA_NODE_GUARD_FALSE ((uint8_t)0)
+#define CRV_NRA_NODE_GUARD_TRUE  ((uint8_t)1)
+#define CRV_NRA_NODE_ATOM        ((uint8_t)2)
+#define CRV_NRA_NODE_NEG         ((uint8_t)3)
+#define CRV_NRA_NODE_CONJ        ((uint8_t)4)
+#define CRV_NRA_NODE_DISJ        ((uint8_t)5)
+
+#define CRV_NRA_CMP_EQ ((uint8_t)0)
+#define CRV_NRA_CMP_NE ((uint8_t)1)
+#define CRV_NRA_CMP_LT ((uint8_t)2)
+#define CRV_NRA_CMP_LE ((uint8_t)3)
+#define CRV_NRA_CMP_GT ((uint8_t)4)
+#define CRV_NRA_CMP_GE ((uint8_t)5)
+
+#define CRV_NRA_TAIL_POS_TRUE ((uint8_t)0x01)
+#define CRV_NRA_TAIL_NEG_TRUE ((uint8_t)0x02)
+
+typedef enum crv_nra_filter_verdict {
+    CRV_NRA_VERDICT_DEFINITE_FALSE = 0,
+    CRV_NRA_VERDICT_UNKNOWN = 1,
+    CRV_NRA_VERDICT_DEFINITE_TRUE = 2
+} crv_nra_filter_verdict_t;
+
+typedef struct crv_nra_filter_batch {
+    uint64_t formula_count;
+    uint64_t node_count;
+    uint64_t poly_count;
+    uint64_t coeff_count;
+    const uint32_t* h_formula_node_offsets; /* length = formula_count + 1 */
+    const uint8_t* h_node_kinds;            /* length = node_count */
+    const uint8_t* h_node_op_or_val;        /* length = node_count */
+    const uint32_t* h_node_lhs_or_poly;     /* length = node_count */
+    const uint32_t* h_node_rhs;             /* length = node_count */
+    const uint32_t* h_poly_coeff_offsets;   /* length = poly_count + 1 */
+    const double* h_poly_coeff_lo;          /* length = coeff_count */
+    const double* h_poly_coeff_hi;          /* length = coeff_count */
+    const double* h_cauchy_bounds;          /* length = formula_count */
+    const uint8_t* h_tail_true_flags;       /* length = formula_count */
+    uint32_t grid_cells;
+    uint8_t _pad[4];
+} crv_nra_filter_batch_t;
+
+CRV_STATIC_ASSERT(sizeof(double) == 8 && CRV_ALIGNOF(double) == 8, "IEEE-754 double ABI");
+CRV_STATIC_ASSERT(sizeof(void*) == 8 && CRV_ALIGNOF(void*) == 8, "64-bit pointer ABI");
+CRV_STATIC_ASSERT(sizeof(crv_nra_filter_batch_t) == 120 && CRV_ALIGNOF(crv_nra_filter_batch_t) == 8, "crv_nra_filter_batch_t ABI");
+CRV_STATIC_ASSERT(
+    offsetof(crv_nra_filter_batch_t, formula_count) == 0 &&
+    offsetof(crv_nra_filter_batch_t, node_count) == 8 &&
+    offsetof(crv_nra_filter_batch_t, poly_count) == 16 &&
+    offsetof(crv_nra_filter_batch_t, coeff_count) == 24 &&
+    offsetof(crv_nra_filter_batch_t, h_formula_node_offsets) == 32 &&
+    offsetof(crv_nra_filter_batch_t, h_node_kinds) == 40 &&
+    offsetof(crv_nra_filter_batch_t, h_node_op_or_val) == 48 &&
+    offsetof(crv_nra_filter_batch_t, h_node_lhs_or_poly) == 56 &&
+    offsetof(crv_nra_filter_batch_t, h_node_rhs) == 64 &&
+    offsetof(crv_nra_filter_batch_t, h_poly_coeff_offsets) == 72 &&
+    offsetof(crv_nra_filter_batch_t, h_poly_coeff_lo) == 80 &&
+    offsetof(crv_nra_filter_batch_t, h_poly_coeff_hi) == 88 &&
+    offsetof(crv_nra_filter_batch_t, h_cauchy_bounds) == 96 &&
+    offsetof(crv_nra_filter_batch_t, h_tail_true_flags) == 104 &&
+    offsetof(crv_nra_filter_batch_t, grid_cells) == 112 &&
+    offsetof(crv_nra_filter_batch_t, _pad) == 116,
+    "crv_nra_filter_batch_t offsets");
+
+crv_cuda_status_t crv_cuda_filter_nra_csr(
+    const crv_nra_filter_batch_t* batch,
+    uint8_t* h_out_verdicts);
+
+crv_cuda_status_t crv_cuda_filter_nra_csr_timed(
+    const crv_nra_filter_batch_t* batch,
+    uint8_t* h_out_verdicts,
+    crv_cuda_phase_timings_t* out_timings);
+
 #ifdef __cplusplus
 }
 #endif

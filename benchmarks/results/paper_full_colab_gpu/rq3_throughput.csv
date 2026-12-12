@@ -1,0 +1,23 @@
+# provenance: {"git_commit":"unknown","git_dirty":true,"source_tree_sha256":"bca367ba7cc9a26eb4c62222c2a259b1b3e0aa8847eb3697db4b685c5612ff1d","source_file_count":117,"cargo_lock_sha256":"96a84945b7f0dc49aeed211b78ff14ea7c4c485212c84b48d5b5f9e6384661ba","build_profile":"release","build_target":"x86_64-unknown-linux-gnu","runtime_checkout_sha256":"bca367ba7cc9a26eb4c62222c2a259b1b3e0aa8847eb3697db4b685c5612ff1d","runtime_checkout_file_count":117,"runtime_matches_build_source":true,"cpu_model":"Intel(R) Xeon(R) CPU @ 2.00GHz","gpu_device":"Tesla T4"}
+benchmark,backend,tenants,observed_tenants,total_events,elapsed_ms,kernel_ms,h2d_ms,d2h_ms,throughput_m_ev_s,kernel_throughput_m_ev_s,verdict_parity,gpu_device
+multitenant_since,cpu-1t,100,100,2000,0.361,NA,NA,NA,5.5369,NA,ok,cpu
+multitenant_since,cpu-rayon,100,100,2000,2.048,NA,NA,NA,0.9765,NA,ok,cpu-rayon
+multitenant_since,cuda-hw,100,100,2000,157.510,0.430,0.040,0.015,0.0127,4.6489,ok,Tesla T4
+multitenant_since,z3-rayon-pool,100,100,2000,210.956,NA,NA,NA,0.0095,NA,ok,cpu-rayon
+multitenant_since,cpu-1t,500,500,10000,1.850,NA,NA,NA,5.4041,NA,ok,cpu
+multitenant_since,cpu-rayon,500,500,10000,10.145,NA,NA,NA,0.9857,NA,ok,cpu-rayon
+multitenant_since,cuda-hw,500,500,10000,3.005,0.071,0.101,0.020,3.3277,141.5308,ok,Tesla T4
+multitenant_since,z3-rayon-pool,500,500,10000,965.522,NA,NA,NA,0.0104,NA,ok,cpu-rayon
+multitenant_since,cpu-1t,1000,1000,20000,4.087,NA,NA,NA,4.8936,NA,ok,cpu
+multitenant_since,cpu-rayon,1000,1000,20000,19.039,NA,NA,NA,1.0505,NA,ok,cpu-rayon
+multitenant_since,cuda-hw,1000,1000,20000,6.232,0.109,0.176,0.020,3.2094,182.7485,ok,Tesla T4
+multitenant_since,cpu-1t,5000,5000,100000,21.094,NA,NA,NA,4.7406,NA,ok,cpu
+multitenant_since,cpu-rayon,5000,5000,100000,96.662,NA,NA,NA,1.0345,NA,ok,cpu-rayon
+multitenant_since,cuda-hw,5000,5000,100000,28.542,0.240,0.633,0.037,3.5036,417.5017,ok,Tesla T4
+multitenant_since,cpu-1t,10000,10000,200000,44.121,NA,NA,NA,4.5330,NA,ok,cpu
+multitenant_since,cpu-rayon,10000,10000,200000,192.441,NA,NA,NA,1.0393,NA,ok,cpu-rayon
+multitenant_since,cuda-hw,10000,10000,200000,64.683,0.424,1.142,0.064,3.0920,471.7693,ok,Tesla T4
+multitenant_since,cpu-1t,50000,50000,1000000,244.933,NA,NA,NA,4.0827,NA,ok,cpu
+multitenant_since,cpu-rayon,50000,50000,1000000,1018.820,NA,NA,NA,0.9815,NA,ok,cpu-rayon
+multitenant_since,cuda-hw,50000,50000,1000000,416.671,1.733,5.285,0.278,2.4000,577.0900,ok,Tesla T4
+q_calib_long_stream,cpu-1t,1,1,1000000,597.890,NA,NA,NA,1.6725,NA,ok,cpu

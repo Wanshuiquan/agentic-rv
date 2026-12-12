@@ -1,0 +1,100 @@
+{
+  "suite": "suite3_nra",
+  "version": "1.0.0",
+  "temporal_policies": [
+    {
+      "id": "Q-ENERGY",
+      "name": "Drone Kinetic Energy Envelope",
+      "logic": "NRA",
+      "policy_file": "benchmarks/policies/suite3_nra/q_energy.json",
+      "traces": [
+        {
+          "name": "q_energy_ok",
+          "trace_file": "benchmarks/traces/suite3_nra/q_energy_ok.jsonl",
+          "expected_verdicts": [true, true, true]
+        },
+        {
+          "name": "q_energy_violation",
+          "trace_file": "benchmarks/traces/suite3_nra/q_energy_violation.jsonl",
+          "expected_verdicts": [true, false, true]
+        }
+      ]
+    },
+    {
+      "id": "Q-CIRCLE",
+      "name": "AV Concentric Radar Annulus",
+      "logic": "NRA",
+      "policy_file": "benchmarks/policies/suite3_nra/q_circle.json",
+      "traces": [
+        {
+          "name": "q_circle_ok",
+          "trace_file": "benchmarks/traces/suite3_nra/q_circle_ok.jsonl",
+          "expected_verdicts": [true, true, true]
+        },
+        {
+          "name": "q_circle_violation",
+          "trace_file": "benchmarks/traces/suite3_nra/q_circle_violation.jsonl",
+          "expected_verdicts": [true, false, true]
+        }
+      ]
+    },
+    {
+      "id": "Q-AMM",
+      "name": "DeFi Constant-Product AMM Slippage",
+      "logic": "NRA",
+      "policy_file": "benchmarks/policies/suite3_nra/q_amm.json",
+      "traces": [
+        {
+          "name": "q_amm_ok",
+          "trace_file": "benchmarks/traces/suite3_nra/q_amm_ok.jsonl",
+          "expected_verdicts": [true, true]
+        },
+        {
+          "name": "q_amm_violation",
+          "trace_file": "benchmarks/traces/suite3_nra/q_amm_violation.jsonl",
+          "expected_verdicts": [true, false, true]
+        }
+      ]
+    },
+    {
+      "id": "Q-COLLINEAR",
+      "name": "AV 2-Quantifier Trajectory Collinearity",
+      "logic": "NRA",
+      "policy_file": "benchmarks/policies/suite3_nra/q_collinear.json",
+      "traces": [
+        {
+          "name": "q_collinear_ok",
+          "trace_file": "benchmarks/traces/suite3_nra/q_collinear_ok.jsonl",
+          "expected_verdicts": [true, true, true]
+        },
+        {
+          "name": "q_collinear_violation",
+          "trace_file": "benchmarks/traces/suite3_nra/q_collinear_violation.jsonl",
+          "expected_verdicts": [true, true, false, true]
+        }
+      ]
+    }
+  ],
+  "batch_policies": [
+    {
+      "id": "Q-BARRIER-BATCH",
+      "name": "Route-3 1D Non-Convex Barrier Feasibility Batch",
+      "logic": "QF_NRA_1D",
+      "batch_file": "benchmarks/policies/suite3_nra/q_barrier_batch.json",
+      "expected_verdicts": [
+        false,
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false,
+        true,
+        false,
+        true
+      ]
+    }
+  ]
+}

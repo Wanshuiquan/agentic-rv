@@ -1,0 +1,14 @@
+# provenance: {"git_commit":"unknown","git_dirty":true,"source_tree_sha256":"bca367ba7cc9a26eb4c62222c2a259b1b3e0aa8847eb3697db4b685c5612ff1d","source_file_count":117,"cargo_lock_sha256":"96a84945b7f0dc49aeed211b78ff14ea7c4c485212c84b48d5b5f9e6384661ba","build_profile":"release","build_target":"x86_64-unknown-linux-gnu","runtime_checkout_sha256":"bca367ba7cc9a26eb4c62222c2a259b1b3e0aa8847eb3697db4b685c5612ff1d","runtime_checkout_file_count":117,"runtime_matches_build_source":true,"cpu_model":"Intel(R) Xeon(R) CPU @ 2.00GHz","gpu_device":"Tesla T4"}
+engine,tenants,observed_tenants,events_per_tenant,process_peak_hwm_mib,baseline_rss_mib,post_rss_mib,hwm_delta_mib,rss_delta_mib,bytes_per_tenant_hwm_delta,verdict_parity,status
+agentic-rv-csr,100,100,20,7.727,7.340,7.727,0.387,0.387,4055.0,ok,ok
+z3-since,100,100,20,80.695,8.145,80.695,72.551,72.551,760750.1,ok,ok
+agentic-rv-csr,500,500,20,9.461,8.762,9.461,0.699,0.699,1466.4,ok,ok
+z3-since,500,500,20,268.477,12.613,268.477,255.863,255.863,536584.2,ok,ok
+agentic-rv-csr,1000,1000,20,11.289,10.102,11.289,1.188,1.188,1245.2,ok,ok
+z3-since,1000,NA,20,NA,NA,NA,NA,NA,NA,skipped,skipped_above_cap
+agentic-rv-csr,5000,5000,20,27.359,21.820,27.359,4.484,5.539,940.4,ok,ok
+z3-since,5000,NA,20,NA,NA,NA,NA,NA,NA,skipped,skipped_above_cap
+agentic-rv-csr,10000,10000,20,47.301,36.480,47.301,8.301,10.820,870.4,ok,ok
+z3-since,10000,NA,20,NA,NA,NA,NA,NA,NA,skipped,skipped_above_cap
+agentic-rv-csr,50000,50000,20,199.902,154.402,199.902,31.902,45.500,669.0,ok,ok
+z3-since,50000,NA,20,NA,NA,NA,NA,NA,NA,skipped,skipped_above_cap

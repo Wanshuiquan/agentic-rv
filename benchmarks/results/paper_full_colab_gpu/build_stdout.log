@@ -1,0 +1,104 @@
+warning: `package.homepage` is redundant with `package.documentation`
+  --> /content/work/dogwood/dogwood-language/Cargo.toml:9:12
+   |
+ 9 | homepage = "https://dogwood-policy.github.io/dogwood/"
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+10 | documentation = "https://dogwood-policy.github.io/dogwood/"
+   |                 -------------------------------------------
+   |
+   = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `dogwood-language` (manifest) generated 1 warning
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded convert_case v0.4.0
+  Downloaded rayon-core v1.13.0
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded autocfg v1.5.1
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded equivalent v1.0.3
+  Downloaded num v0.4.3
+  Downloaded synstructure v0.13.2
+  Downloaded itoa v1.0.19
+  Downloaded num-iter v0.1.46
+  Downloaded verus_builtin v0.0.0-2026-09-16-0054
+  Downloaded num-integer v0.1.47
+  Downloaded num-rational v0.4.2
+  Downloaded either v1.19.0
+  Downloaded num-complex v0.4.6
+  Downloaded zmij v1.0.23
+  Downloaded num-traits v0.2.19
+  Downloaded pkg-config v0.3.34
+  Downloaded quote v1.0.47
+  Downloaded serde_derive v1.0.229
+  Downloaded unicode-ident v1.0.27
+  Downloaded log v0.4.35
+  Downloaded proc-macro2 v1.0.107
+  Downloaded serde_core v1.0.229
+  Downloaded verus_prettyplease v0.0.0-2026-09-06-0133
+  Downloaded serde v1.0.229
+  Downloaded verus_state_machines_macros v0.0.0-2026-09-06-0133
+  Downloaded z3-sys v0.14.2
+  Downloaded indexmap v2.14.2
+  Downloaded memchr v2.8.3
+  Downloaded num-bigint v0.4.8
+  Downloaded verus_builtin_macros v0.0.0-2026-09-20-0158
+  Downloaded z3 v0.25.0
+  Downloaded hashbrown v0.17.2
+  Downloaded serde_json v1.0.154
+  Downloaded rayon v1.12.0
+  Downloaded syn v3.0.10
+  Downloaded vstd v0.0.0-2026-09-20-0158
+  Downloaded syn v2.0.119
+  Downloaded verus_syn v0.0.0-2026-09-06-0133
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling autocfg v1.5.1
+   Compiling num-traits v0.2.19
+   Compiling verus_syn v0.0.0-2026-09-06-0133
+   Compiling num-integer v0.1.47
+   Compiling crossbeam-utils v0.8.23
+   Compiling verus_prettyplease v0.0.0-2026-09-06-0133
+   Compiling num-bigint v0.4.8
+   Compiling syn v2.0.119
+   Compiling crossbeam-epoch v0.9.21
+   Compiling hashbrown v0.17.2
+   Compiling equivalent v1.0.3
+   Compiling indexmap v2.14.2
+   Compiling num-rational v0.4.2
+   Compiling synstructure v0.13.2
+   Compiling convert_case v0.4.0
+   Compiling vstd v0.0.0-2026-09-20-0158
+   Compiling crossbeam-deque v0.8.8
+   Compiling verus_builtin_macros v0.0.0-2026-09-20-0158
+   Compiling verus_state_machines_macros v0.0.0-2026-09-06-0133
+   Compiling rayon-core v1.13.0
+   Compiling verus_builtin v0.0.0-2026-09-16-0054
+   Compiling serde_core v1.0.229
+   Compiling either v1.19.0
+   Compiling rayon v1.12.0
+   Compiling zmij v1.0.23
+   Compiling pkg-config v0.3.34
+   Compiling z3-sys v0.14.2
+   Compiling crv-core v0.1.0 (/content/work/crv-rust/crates/crv-core)
+   Compiling syn v3.0.10
+   Compiling serde v1.0.229
+   Compiling serde_json v1.0.154
+   Compiling crv-cuda-ffi v0.1.0 (/content/work/crv-rust/crates/crv-cuda-ffi)
+   Compiling crv-parallel v0.1.0 (/content/work/crv-rust/crates/crv-parallel)
+   Compiling crv-cuda v0.1.0 (/content/work/crv-rust/crates/crv-cuda)
+   Compiling serde_derive v1.0.229
+   Compiling itoa v1.0.19
+   Compiling memchr v2.8.3
+   Compiling crv-dogwood v0.1.0 (/content/work/crv-rust/crates/crv-dogwood)
+   Compiling num-iter v0.1.46
+   Compiling num-complex v0.4.6
+   Compiling crv-bench v0.1.0 (/content/work/crv-rust/crates/crv-bench)
+   Compiling z3 v0.25.0
+   Compiling num v0.4.3
+   Compiling crv-cli v0.1.0 (/content/work/crv-rust/crates/crv-cli)
+   Compiling log v0.4.35
+   Compiling crv-smt-baseline v0.1.0 (/content/work/crv-rust/crates/crv-smt-baseline)
+    Finished `release` profile [optimized] target(s) in 2m 30s

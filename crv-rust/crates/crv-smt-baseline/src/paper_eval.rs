@@ -742,6 +742,51 @@ pub fn run_rq2_mem_cell(
                 z3_vs.into_iter().map(step_verdict_to_opt).collect(),
             ))
         }
+        ("Q-CROSS", Some(Z3Mode::IncQe)) => {
+            let cross_n = events.min(300);
+            let (iv, lhs, rhs, cross_trace) = try_gen_q_cross_since(303, cross_n, window_size)?;
+            let full_cross = CoreFormula::ExR(Box::new(CoreFormula::Since(
+                iv,
+                Box::new(lhs),
+                Box::new(rhs),
+            )));
+            let cross_qe_budget = cross_n.min(80);
+            let mem0 = read_proc_status_kib();
+            let cfg = Z3BaselineConfig {
+                mode: Z3Mode::IncQe,
+                logic: Z3Logic::Lra,
+                rebuild_factor,
+                min_rebuild_cap: 64,
+                timeout_ms,
+            };
+            cfg.validate(cross_qe_budget)?;
+            let mut mon_cross = IncrementalZ3Monitor::try_new(cfg)?;
+            let start_cross = Instant::now();
+            let mut z3_vs = Vec::with_capacity(cross_qe_budget);
+            let mut timed_out = false;
+            for i in 0..cross_qe_budget {
+                let zv = mon_cross.step_core_at(&full_cross, &cross_trace, i, &[]);
+                z3_vs.push(zv);
+                if start_cross.elapsed().as_secs() >= 5 && i >= 10 && i + 1 < cross_qe_budget {
+                    timed_out = true;
+                    break;
+                }
+            }
+            let mem1 = read_proc_status_kib();
+            let sum_row = summarize_z3_row(workload, Z3Mode::IncQe, window_size, &mon_cross);
+            Ok(build_rq2_mem_cell(
+                workload,
+                Z3Mode::IncQe.label(),
+                window_size,
+                z3_vs.len(),
+                &mem0,
+                &mem1,
+                true,
+                timed_out,
+                &sum_row,
+                z3_vs.into_iter().map(step_verdict_to_opt).collect(),
+            ))
+        }
         ("Q-SPLIT", None) => {
             let split_n = events.min(200);
             let (lia_f, lia_trace) = try_gen_q_split_lia(404, split_n, window_size)?;
@@ -1044,6 +1089,18 @@ pub fn run_bench_rq2_with_bin(
             Some(("Z3-Inc-QF", cross_n.min(150))),
             &mut scaling_rows,
         )?;
+        if w <= 100 {
+            let qe_len = cross_n.min(80);
+            let (_, _, qe_row) = eval_rq2_z3_cell(
+                &resolved_worker,
+                "Q-CROSS",
+                "Z3-Inc-QE",
+                w,
+                cfg,
+                &cross_ref_verdicts[..qe_len],
+            )?;
+            scaling_rows.push(qe_row);
+        }
 
         let split_n = cfg.events.min(200);
         let (lia_f, lia_trace) = try_gen_q_split_lia(404, split_n, w)?;
@@ -1661,14 +1718,14 @@ pub fn run_bench_rq3_with_bin(
         let t_cuda = Instant::now();
         let (cuda_verdicts, cuda_stats) = if cfg.cuda_hw {
             let disp = AdaptiveDispatcher::new(
-                CudaHardwareBackend::new(GpuBoundsMode::MergePath),
+                CudaHardwareBackend::new(GpuBoundsMode::BinarySearch),
                 1,
             );
             disp.eval_partitioned(&ptrace, &iv, false)
                 .map_err(|e| format!("RQ3 cuda-hw eval_partitioned (p={p}): {e:?}"))?
         } else {
             let disp = AdaptiveDispatcher::new(
-                CpuSimBackend::new(256, GpuBoundsMode::MergePath),
+                CpuSimBackend::new(256, GpuBoundsMode::BinarySearch),
                 1,
             );
             disp.eval_partitioned(&ptrace, &iv, false)

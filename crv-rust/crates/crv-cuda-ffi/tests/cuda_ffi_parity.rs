@@ -614,3 +614,227 @@ fn ffi_wave11_helly_validation_and_malformed_rationals() {
         ));
     }
 }
+
+fn nra_pow2(mut exp: u32) -> ExactRat {
+    let mut base = ExactRat::from_i64(2);
+    let mut acc = ExactRat::one();
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = acc.mul(&base);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = base.mul(&base);
+        }
+    }
+    acc
+}
+
+fn nra_poly_mul(
+    a: &crv_core::nra_rqc::UniPolyRat,
+    b: &crv_core::nra_rqc::UniPolyRat,
+) -> crv_core::nra_rqc::UniPolyRat {
+    let at = a.trim();
+    let bt = b.trim();
+    if at.coeffs.is_empty() || bt.coeffs.is_empty() {
+        return crv_core::nra_rqc::UniPolyRat::zero();
+    }
+    let mut out = vec![ExactRat::zero(); at.coeffs.len() + bt.coeffs.len() - 1];
+    for (i, ca) in at.coeffs.iter().enumerate() {
+        for (j, cb) in bt.coeffs.iter().enumerate() {
+            out[i + j] = out[i + j].add(&ca.mul(cb));
+        }
+    }
+    crv_core::nra_rqc::UniPolyRat::from_coeffs(out)
+}
+
+#[test]
+fn cuda_ffi_nra_filter_hardware_and_fallback_parity() {
+    use crv_core::nra_interval_filter::{DEFAULT_NRA_FILTER_GRID_CELLS, NraFilterVerdict};
+    use crv_core::nra_rqc::{BoolNRA, UniPolyRat, nra_decide_1};
+    use crv_core::rqc::CmpOp;
+    use crv_cuda::nra_filter::{
+        GpuNraFilterBackend, decide_nra_batch_with_filter, marshal_nra_filter_batch,
+    };
+
+    let require_hw = std::env::var("CRV_REQUIRE_CUDA_HW").as_deref() == Ok("1");
+    let hw_ok = cuda_hardware_available();
+    if require_hw {
+        assert!(
+            is_nvcc_linked(),
+            "CRV_REQUIRE_CUDA_HW=1 requires nvcc-linked build"
+        );
+        assert!(
+            hw_ok,
+            "CRV_REQUIRE_CUDA_HW=1 requires an accessible CUDA GPU"
+        );
+    }
+
+    let poly_i = |coeffs: &[i64]| {
+        UniPolyRat::from_coeffs(coeffs.iter().copied().map(ExactRat::from_i64).collect())
+    };
+    let atom_i = |coeffs: &[i64], op: CmpOp| BoolNRA::Atom {
+        poly: poly_i(coeffs),
+        op,
+    };
+
+    // Build 1,120 marshalable mixed 1D NRA formulas covering:
+    //  - non-convex multi-interval windows: (x^2 - 1)(x^2 - 4) < 0
+    //  - positive-definite unsatisfiable windows: x^2 + 1 < 0, (x^2 + 1)(x^2 + 2) <= 0
+    //  - even-multiplicity tangency / clustered double roots: (x^2 - 2)^2 <= 0, (x - 1)^2 (x - 1.00001)^2 <= 0
+    //  - in-kernel Horner overflow (~2^1000 + 2^600 x^2 <= 0)
+    //  - 600+ pseudo-random degree <= 4 Boolean combinations
+    let sq_m2 = poly_i(&[-2, 0, 1]);
+    let tangency_poly = nra_poly_mul(&sq_m2, &sq_m2);
+    let r1 = poly_i(&[-1, 1]);
+    let r2 = UniPolyRat::from_coeffs(vec![
+        ExactRat::new(-100_001, 100_000),
+        ExactRat::from_i64(1),
+    ]);
+    let cluster_poly = nra_poly_mul(&nra_poly_mul(&r1, &r1), &nra_poly_mul(&r2, &r2));
+    let horner_ov_poly =
+        UniPolyRat::from_coeffs(vec![nra_pow2(1000), ExactRat::zero(), nra_pow2(600)]);
+    let pd_prod = nra_poly_mul(&poly_i(&[1, 0, 1]), &poly_i(&[2, 0, 1]));
+
+    let mut rng = Lcg(0x2026_0920_cafe_1d3a);
+    let mut formulas = Vec::with_capacity(1_120);
+    for idx in 0..1_120usize {
+        let phi = match idx % 10 {
+            0 => atom_i(&[4, 0, -5, 0, 1], CmpOp::Lt),
+            1 => atom_i(&[1, 0, 1], CmpOp::Lt),
+            2 => BoolNRA::Atom {
+                poly: pd_prod.clone(),
+                op: CmpOp::Le,
+            },
+            3 => BoolNRA::Atom {
+                poly: tangency_poly.clone(),
+                op: if idx % 20 == 3 { CmpOp::Le } else { CmpOp::Lt },
+            },
+            4 => BoolNRA::Atom {
+                poly: cluster_poly.clone(),
+                op: CmpOp::Le,
+            },
+            5 => BoolNRA::Atom {
+                poly: horner_ov_poly.clone(),
+                op: CmpOp::Le,
+            },
+            _ => {
+                let deg = (rng.next_u32() as usize) % 4;
+                let a = UniPolyRat::from_coeffs(
+                    (0..=deg).map(|_| rng.gen_rat(6)).collect(),
+                );
+                let b = UniPolyRat::from_coeffs(
+                    (0..=2).map(|_| rng.gen_rat(5)).collect(),
+                );
+                let cmp1 = match rng.next_u32() % 6 {
+                    0 => CmpOp::Eq,
+                    1 => CmpOp::Ne,
+                    2 => CmpOp::Lt,
+                    3 => CmpOp::Le,
+                    4 => CmpOp::Gt,
+                    _ => CmpOp::Ge,
+                };
+                let cmp2 = if rng.gen_bool(1, 2) {
+                    CmpOp::Lt
+                } else {
+                    CmpOp::Ge
+                };
+                match rng.next_u32() % 3 {
+                    0 => BoolNRA::Atom { poly: a, op: cmp1 },
+                    1 => BoolNRA::Conj(
+                        Box::new(BoolNRA::Atom { poly: a, op: cmp1 }),
+                        Box::new(BoolNRA::Atom { poly: b, op: cmp2 }),
+                    ),
+                    _ => BoolNRA::Disj(
+                        Box::new(BoolNRA::Atom { poly: a, op: cmp1 }),
+                        Box::new(BoolNRA::Neg(Box::new(BoolNRA::Atom { poly: b, op: cmp2 }))),
+                    ),
+                }
+            }
+        };
+        formulas.push(phi);
+    }
+
+    let exact_ref: Vec<bool> = formulas
+        .iter()
+        .map(|phi| nra_decide_1(phi).unwrap())
+        .collect();
+    let backend = CudaHardwareBackend::new(GpuBoundsMode::BinarySearch);
+    let grid_cells = DEFAULT_NRA_FILTER_GRID_CELLS as u32;
+    let batch = marshal_nra_filter_batch(&formulas, grid_cells).unwrap();
+
+    // Super-huge 2^1100 rational triggers marshal-level ScaledValueOverflow fallback cleanly on both CPU/GPU hosts.
+    let too_large = BoolNRA::Atom {
+        poly: UniPolyRat::from_coeffs(vec![nra_pow2(1100), ExactRat::zero(), ExactRat::one()]),
+        op: CmpOp::Lt,
+    };
+
+    if !hw_ok {
+        assert_eq!(
+            backend.launch_nra_filter_batch(&batch),
+            Err(CudaFallbackReason::HardwareUnavailable)
+        );
+        assert_eq!(
+            backend.launch_nra_filter_batch_timed(&batch),
+            Err(CudaFallbackReason::HardwareUnavailable)
+        );
+        let (out, stats) = decide_nra_batch_with_filter(&backend, &formulas, grid_cells, 1).unwrap();
+        assert_eq!(out, exact_ref);
+        assert_eq!(
+            stats.target,
+            ExecutionTarget::CpuFallback(CudaFallbackReason::HardwareUnavailable)
+        );
+        assert_eq!(stats.phase_timings, None);
+        assert_eq!(stats.unknown_fallback_count, formulas.len());
+        return;
+    }
+
+    let (raw_verdicts, timed_only) = backend.launch_nra_filter_batch_timed(&batch).unwrap();
+    assert_eq!(raw_verdicts.len(), formulas.len());
+    let timed_only = timed_only.expect("CUDA hardware phase timings must be populated on timed NRA launch");
+    assert!(timed_only.h2d_ms.is_finite() && timed_only.h2d_ms >= 0.0);
+    assert!(timed_only.kernel_ms.is_finite() && timed_only.kernel_ms >= 0.0);
+    assert!(timed_only.d2h_ms.is_finite() && timed_only.d2h_ms >= 0.0);
+    assert_eq!(raw_verdicts[0], NraFilterVerdict::DefiniteTrue);
+    assert_eq!(raw_verdicts[1], NraFilterVerdict::DefiniteFalse);
+    assert_eq!(raw_verdicts[2], NraFilterVerdict::DefiniteFalse);
+    assert_eq!(raw_verdicts[3], NraFilterVerdict::Unknown);
+    assert_eq!(raw_verdicts[4], NraFilterVerdict::Unknown);
+    assert_eq!(raw_verdicts[5], NraFilterVerdict::Unknown);
+
+    let (hw_out, stats) = decide_nra_batch_with_filter(&backend, &formulas, grid_cells, 1).unwrap();
+    assert_eq!(hw_out, exact_ref, "CUDA hardware filter-then-fallback mismatch vs nra_decide_1");
+    assert_eq!(stats.target, ExecutionTarget::CudaHardware);
+    assert_eq!(stats.total_formulas, formulas.len());
+    assert_eq!(
+        stats.definite_true_count + stats.definite_false_count + stats.unknown_fallback_count,
+        stats.total_formulas
+    );
+    assert!(stats.definite_true_count > 0, "expected non-trivial GPU definite_true pruning");
+    assert!(stats.definite_false_count > 0, "expected non-trivial GPU definite_false pruning");
+    assert!(stats.unknown_fallback_count > 0, "expected tangency/overflow unknown fallback");
+    let pt = stats
+        .phase_timings
+        .expect("decide_nra_batch_with_filter must preserve CUDA hardware phase timings");
+    assert!(pt.h2d_ms.is_finite() && pt.h2d_ms >= 0.0);
+    assert!(pt.kernel_ms.is_finite() && pt.kernel_ms >= 0.0);
+    assert!(pt.d2h_ms.is_finite() && pt.d2h_ms >= 0.0);
+
+    let (ov_out, ov_stats) =
+        decide_nra_batch_with_filter(&backend, &[too_large], grid_cells, 1).unwrap();
+    assert_eq!(ov_out, [false]);
+    assert_eq!(
+        ov_stats.target,
+        ExecutionTarget::CpuFallback(CudaFallbackReason::ScaledValueOverflow)
+    );
+    assert_eq!(ov_stats.phase_timings, None);
+
+    eprintln!(
+        "[crv-cuda-ffi] NRA filter T4 parity: total={}, true={}, false={}, fallback={}, gpu_kernel_ms={:.3}",
+        stats.total_formulas,
+        stats.definite_true_count,
+        stats.definite_false_count,
+        stats.unknown_fallback_count,
+        pt.kernel_ms
+    );
+}

@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::time::Instant;
 
+use crv_core::nra_rqc::BoolNRA;
 use crv_core::rqc::{LowerBound, UpperBound};
 use crv_core::trace::exact_rat_is_wf;
 #[cfg(test)]
@@ -15,10 +16,10 @@ use z3::ast::{Bool, Real, exists_const};
 use z3::{Params, SatResult, Solver, Tactic};
 
 use crate::ast_bridge::{
-    bool_and, bool_or, core_formula_to_z3_ast_prevalidated, exact_rat_to_real,
+    bool_and, bool_nra_to_z3_ast, bool_or, core_formula_to_z3_ast_prevalidated, exact_rat_to_real,
     helly_event_to_bool, int_formula_to_z3_ast_prevalidated, translate_core_snapshot,
 };
-use crate::config::{Z3BaselineConfig, Z3Mode};
+use crate::config::{Z3BaselineConfig, Z3Logic, Z3Mode};
 use crate::metrics::{MetricsRecorder, MonitorMetrics};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -929,6 +930,26 @@ impl IncrementalZ3Monitor {
         let ts = F::trace_ts(trace)[i].clone();
         let (next_id, _) = self.check_capacity(1, F::STEP_API)?;
         let idx = self.next_event_id;
+
+        if matches!(self.config.logic, Z3Logic::QfNra | Z3Logic::Nra) {
+            if self.committed_mode.is_none() {
+                self.committed_mode = Some(F::API_KIND);
+            }
+            self.next_event_id = next_id;
+            self.last_ts = Some(ts);
+            self.solver.reset();
+            if self.config.timeout_ms > 0 {
+                let mut params = Params::new();
+                params.set_u32("timeout", self.config.timeout_ms);
+                let _ = self.solver.set_params(&params);
+            }
+            self.solver.assert(&psi);
+            let res = self.solver.check();
+            let verdict = classify_sat_result(&self.solver, res);
+            self.metrics
+                .record_event(t0.elapsed().as_nanos(), verdict.is_timeout_or_unknown());
+            return Ok(verdict);
+        }
         let act_lit = Bool::new_const(format!("act_{idx}"));
         let slot_psi = Bool::from_bool(true);
 
@@ -1101,6 +1122,21 @@ impl IncrementalZ3Monitor {
         self.try_step_int_at(f, trace, i, env)
             .unwrap_or(StepVerdict::Unknown)
     }
+}
+
+/// Checks a standalone 1D `BoolNRA` feasibility query (`∃z ∈ ℝ. φ(z)`) using in-process Z3 `QF_NRA`
+/// with a hard per-query `:timeout` (non-incremental, avoiding Z3 NRA `push/pop` quirks).
+pub fn check_bool_nra_standalone(phi: &BoolNRA, timeout_ms: u32) -> StepVerdict {
+    let solver = Solver::new_for_logic("QF_NRA").unwrap_or_else(Solver::new);
+    if timeout_ms > 0 {
+        let mut params = Params::new();
+        params.set_u32("timeout", timeout_ms);
+        let _ = solver.set_params(&params);
+    }
+    let z = Real::new_const("z_nra");
+    solver.assert(bool_nra_to_z3_ast(phi, &z));
+    let res = solver.check();
+    classify_sat_result(&solver, res)
 }
 
 #[cfg(test)]

@@ -1,0 +1,19 @@
+{
+  "micro_parity": {
+    "cases": 35,
+    "parity_mismatch": 0,
+    "points": 64
+  },
+  "suite2_parity": {
+    "cases": 8,
+    "parity_mismatch": 0,
+    "points": 25
+  },
+  "nra_parity": {
+    "batch_cases": 1,
+    "batch_formulas": 12,
+    "parity_mismatch": 0,
+    "temporal_cases": 8,
+    "temporal_points": 24
+  }
+}

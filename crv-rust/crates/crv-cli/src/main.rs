@@ -4,16 +4,21 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crv_cli::{
-    DogwoodEvalMode, TemporalMode, TemporalOp, check_policy_file, eval_core_files,
-    eval_dogwood_files, eval_temporal_file, parse_env_json,
+    CoreRqcMode, DogwoodEvalMode, LiaRqcMode, NraFilterMode, TemporalMode, TemporalOp,
+    check_lia_policy_file, check_policy_file_with_rqc, eval_core_files_with_rqc,
+    eval_dogwood_files, eval_lia_files, eval_temporal_file, filter_nra_batch_file,
+    filter_nra_batch_str, parse_env_json, parse_int_env_json,
 };
 
 fn usage() -> &'static str {
     "crv — Prototype v0.1 CLI for parallel two-sided Extended MFOLTL runtime verification
 
 USAGE:
-  crv check-policy --policy <path> [--json]
-  crv eval-core --policy <path> --trace <path> [--trace <path>...] [--env <json>] [--json]
+  crv check-policy --policy <path> [--rqc <window|philly|nra|nra-collapse>] [--sep-tp] [--json]
+  crv eval-core --policy <path> --trace <path> [--trace <path>...] [--env <json>] [--rqc <window|philly|nra|nra-collapse>] [--sep-tp] [--json]
+  crv check-lia --policy <path> [--rqc <window|philly>] [--sep-tp] [--json]
+  crv eval-lia --policy <path> --trace <path> [--trace <path>...] [--env <json>] [--anchor <usize>] [--rqc <window|philly>] [--sep-tp] [--json]
+  crv filter-nra (--batch <path> | --batch-json <json>) [--mode <auto|software|cpu-sim|cuda-hw>] [--grid-cells <N>] [--min-batch <N>] [--json]
   crv eval-temporal --trace <path> --op <since|until> --interval <json> --mode <merge|bsearch|since-queue|single-anchor|cuda-sim-bsearch|cuda-sim-merge|cuda-hw-bsearch|cuda-hw-merge> [--json]
   crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] [--json]"
 }
@@ -89,11 +94,30 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     match sub {
         "check-policy" => {
             let mut policy = None;
+            let mut rqc = CoreRqcMode::Window;
+            let mut sep_tp = false;
             parse_flags(rest, sub, &mut json_out, |flag, p| match flag {
                 "--policy" => p.set_path(&mut policy, "--policy"),
+                "--rqc" => {
+                    rqc = parse_choice(
+                        &p.next_val("--rqc")?,
+                        "--rqc",
+                        &[
+                            ("window", CoreRqcMode::Window),
+                            ("philly", CoreRqcMode::Philly),
+                            ("nra", CoreRqcMode::Nra),
+                            ("nra-collapse", CoreRqcMode::NraCollapse),
+                        ],
+                    )?;
+                    Ok(true)
+                }
+                "--sep-tp" => {
+                    sep_tp = true;
+                    Ok(true)
+                }
                 _ => Ok(false),
             })?;
-            let report = check_policy_file(&req_flag(policy, "--policy")?)?;
+            let report = check_policy_file_with_rqc(&req_flag(policy, "--policy")?, rqc, sep_tp)?;
             emit_report(json_out, &report, |r| {
                 if r.valid {
                     println!(
@@ -113,14 +137,34 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut policy = None;
             let mut traces = Vec::new();
             let mut env = Vec::new();
+            let mut rqc = CoreRqcMode::Window;
+            let mut sep_tp = false;
             parse_flags(rest, sub, &mut json_out, |flag, p| match flag {
                 "--policy" => p.set_path(&mut policy, "--policy"),
                 "--trace" => { traces.push(PathBuf::from(p.next_val("--trace")?)); Ok(true) }
                 "--env" => { env = parse_env_json(&p.next_val("--env")?)?; Ok(true) }
+                "--rqc" => {
+                    rqc = parse_choice(
+                        &p.next_val("--rqc")?,
+                        "--rqc",
+                        &[
+                            ("window", CoreRqcMode::Window),
+                            ("philly", CoreRqcMode::Philly),
+                            ("nra", CoreRqcMode::Nra),
+                            ("nra-collapse", CoreRqcMode::NraCollapse),
+                        ],
+                    )?;
+                    Ok(true)
+                }
+                "--sep-tp" => {
+                    sep_tp = true;
+                    Ok(true)
+                }
                 _ => Ok(false),
             })?;
             let trace_refs: Vec<&std::path::Path> = traces.iter().map(PathBuf::as_path).collect();
-            let report = eval_core_files(&req_flag(policy, "--policy")?, &trace_refs, &env)?;
+            let report =
+                eval_core_files_with_rqc(&req_flag(policy, "--policy")?, &trace_refs, &env, rqc, sep_tp)?;
             emit_report(json_out, &report, |r| {
                 println!("Compiled once (past={}, future={})", r.past_horizon, r.future_horizon);
                 for tr in &r.traces {
@@ -129,6 +173,182 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                         tr.path, tr.base_idx, tr.true_count, tr.false_count, tr.verdicts
                     );
                 }
+            });
+            Ok(ExitCode::SUCCESS)
+        }
+        "check-lia" => {
+            let mut policy = None;
+            let mut rqc = LiaRqcMode::Window;
+            let mut sep_tp = false;
+            parse_flags(rest, sub, &mut json_out, |flag, p| match flag {
+                "--policy" => p.set_path(&mut policy, "--policy"),
+                "--rqc" => {
+                    rqc = parse_choice(
+                        &p.next_val("--rqc")?,
+                        "--rqc",
+                        &[("window", LiaRqcMode::Window), ("philly", LiaRqcMode::Philly)],
+                    )?;
+                    Ok(true)
+                }
+                "--sep-tp" => {
+                    sep_tp = true;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            })?;
+            let report = check_lia_policy_file(&req_flag(policy, "--policy")?, rqc, sep_tp)?;
+            emit_report(json_out, &report, |r| {
+                if r.valid {
+                    println!(
+                        "OK: past_horizon={}, future_horizon={}, past_only={}, event_guarded_adom={}",
+                        r.past_horizon.as_deref().unwrap_or("unbounded"),
+                        r.future_horizon.as_deref().unwrap_or("unbounded"),
+                        r.past_only,
+                        r.event_guarded_adom
+                    );
+                } else {
+                    eprintln!(
+                        "INVALID POLICY: {}",
+                        r.error.as_deref().unwrap_or("unknown LIA compile error")
+                    );
+                }
+            });
+            Ok(if report.valid {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
+        }
+        "eval-lia" => {
+            let mut policy = None;
+            let mut traces = Vec::new();
+            let mut env = Vec::new();
+            let mut rqc = LiaRqcMode::Window;
+            let mut sep_tp = false;
+            let mut anchor: Option<usize> = None;
+            parse_flags(rest, sub, &mut json_out, |flag, p| match flag {
+                "--policy" => p.set_path(&mut policy, "--policy"),
+                "--trace" => {
+                    traces.push(PathBuf::from(p.next_val("--trace")?));
+                    Ok(true)
+                }
+                "--env" => {
+                    env = parse_int_env_json(&p.next_val("--env")?)?;
+                    Ok(true)
+                }
+                "--anchor" => {
+                    let raw = p.next_val("--anchor")?;
+                    anchor = Some(
+                        raw.parse::<usize>()
+                            .map_err(|_| format!("invalid integer `{raw}` for `--anchor`"))?,
+                    );
+                    Ok(true)
+                }
+                "--rqc" => {
+                    rqc = parse_choice(
+                        &p.next_val("--rqc")?,
+                        "--rqc",
+                        &[("window", LiaRqcMode::Window), ("philly", LiaRqcMode::Philly)],
+                    )?;
+                    Ok(true)
+                }
+                "--sep-tp" => {
+                    sep_tp = true;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            })?;
+            let trace_refs: Vec<&std::path::Path> = traces.iter().map(PathBuf::as_path).collect();
+            let report = eval_lia_files(
+                &req_flag(policy, "--policy")?,
+                &trace_refs,
+                &env,
+                rqc,
+                sep_tp,
+                anchor,
+            )?;
+            emit_report(json_out, &report, |r| {
+                println!(
+                    "Compiled LIA once (past={}, future={})",
+                    r.past_horizon, r.future_horizon
+                );
+                for tr in &r.traces {
+                    println!(
+                        "  {} (base_idx={}, true={}, false={}): {:?}",
+                        tr.path, tr.base_idx, tr.true_count, tr.false_count, tr.verdicts
+                    );
+                }
+            });
+            Ok(ExitCode::SUCCESS)
+        }
+        "filter-nra" => {
+            let mut batch: Option<PathBuf> = None;
+            let mut batch_json: Option<String> = None;
+            let mut mode = NraFilterMode::Auto;
+            let mut grid_cells: Option<u32> = None;
+            let mut min_batch: usize = 64;
+            parse_flags(rest, sub, &mut json_out, |flag, p| match flag {
+                "--batch" => p.set_path(&mut batch, "--batch"),
+                "--batch-json" => {
+                    batch_json = Some(p.next_val("--batch-json")?);
+                    Ok(true)
+                }
+                "--mode" => {
+                    mode = parse_choice(
+                        &p.next_val("--mode")?,
+                        "--mode",
+                        &[
+                            ("auto", NraFilterMode::Auto),
+                            ("software", NraFilterMode::Software),
+                            ("cpu-sim", NraFilterMode::CpuSim),
+                            ("cuda-hw", NraFilterMode::CudaHw),
+                        ],
+                    )?;
+                    Ok(true)
+                }
+                "--grid-cells" => {
+                    let raw = p.next_val("--grid-cells")?;
+                    let cells = raw
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid integer `{raw}` for `--grid-cells`"))?;
+                    if cells == 0 {
+                        return Err("`--grid-cells` must be at least 1".to_string());
+                    }
+                    grid_cells = Some(cells);
+                    Ok(true)
+                }
+                "--min-batch" => {
+                    let raw = p.next_val("--min-batch")?;
+                    min_batch = raw
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid integer `{raw}` for `--min-batch`"))?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            })?;
+            let report = match (batch, batch_json) {
+                (Some(_), Some(_)) => {
+                    return Err("cannot specify both `--batch` and `--batch-json`".to_string());
+                }
+                (Some(path), None) => filter_nra_batch_file(&path, mode, grid_cells, min_batch)?,
+                (None, Some(raw)) => filter_nra_batch_str(&raw, mode, grid_cells, min_batch)?,
+                (None, None) => return Err("`--batch` or `--batch-json` is required".to_string()),
+            };
+            emit_report(json_out, &report, |r| {
+                println!(
+                    "NRA filter [{} -> {}] (grid_cells={}, min_batch={}, total={}, definite_true={}, definite_false={}, fallback={}, true={}, false={}): {:?}",
+                    r.mode,
+                    r.backend,
+                    r.grid_cells,
+                    r.min_batch,
+                    r.total_formulas,
+                    r.definite_true_count,
+                    r.definite_false_count,
+                    r.unknown_fallback_count,
+                    r.true_count,
+                    r.false_count,
+                    r.verdicts
+                );
             });
             Ok(ExitCode::SUCCESS)
         }

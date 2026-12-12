@@ -1722,3 +1722,499 @@ mod profiled_single_and_partitioned_tests {
         assert_eq!(epb.stats.phase_timings, None);
     }
 }
+
+/// Phase timing breakdown (nanoseconds) for a single
+/// [`AdaptiveDispatcher::eval_nra_filter_batch_profiled`] call satisfying
+/// `marshal_ns + ffi_ns + fallback_ns == total_ns`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NraFilterProfileBreakdown {
+    pub marshal_ns: u128,
+    pub ffi_ns: u128,
+    pub fallback_ns: u128,
+    pub total_ns: u128,
+    pub stats: crate::nra_filter::NraFilterStats,
+}
+
+fn resolve_nra_exact_parallel(
+    formulas: &[crv_core::nra_rqc::BoolNRA],
+) -> Result<Vec<bool>, CudaInputError> {
+    const MIN_EXACT_CHUNK: usize = 32;
+    if formulas.is_empty() {
+        return Ok(Vec::new());
+    }
+    let verdicts = vec![crv_core::nra_interval_filter::NraFilterVerdict::Unknown; formulas.len()];
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let chunk_size = formulas.len().div_ceil(workers).max(MIN_EXACT_CHUNK);
+    let resolve = |phis: &[crv_core::nra_rqc::BoolNRA],
+                   chunk_verdicts: &[crv_core::nra_interval_filter::NraFilterVerdict]| {
+        crv_core::nra_interval_filter::resolve_nra_batch_with_fallback(phis, chunk_verdicts)
+            .map_err(|_| CudaInputError::MalformedInterval)
+    };
+    if formulas.len() <= chunk_size {
+        return resolve(formulas, &verdicts);
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = formulas
+            .chunks(chunk_size)
+            .zip(verdicts.chunks(chunk_size))
+            .map(|(phis, chunk_verdicts)| scope.spawn(move || resolve(phis, chunk_verdicts)))
+            .collect();
+        let mut out = Vec::with_capacity(formulas.len());
+        for handle in handles {
+            out.extend(handle.join().expect("NRA exact fallback worker")?);
+        }
+        Ok(out)
+    })
+}
+
+fn build_nra_profile_breakdown(
+    marshal_ns: u128,
+    ffi_ns: u128,
+    fallback_ns: u128,
+    stats: crate::nra_filter::NraFilterStats,
+) -> NraFilterProfileBreakdown {
+    let total_ns = marshal_ns
+        .saturating_add(ffi_ns)
+        .saturating_add(fallback_ns);
+    NraFilterProfileBreakdown {
+        marshal_ns,
+        ffi_ns,
+        fallback_ns,
+        total_ns,
+        stats,
+    }
+}
+
+impl<B: GpuTemporalBackend + crate::nra_filter::GpuNraFilterBackend> AdaptiveDispatcher<B> {
+    /// Evaluates a batch of 1D `BoolNRA` formulas through the outward interval filter
+    /// and resolves any `Unknown` formulas (or GPU fallback cases) via exact
+    /// [`crv_core::nra_interval_filter::resolve_nra_batch_with_fallback`].
+    pub fn eval_nra_filter_batch(
+        &self,
+        formulas: &[crv_core::nra_rqc::BoolNRA],
+        grid_cells: u32,
+    ) -> Result<(Vec<bool>, crate::nra_filter::NraFilterStats), CudaInputError> {
+        self.eval_nra_filter_batch_profiled(formulas, grid_cells)
+            .map(|(verdicts, breakdown)| (verdicts, breakdown.stats))
+    }
+
+    /// Profiles a single end-to-end batch NRA filter + exact fallback invocation using
+    /// monotonic `Instant` checkpoints `t0 -> t1 -> t2 -> t3` so
+    /// `marshal_ns + ffi_ns + fallback_ns == total_ns`.
+    pub fn eval_nra_filter_batch_profiled(
+        &self,
+        formulas: &[crv_core::nra_rqc::BoolNRA],
+        grid_cells: u32,
+    ) -> Result<(Vec<bool>, NraFilterProfileBreakdown), CudaInputError> {
+        let t0 = std::time::Instant::now();
+        if grid_cells == 0 {
+            return Err(CudaInputError::InvalidCsrLayout(
+                "NRA grid must have at least one cell",
+            ));
+        }
+        if !formulas.iter().all(crv_core::nra_rqc::BoolNRA::is_wf) {
+            return Err(CudaInputError::MalformedRational(
+                "NRA coefficient is not a well-formed rational",
+            ));
+        }
+        let total_formulas = formulas.len();
+        let make_stats = |target,
+                          definite_true_count,
+                          definite_false_count,
+                          phase_timings| crate::nra_filter::NraFilterStats {
+            target,
+            total_formulas,
+            definite_true_count,
+            definite_false_count,
+            unknown_fallback_count: total_formulas - definite_true_count - definite_false_count,
+            grid_cells,
+            phase_timings,
+        };
+        let finish_fallback = |t1: std::time::Instant,
+                               t2: std::time::Instant,
+                               reason: CudaFallbackReason|
+         -> Result<(Vec<bool>, NraFilterProfileBreakdown), CudaInputError> {
+            let out = resolve_nra_exact_parallel(formulas)?;
+            let t3 = std::time::Instant::now();
+            let stats = make_stats(ExecutionTarget::CpuFallback(reason), 0, 0, None);
+            Ok((
+                out,
+                build_nra_profile_breakdown(
+                    t1.saturating_duration_since(t0).as_nanos(),
+                    t2.saturating_duration_since(t1).as_nanos(),
+                    t3.saturating_duration_since(t2).as_nanos(),
+                    stats,
+                ),
+            ))
+        };
+
+        if !self.backend.is_nra_filter_hardware_available() {
+            let t1 = std::time::Instant::now();
+            return finish_fallback(t1, t1, CudaFallbackReason::HardwareUnavailable);
+        }
+        if formulas.is_empty() {
+            let t1 = std::time::Instant::now();
+            let stats = make_stats(self.backend.filter_execution_target(), 0, 0, None);
+            let t3 = std::time::Instant::now();
+            return Ok((
+                Vec::new(),
+                build_nra_profile_breakdown(
+                    t1.saturating_duration_since(t0).as_nanos(),
+                    0,
+                    t3.saturating_duration_since(t1).as_nanos(),
+                    stats,
+                ),
+            ));
+        }
+        if total_formulas < self.min_batch_threshold {
+            let t1 = std::time::Instant::now();
+            return finish_fallback(t1, t1, CudaFallbackReason::BelowGpuThreshold);
+        }
+
+        let batch = match crate::nra_filter::marshal_nra_filter_batch(formulas, grid_cells) {
+            Ok(batch) => batch,
+            Err(MarshalError::Input(err)) => return Err(err),
+            Err(MarshalError::Fallback(reason)) => {
+                let t1 = std::time::Instant::now();
+                return finish_fallback(t1, t1, reason);
+            }
+        };
+        let t1 = std::time::Instant::now();
+        let (verdicts, timings) = match self.backend.launch_nra_filter_batch_timed(&batch) {
+            Ok(result) => result,
+            Err(reason) => {
+                let t2 = std::time::Instant::now();
+                return finish_fallback(t1, t2, reason);
+            }
+        };
+        let t2 = std::time::Instant::now();
+        if verdicts.len() != total_formulas {
+            return Err(CudaInputError::InvalidBackendOutput("NRA verdict count"));
+        }
+
+        let definite_true_count = verdicts
+            .iter()
+            .filter(|&&v| v == crv_core::nra_interval_filter::NraFilterVerdict::DefiniteTrue)
+            .count();
+        let definite_false_count = verdicts
+            .iter()
+            .filter(|&&v| v == crv_core::nra_interval_filter::NraFilterVerdict::DefiniteFalse)
+            .count();
+        let unknown_fallback_count = total_formulas - definite_true_count - definite_false_count;
+        let out = if unknown_fallback_count == total_formulas {
+            resolve_nra_exact_parallel(formulas)?
+        } else if unknown_fallback_count == 0 {
+            verdicts
+                .into_iter()
+                .map(|verdict| match verdict {
+                    crv_core::nra_interval_filter::NraFilterVerdict::DefiniteFalse => false,
+                    crv_core::nra_interval_filter::NraFilterVerdict::DefiniteTrue => true,
+                    crv_core::nra_interval_filter::NraFilterVerdict::Unknown => unreachable!(),
+                })
+                .collect()
+        } else {
+            let unknown_formulas: Vec<_> = formulas
+                .iter()
+                .zip(&verdicts)
+                .filter(|&(_, v)| {
+                    *v == crv_core::nra_interval_filter::NraFilterVerdict::Unknown
+                })
+                .map(|(phi, _)| phi.clone())
+                .collect();
+            let mut exact = resolve_nra_exact_parallel(&unknown_formulas)?.into_iter();
+            verdicts
+                .into_iter()
+                .map(|verdict| match verdict {
+                    crv_core::nra_interval_filter::NraFilterVerdict::DefiniteFalse => false,
+                    crv_core::nra_interval_filter::NraFilterVerdict::DefiniteTrue => true,
+                    crv_core::nra_interval_filter::NraFilterVerdict::Unknown => {
+                        exact.next().expect("one exact result per unknown")
+                    }
+                })
+                .collect()
+        };
+        let t3 = std::time::Instant::now();
+        let target = self.backend.filter_execution_target();
+        let phase_timings = timings.filter(|_| matches!(target, ExecutionTarget::CudaHardware));
+        let stats = make_stats(
+            target,
+            definite_true_count,
+            definite_false_count,
+            phase_timings,
+        );
+        Ok((
+            out,
+            build_nra_profile_breakdown(
+                t1.saturating_duration_since(t0).as_nanos(),
+                t2.saturating_duration_since(t1).as_nanos(),
+                t3.saturating_duration_since(t2).as_nanos(),
+                stats,
+            ),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod nra_filter_dispatcher_tests {
+    use super::*;
+    use crv_core::nra_interval_filter::NraFilterVerdict;
+    use crv_core::nra_rqc::{BoolNRA, UniPolyRat, nra_decide_1};
+    use crv_core::rqc::CmpOp;
+    use num_bigint::BigInt;
+    use num_rational::BigRational;
+
+    struct ConfigurableNraTestBackend {
+        target: ExecutionTarget,
+        hw_available: bool,
+        launch_error: Option<CudaFallbackReason>,
+        timings: Option<CudaPhaseTimings>,
+        delegate: CpuSimBackend,
+    }
+
+    impl GpuTemporalBackend for ConfigurableNraTestBackend {
+        fn backend_name(&self) -> &'static str {
+            "configurable-nra-test"
+        }
+        fn execution_target(&self) -> ExecutionTarget {
+            self.target
+        }
+        fn is_hardware_available(&self) -> bool {
+            self.hw_available
+        }
+        fn launch_segmented_since(
+            &self,
+            batch: &CsrTraceBatch,
+            interval: IntervalGpu,
+        ) -> Result<Vec<bool>, CudaFallbackReason> {
+            self.delegate.launch_segmented_since(batch, interval)
+        }
+        fn launch_segmented_until(
+            &self,
+            batch: &CsrTraceBatch,
+            interval: IntervalGpu,
+        ) -> Result<Vec<bool>, CudaFallbackReason> {
+            self.delegate.launch_segmented_until(batch, interval)
+        }
+        fn launch_helly_queries(
+            &self,
+            batch: &MarshaledHellyBatch,
+        ) -> Result<Vec<(bool, bool)>, CudaFallbackReason> {
+            self.delegate.launch_helly_queries(batch)
+        }
+    }
+
+    impl crate::nra_filter::GpuNraFilterBackend for ConfigurableNraTestBackend {
+        fn filter_backend_name(&self) -> &'static str {
+            "configurable-nra-test"
+        }
+        fn filter_execution_target(&self) -> ExecutionTarget {
+            self.target
+        }
+        fn is_nra_filter_hardware_available(&self) -> bool {
+            self.hw_available
+        }
+        fn launch_nra_filter_batch(
+            &self,
+            batch: &crate::nra_filter::MarshaledNraFilterBatch,
+        ) -> Result<Vec<NraFilterVerdict>, CudaFallbackReason> {
+            if let Some(reason) = self.launch_error {
+                return Err(reason);
+            }
+            self.delegate.launch_nra_filter_batch(batch)
+        }
+        fn launch_nra_filter_batch_timed(
+            &self,
+            batch: &crate::nra_filter::MarshaledNraFilterBatch,
+        ) -> Result<(Vec<NraFilterVerdict>, Option<CudaPhaseTimings>), CudaFallbackReason> {
+            if let Some(reason) = self.launch_error {
+                return Err(reason);
+            }
+            let verdicts = self.delegate.launch_nra_filter_batch(batch)?;
+            Ok((verdicts, self.timings))
+        }
+    }
+
+    fn atom(coeffs: &[i64], op: CmpOp) -> BoolNRA {
+        BoolNRA::Atom {
+            poly: UniPolyRat::from_coeffs(coeffs.iter().map(|&c| ExactRat::from_i64(c)).collect()),
+            op,
+        }
+    }
+
+    #[test]
+    fn dispatcher_nra_filter_batch_profiled_matches_exact_and_routes_fallbacks() {
+        let formulas = vec![
+            // x^2 + 1 >= 0 (always true)
+            atom(&[1, 0, 1], CmpOp::Ge),
+            // x^2 + 1 < 0 (always false)
+            atom(&[1, 0, 1], CmpOp::Lt),
+            // (x^2 - 2 = 0) & (x > 0) (irrational root, exercises Unknown -> exact fallback)
+            BoolNRA::Conj(
+                Box::new(atom(&[-2, 0, 1], CmpOp::Eq)),
+                Box::new(atom(&[0, 1], CmpOp::Gt)),
+            ),
+            // (x^2 - 1)^2 <= 0 (double root, Unknown -> exact fallback)
+            atom(&[1, 0, -2, 0, 1], CmpOp::Le),
+        ];
+        let expected: Vec<bool> = formulas
+            .iter()
+            .map(|f| nra_decide_1(f).unwrap())
+            .collect();
+
+        // 1. CpuSimBackend happy path + additivity
+        let sim = AdaptiveDispatcher::new(CpuSimBackend::default(), 1);
+        let (out, stats) = sim.eval_nra_filter_batch(&formulas, 64).unwrap();
+        assert_eq!(out, expected);
+        assert_eq!(stats.target, ExecutionTarget::CpuSim);
+        assert_eq!(stats.total_formulas, formulas.len());
+        assert_eq!(stats.grid_cells, 64);
+        assert!(stats.definite_true_count >= 1);
+        assert!(stats.definite_false_count >= 1);
+        assert_eq!(
+            stats.definite_true_count + stats.definite_false_count + stats.unknown_fallback_count,
+            formulas.len()
+        );
+        assert_eq!(stats.phase_timings, None);
+
+        let (out_p, breakdown) = sim.eval_nra_filter_batch_profiled(&formulas, 64).unwrap();
+        assert_eq!(out_p, expected);
+        assert_eq!(
+            breakdown.marshal_ns + breakdown.ffi_ns + breakdown.fallback_ns,
+            breakdown.total_ns
+        );
+
+        // 2. Empty input on available backend vs unavailable backend
+        let (empty_ok, empty_b) = sim.eval_nra_filter_batch_profiled(&[], 32).unwrap();
+        assert!(empty_ok.is_empty());
+        assert_eq!(empty_b.stats.target, ExecutionTarget::CpuSim);
+        assert_eq!(empty_b.stats.total_formulas, 0);
+        assert_eq!(empty_b.ffi_ns, 0);
+        assert_eq!(
+            empty_b.marshal_ns + empty_b.ffi_ns + empty_b.fallback_ns,
+            empty_b.total_ns
+        );
+
+        let unavail = AdaptiveDispatcher::new(
+            ConfigurableNraTestBackend {
+                target: ExecutionTarget::CudaHardware,
+                hw_available: false,
+                launch_error: None,
+                timings: None,
+                delegate: CpuSimBackend::default(),
+            },
+            1,
+        );
+        let (empty_unavail, empty_unavail_b) =
+            unavail.eval_nra_filter_batch_profiled(&[], 32).unwrap();
+        assert!(empty_unavail.is_empty());
+        assert_eq!(
+            empty_unavail_b.stats.target,
+            ExecutionTarget::CpuFallback(CudaFallbackReason::HardwareUnavailable)
+        );
+        assert_eq!(
+            empty_unavail_b.marshal_ns + empty_unavail_b.ffi_ns + empty_unavail_b.fallback_ns,
+            empty_unavail_b.total_ns
+        );
+
+        // 3. HardwareUnavailable, BelowGpuThreshold, DeviceRuntimeFailure, and ScaledValueOverflow fallbacks
+        let (u_out, u_b) = unavail.eval_nra_filter_batch_profiled(&formulas, 32).unwrap();
+        assert_eq!(u_out, expected);
+        assert_eq!(
+            u_b.stats.target,
+            ExecutionTarget::CpuFallback(CudaFallbackReason::HardwareUnavailable)
+        );
+        assert_eq!(u_b.stats.unknown_fallback_count, formulas.len());
+        assert_eq!(u_b.ffi_ns, 0);
+        assert_eq!(u_b.marshal_ns + u_b.ffi_ns + u_b.fallback_ns, u_b.total_ns);
+
+        let thresh = AdaptiveDispatcher::new(CpuSimBackend::default(), formulas.len() + 1);
+        let (t_out, t_b) = thresh.eval_nra_filter_batch_profiled(&formulas, 32).unwrap();
+        assert_eq!(t_out, expected);
+        assert_eq!(
+            t_b.stats.target,
+            ExecutionTarget::CpuFallback(CudaFallbackReason::BelowGpuThreshold)
+        );
+        assert_eq!(
+            t_b.marshal_ns + t_b.ffi_ns + t_b.fallback_ns,
+            t_b.total_ns
+        );
+
+        let dev_err = AdaptiveDispatcher::new(
+            ConfigurableNraTestBackend {
+                target: ExecutionTarget::CudaHardware,
+                hw_available: true,
+                launch_error: Some(CudaFallbackReason::DeviceRuntimeFailure),
+                timings: None,
+                delegate: CpuSimBackend::default(),
+            },
+            1,
+        );
+        let (d_out, d_b) = dev_err
+            .eval_nra_filter_batch_profiled(&formulas, 32)
+            .unwrap();
+        assert_eq!(d_out, expected);
+        assert_eq!(
+            d_b.stats.target,
+            ExecutionTarget::CpuFallback(CudaFallbackReason::DeviceRuntimeFailure)
+        );
+        assert_eq!(d_b.stats.phase_timings, None);
+        assert_eq!(d_b.marshal_ns + d_b.ffi_ns + d_b.fallback_ns, d_b.total_ns);
+
+        let big_pow = BigInt::from(1) << 1100usize;
+        let huge_q = ExactRat::from_big_rational(BigRational::new(big_pow, BigInt::from(1)));
+        let overflow_formula = BoolNRA::Atom {
+            poly: UniPolyRat::from_coeffs(vec![huge_q, ExactRat::one()]),
+            op: CmpOp::Eq,
+        };
+        let (ov_out, ov_b) = sim
+            .eval_nra_filter_batch_profiled(&[overflow_formula], 16)
+            .unwrap();
+        assert_eq!(ov_out, vec![true]);
+        assert_eq!(
+            ov_b.stats.target,
+            ExecutionTarget::CpuFallback(CudaFallbackReason::ScaledValueOverflow)
+        );
+        assert_eq!(
+            ov_b.marshal_ns + ov_b.ffi_ns + ov_b.fallback_ns,
+            ov_b.total_ns
+        );
+
+        // 4. CudaHardware timing preservation vs invalid input errors
+        let hw_timings = CudaPhaseTimings {
+            h2d_ms: 0.125,
+            kernel_ms: 0.25,
+            d2h_ms: 0.0625,
+        };
+        let hw = AdaptiveDispatcher::new(
+            ConfigurableNraTestBackend {
+                target: ExecutionTarget::CudaHardware,
+                hw_available: true,
+                launch_error: None,
+                timings: Some(hw_timings),
+                delegate: CpuSimBackend::default(),
+            },
+            1,
+        );
+        let (hw_out, hw_b) = hw.eval_nra_filter_batch_profiled(&formulas, 64).unwrap();
+        assert_eq!(hw_out, expected);
+        assert_eq!(hw_b.stats.target, ExecutionTarget::CudaHardware);
+        assert_eq!(hw_b.stats.phase_timings, Some(hw_timings));
+        assert_eq!(
+            hw_b.marshal_ns + hw_b.ffi_ns + hw_b.fallback_ns,
+            hw_b.total_ns
+        );
+
+        assert!(matches!(
+            sim.eval_nra_filter_batch_profiled(&formulas, 0),
+            Err(CudaInputError::InvalidCsrLayout(_))
+        ));
+        let malformed = BoolNRA::Atom {
+            poly: UniPolyRat::from_coeffs(vec![ExactRat::Small { num: 1, den: 0 }]),
+            op: CmpOp::Eq,
+        };
+        assert!(matches!(
+            sim.eval_nra_filter_batch_profiled(&[malformed], 16),
+            Err(CudaInputError::MalformedRational(_))
+        ));
+    }
+}

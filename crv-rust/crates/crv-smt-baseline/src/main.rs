@@ -14,6 +14,9 @@ use crv_smt_baseline::gpu_cpu_eval::{
     CsrCpuConfig, Suite2GpuConfig, Suite2GpuMode, run_bench_csr_cpu, run_bench_suite2_gpu,
 };
 use crv_smt_baseline::metrics::{MetricsRecorder, MonitorMetrics};
+use crv_smt_baseline::nra_eval::{
+    BenchNraConfig, BenchQeCompareConfig, run_bench_nra, run_bench_qe_compare, run_nra_parity,
+};
 use crv_smt_baseline::paper_eval::{
     Rq2Config, Rq3Config, Rq4Config, run_bench_rq2_with_bin, run_bench_rq3_with_bin,
     run_bench_rq4_with_bin, run_rq2_mem_cell, run_rq3_mem_cell, run_rq4_rss_cell,
@@ -778,6 +781,153 @@ fn cmd_bench_csr_cpu(args: &[String]) -> Result<(), String> {
     run_bench_csr_cpu(&cfg, &out_dir)
 }
 
+fn parse_f64_list(raw: &str) -> Result<Vec<f64>, String> {
+    raw.split(',')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().parse::<f64>().map_err(|e| format!("invalid f64 `{s}`: {e}")))
+        .collect()
+}
+
+fn cmd_nra_parity(args: &[String]) -> Result<(), String> {
+    let mut manifest_path = PathBuf::from("../benchmarks/policies/suite3_nra/manifest.json");
+    if !manifest_path.exists() {
+        manifest_path = PathBuf::from("benchmarks/policies/suite3_nra/manifest.json");
+    }
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--manifest" => {
+                i += 1;
+                manifest_path = PathBuf::from(args.get(i).ok_or("--manifest requires a path")?);
+            }
+            other => return Err(format!("unknown nra-parity flag `{other}`")),
+        }
+        i += 1;
+    }
+    let (t_cases, t_pts, b_cases, b_forms, parity_mismatch) = run_nra_parity(&manifest_path)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "temporal_cases": t_cases,
+            "temporal_points": t_pts,
+            "batch_cases": b_cases,
+            "batch_formulas": b_forms,
+            "parity_mismatch": parity_mismatch,
+        }))
+        .map_err(|e| e.to_string())?
+    );
+    if parity_mismatch > 0 {
+        return Err(format!("nra-parity failed with {parity_mismatch} mismatches"));
+    }
+    Ok(())
+}
+
+fn cmd_bench_nra(args: &[String]) -> Result<(), String> {
+    let mut cfg = BenchNraConfig {
+        windows: vec![5, 10, 20],
+        events: 40,
+        threads: 16,
+        batches: vec![64, 512, 4096],
+        fallback_rates: vec![0.0, 0.05, 0.20],
+        cuda_hw: false,
+        timeout_ms: 500,
+    };
+    let mut out_dir = PathBuf::from("../benchmarks/results/paper_pilot");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--windows" => {
+                i += 1;
+                cfg.windows = parse_usize_list(args.get(i).ok_or("--windows requires list")?)?;
+            }
+            "--events" => {
+                i += 1;
+                cfg.events = args.get(i).ok_or("--events requires value")?.parse().map_err(|e| format!("invalid --events: {e}"))?;
+            }
+            "--threads" => {
+                i += 1;
+                cfg.threads = args.get(i).ok_or("--threads requires value")?.parse().map_err(|e| format!("invalid --threads: {e}"))?;
+            }
+            "--batches" => {
+                i += 1;
+                cfg.batches = parse_usize_list(args.get(i).ok_or("--batches requires list")?)?;
+            }
+            "--fallback-rates" => {
+                i += 1;
+                cfg.fallback_rates = parse_f64_list(args.get(i).ok_or("--fallback-rates requires list")?)?;
+            }
+            "--cuda-mode" => {
+                i += 1;
+                let m = args.get(i).ok_or("--cuda-mode requires sim|hw")?;
+                cfg.cuda_hw = match m.as_str() {
+                    "sim" => false,
+                    "hw" => true,
+                    _ => return Err(format!("invalid --cuda-mode `{m}`")),
+                };
+            }
+            "--timeout-ms" => {
+                i += 1;
+                cfg.timeout_ms = args.get(i).ok_or("--timeout-ms requires value")?.parse().map_err(|e| format!("invalid --timeout-ms: {e}"))?;
+            }
+            "--out-dir" => {
+                i += 1;
+                out_dir = PathBuf::from(args.get(i).ok_or("--out-dir requires path")?);
+            }
+            other => return Err(format!("unknown bench-nra flag `{other}`")),
+        }
+        i += 1;
+    }
+    run_bench_nra(&cfg, &out_dir)
+}
+
+fn cmd_bench_qe_compare(args: &[String]) -> Result<(), String> {
+    let mut cfg = BenchQeCompareConfig {
+        threads: 16,
+        tenants: 64,
+        events_per_tenant: 20,
+        windows: vec![10, 50, 100],
+        cuda_hw: false,
+    };
+    let mut out_dir = PathBuf::from("../benchmarks/results/paper_pilot");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--threads" => {
+                i += 1;
+                cfg.threads = args.get(i).ok_or("--threads requires value")?.parse().map_err(|e| format!("invalid --threads: {e}"))?;
+            }
+            "--tenants" => {
+                i += 1;
+                cfg.tenants = args.get(i).ok_or("--tenants requires value")?.parse().map_err(|e| format!("invalid --tenants: {e}"))?;
+            }
+            "--events-per-tenant" => {
+                i += 1;
+                cfg.events_per_tenant = args.get(i).ok_or("--events-per-tenant requires value")?.parse().map_err(|e| format!("invalid --events-per-tenant: {e}"))?;
+            }
+            "--windows" => {
+                i += 1;
+                cfg.windows = parse_usize_list(args.get(i).ok_or("--windows requires list")?)?;
+            }
+            "--cuda-mode" => {
+                i += 1;
+                let m = args.get(i).ok_or("--cuda-mode requires sim|hw")?;
+                cfg.cuda_hw = match m.as_str() {
+                    "sim" => false,
+                    "hw" => true,
+                    _ => return Err(format!("invalid --cuda-mode `{m}`")),
+                };
+            }
+            "--out-dir" => {
+                i += 1;
+                out_dir = PathBuf::from(args.get(i).ok_or("--out-dir requires path")?);
+            }
+            other => return Err(format!("unknown bench-qe-compare flag `{other}`")),
+        }
+        i += 1;
+    }
+    run_bench_qe_compare(&cfg, &out_dir)
+}
+
 fn print_usage() {
     println!(
         "usage: crv-smt-baseline <subcommand> [args]\n\
@@ -796,7 +946,10 @@ fn print_usage() {
          \x20 bench-rq4 [--events <n>] [--rss-events <n>] [--rss-checkpoints <k>] [--out-dir <dir>]\n\
          \x20 rq4-rss-cell --variant <window_buffer_evict|no_evict_baseline> --rss-events <n> --rss-checkpoints <k>\n\
          \x20 bench-suite2-gpu [--mode cpu|cuda-hw] [--threads <t>] [--configs <N:K:W,...>] [--out-dir <dir>]\n\
-         \x20 bench-csr-cpu [--threads <t>] [--configs <N:K,...>] [--out-dir <dir>]"
+         \x20 bench-csr-cpu [--threads <t>] [--configs <N:K,...>] [--out-dir <dir>]\n\
+         \x20 nra-parity [--manifest <path>]\n\
+         \x20 bench-nra [--windows <list>] [--events <n>] [--batches <list>] [--fallback-rates <list>] [--threads <t>] [--timeout-ms <ms>] [--cuda-mode sim|hw] [--out-dir <dir>]\n\
+         \x20 bench-qe-compare [--threads <t>] [--tenants <n>] [--events-per-tenant <n>] [--windows <list>] [--cuda-mode sim|hw] [--out-dir <dir>]"
     );
 }
 
@@ -824,6 +977,9 @@ fn main() {
         Some("rq4-rss-cell") => cmd_rq4_rss_cell(&args[1..]),
         Some("bench-suite2-gpu") => cmd_bench_suite2_gpu(&args[1..]),
         Some("bench-csr-cpu") => cmd_bench_csr_cpu(&args[1..]),
+        Some("nra-parity") => cmd_nra_parity(&args[1..]),
+        Some("bench-nra") => cmd_bench_nra(&args[1..]),
+        Some("bench-qe-compare") => cmd_bench_qe_compare(&args[1..]),
         _ => {
             print_usage();
             Err("expected valid subcommand".to_string())

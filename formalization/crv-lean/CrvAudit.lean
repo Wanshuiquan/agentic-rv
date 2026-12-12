@@ -122,6 +122,47 @@ section HeadlineChecks
 #check @CRV.compileNRA_sound_rational
 #check @CRV.nra_compile_example
 
+-- Block 3 Philly Active-Domain LRA RQC (CrvBlock3.RqcLRA)
+#check @CRV.eval_extractLinearTarget_iff
+#check @CRV.separateLraDBWith_sound
+#check @CRV.eval_substLraVirtualPt_negInf
+#check @CRV.eval_substLraVirtualPt_exact
+#check @CRV.eval_substLraVirtualPt_after
+#check @CRV.elimOneExR_philly_noExR
+#check @CRV.elimOneExR_philly_sound
+#check @CRV.rqcCollapseLraPhilly_noExR
+#check @CRV.rqcCollapseLraPhilly_sound
+#check @CRV.compileLraPhillyRqc_sound
+#check @CRV.compileLraPhillyCTRA_sound
+
+-- Block 5 Philly Active-Domain LIA RQC (CrvBlock5.RqcLIA)
+#check @CRV.separateIntDBWith_sound
+#check @CRV.eval_scaleIntFormula_iff
+#check @CRV.period_multiple_invariant_IntFormula
+#check @CRV.elimOneExZ_philly_noExZ
+#check @CRV.elimOneExZ_philly_sound
+#check @CRV.rqcCollapseLiaPhilly_noExZ
+#check @CRV.rqcCollapseLiaPhilly_sound
+#check @CRV.rqcCollapseLiaPhillyWith_sound_timesInAdom
+#check @CRV.compileLiaPhillyRqc_noProject
+#check @CRV.compileLiaPhillyRqc_sound
+#check @CRV.liaEventTimesInSnapshot_window
+#check @CRV.compileLiaPhillyRqcWith_noProject
+#check @CRV.compileLiaPhillyRqcWith_sound
+
+-- Block 6 Certified Interval Filtering & Cauchy Tail Closure (CrvBlock6.CertifiedIntervalFilter)
+#check @CRV.evalPolyInterval_sound
+#check @CRV.evalBoolNRA3_true_sound
+#check @CRV.evalBoolNRA3_false_sound
+#check @CRV.tail_sign_pos_sound
+#check @CRV.tail_sign_neg_sound
+#check @CRV.filter_definiteTrue_sound
+#check @CRV.filter_definiteFalse_sound
+#check @CRV.filterThenDecide_sound
+#check @CRV.filterThenDecide_eq_nraDecide1
+#check @CRV.filterBatchThenFallback_sound
+#check @CRV.filterBatchWithGridThenFallback_sound
+
 end HeadlineChecks
 
 open Lean Elab Command in

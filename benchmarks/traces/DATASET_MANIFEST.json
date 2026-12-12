@@ -1,8 +1,8 @@
 {
   "manifest_version": "1.0.0",
   "seed": 42,
-  "total_files": 57,
-  "total_bytes": 48071677,
+  "total_files": 71,
+  "total_bytes": 50340792,
   "datasets": [
     {
       "id": "micro/empty_core",
@@ -473,6 +473,102 @@
       "generator_cmd": "static-suite2-fixture"
     },
     {
+      "id": "suite3_nra/q_energy_ok",
+      "suite": "suite3_nra",
+      "policy_file": "benchmarks/policies/suite3_nra/q_energy.json",
+      "trace_file": "benchmarks/traces/suite3_nra/q_energy_ok.jsonl",
+      "format": "core-nra-jsonl",
+      "num_events": 3,
+      "seed": null,
+      "bytes": 126,
+      "sha256": "f506e31985d048a03da8ea9f9c603f1ba442a53fb5e3f62c82863c2b9feb8a61",
+      "generator_cmd": "static-suite3-nra-fixture"
+    },
+    {
+      "id": "suite3_nra/q_energy_violation",
+      "suite": "suite3_nra",
+      "policy_file": "benchmarks/policies/suite3_nra/q_energy.json",
+      "trace_file": "benchmarks/traces/suite3_nra/q_energy_violation.jsonl",
+      "format": "core-nra-jsonl",
+      "num_events": 3,
+      "seed": null,
+      "bytes": 127,
+      "sha256": "100e5e90d3086351ce0b074b70cf18d306127e16ec1e5925767819ec80cc18c5",
+      "generator_cmd": "static-suite3-nra-fixture"
+    },
+    {
+      "id": "suite3_nra/q_circle_ok",
+      "suite": "suite3_nra",
+      "policy_file": "benchmarks/policies/suite3_nra/q_circle.json",
+      "trace_file": "benchmarks/traces/suite3_nra/q_circle_ok.jsonl",
+      "format": "core-nra-jsonl",
+      "num_events": 3,
+      "seed": null,
+      "bytes": 126,
+      "sha256": "42ad5791142fa9d1ebd360f9e70e8df5d2eda43d61fd3764da4135bf2d62e828",
+      "generator_cmd": "static-suite3-nra-fixture"
+    },
+    {
+      "id": "suite3_nra/q_circle_violation",
+      "suite": "suite3_nra",
+      "policy_file": "benchmarks/policies/suite3_nra/q_circle.json",
+      "trace_file": "benchmarks/traces/suite3_nra/q_circle_violation.jsonl",
+      "format": "core-nra-jsonl",
+      "num_events": 3,
+      "seed": null,
+      "bytes": 127,
+      "sha256": "2898db4a073e22d9859227b1af54d6652ba9638c0ac710b81c22b5203c523a13",
+      "generator_cmd": "static-suite3-nra-fixture"
+    },
+    {
+      "id": "suite3_nra/q_amm_ok",
+      "suite": "suite3_nra",
+      "policy_file": "benchmarks/policies/suite3_nra/q_amm.json",
+      "trace_file": "benchmarks/traces/suite3_nra/q_amm_ok.jsonl",
+      "format": "core-nra-jsonl",
+      "num_events": 2,
+      "seed": null,
+      "bytes": 94,
+      "sha256": "2d22d31dc0401e7d8e49408ab8c62e653bd3a8db5731142871288ff05675d516",
+      "generator_cmd": "static-suite3-nra-fixture"
+    },
+    {
+      "id": "suite3_nra/q_amm_violation",
+      "suite": "suite3_nra",
+      "policy_file": "benchmarks/policies/suite3_nra/q_amm.json",
+      "trace_file": "benchmarks/traces/suite3_nra/q_amm_violation.jsonl",
+      "format": "core-nra-jsonl",
+      "num_events": 3,
+      "seed": null,
+      "bytes": 142,
+      "sha256": "75db111b3d2ba56017a001bab0fbbe248a89c82ac87ccab3ed223e8b68049354",
+      "generator_cmd": "static-suite3-nra-fixture"
+    },
+    {
+      "id": "suite3_nra/q_collinear_ok",
+      "suite": "suite3_nra",
+      "policy_file": "benchmarks/policies/suite3_nra/q_collinear.json",
+      "trace_file": "benchmarks/traces/suite3_nra/q_collinear_ok.jsonl",
+      "format": "core-nra-jsonl",
+      "num_events": 3,
+      "seed": null,
+      "bytes": 123,
+      "sha256": "88832640312028e8e05fb43801006ac5f3911f3130d642fb56d1ae5411845b68",
+      "generator_cmd": "static-suite3-nra-fixture"
+    },
+    {
+      "id": "suite3_nra/q_collinear_violation",
+      "suite": "suite3_nra",
+      "policy_file": "benchmarks/policies/suite3_nra/q_collinear.json",
+      "trace_file": "benchmarks/traces/suite3_nra/q_collinear_violation.jsonl",
+      "format": "core-nra-jsonl",
+      "num_events": 4,
+      "seed": null,
+      "bytes": 165,
+      "sha256": "e661f6b6937c2b83219aaa0325378acc7df6a356125e44e843a6a00d37f1b839",
+      "generator_cmd": "static-suite3-nra-fixture"
+    },
+    {
       "id": "P1.1-10k",
       "suite": "suite1",
       "policy_file": "benchmarks/policies/p1_1_pinned_tool_ordering.json",
@@ -686,6 +782,78 @@
       "seed": 42,
       "bytes": 652500,
       "sha256": "a50ed9bc73a45394397ba5cf05c1e00569fb8591180b649b1f6a041cd5c379ef",
+      "generator_cmd": "python3 -sB benchmarks/prepare_datasets.py --seed 42"
+    },
+    {
+      "id": "Q-ENERGY-10k",
+      "suite": "suite3_nra_scale",
+      "policy_file": "benchmarks/policies/suite3_nra/q_energy.json",
+      "trace_file": "benchmarks/traces/suite3_nra_scale/q_energy_10k.jsonl",
+      "format": "core-nra-jsonl",
+      "num_events": 10000,
+      "seed": 42,
+      "bytes": 398890,
+      "sha256": "1062b1b78ab05c740029f93550f39b9eda10139f7832d89ca0ddbda97dbc1719",
+      "generator_cmd": "python3 -sB benchmarks/prepare_datasets.py --seed 42"
+    },
+    {
+      "id": "Q-CIRCLE-10k",
+      "suite": "suite3_nra_scale",
+      "policy_file": "benchmarks/policies/suite3_nra/q_circle.json",
+      "trace_file": "benchmarks/traces/suite3_nra_scale/q_circle_10k.jsonl",
+      "format": "core-nra-jsonl",
+      "num_events": 10000,
+      "seed": 42,
+      "bytes": 398890,
+      "sha256": "ff43aa4e5566ef4d700367d91b837a205605c7c029ab2ae328815bf9f4b1a1e7",
+      "generator_cmd": "python3 -sB benchmarks/prepare_datasets.py --seed 42"
+    },
+    {
+      "id": "Q-AMM-10k",
+      "suite": "suite3_nra_scale",
+      "policy_file": "benchmarks/policies/suite3_nra/q_amm.json",
+      "trace_file": "benchmarks/traces/suite3_nra_scale/q_amm_10k.jsonl",
+      "format": "core-nra-jsonl",
+      "num_events": 10000,
+      "seed": 42,
+      "bytes": 437502,
+      "sha256": "786e3652c62478824ca1d115d7b2fb129df4772949b84ae26caa51b6bf193ddf",
+      "generator_cmd": "python3 -sB benchmarks/prepare_datasets.py --seed 42"
+    },
+    {
+      "id": "Q-COLLINEAR-2k",
+      "suite": "suite3_nra_scale",
+      "policy_file": "benchmarks/policies/suite3_nra/q_collinear.json",
+      "trace_file": "benchmarks/traces/suite3_nra_scale/q_collinear_2k.jsonl",
+      "format": "core-nra-jsonl",
+      "num_events": 2000,
+      "seed": 42,
+      "bytes": 77290,
+      "sha256": "b693cf0b0fe1a40172f5ad652285724209ec1d7a0fedc084d27d5604e6f3352c",
+      "generator_cmd": "python3 -sB benchmarks/prepare_datasets.py --seed 42"
+    },
+    {
+      "id": "Q-BARRIER-BATCH-4k",
+      "suite": "suite3_nra_scale",
+      "policy_file": "benchmarks/policies/suite3_nra/q_barrier_batch.json",
+      "trace_file": "benchmarks/traces/suite3_nra_scale/q_barrier_batch_4k.json",
+      "format": "nra-filter-batch-json",
+      "num_events": 4096,
+      "seed": 42,
+      "bytes": 191095,
+      "sha256": "d4a0b474f98ca64297d01f38df2f2d35b68cdb870f33178489c5a9e871e6ff1f",
+      "generator_cmd": "python3 -sB benchmarks/prepare_datasets.py --seed 42"
+    },
+    {
+      "id": "Q-BARRIER-BATCH-16k",
+      "suite": "suite3_nra_scale",
+      "policy_file": "benchmarks/policies/suite3_nra/q_barrier_batch.json",
+      "trace_file": "benchmarks/traces/suite3_nra_scale/q_barrier_batch_16k.json",
+      "format": "nra-filter-batch-json",
+      "num_events": 16384,
+      "seed": 42,
+      "bytes": 764418,
+      "sha256": "120b7b7ed9d8e20946e0a282257c920ee8f8d85fcbeb004c5e1c72138bba834a",
       "generator_cmd": "python3 -sB benchmarks/prepare_datasets.py --seed 42"
     }
   ]

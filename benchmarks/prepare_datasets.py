@@ -41,6 +41,8 @@ def count_events(path: Path) -> int:
     data = json_loads_unique(path.read_text(encoding="utf-8"))
     if isinstance(data, dict) and isinstance(data.get("events"), list):
         return len(data["events"])
+    if isinstance(data, dict) and isinstance(data.get("formulas"), list):
+        return len(data["formulas"])
     if isinstance(data, list):
         return len(data)
     return 1
@@ -253,6 +255,89 @@ def gen_extreme_i128_event(i: int, _rng: random.Random) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Suite III NRA Scale (matches benchmarks/policies/suite3_nra/ verbatim)
+# ---------------------------------------------------------------------------
+
+def gen_q_energy_event(i: int, rng: random.Random) -> str:
+    if i % 35 == 34:
+        vx, vy = 8, 7
+    else:
+        vx = rng.randint(1, 7)
+        vy = rng.randint(1, 7)
+    return json.dumps({"ts": i, "relations": {"Vel": [[vx, vy]]}}, separators=(",", ":"))
+
+
+def gen_q_circle_event(i: int, rng: random.Random) -> str:
+    if i % 30 == 29:
+        x, y = 4, 0
+    else:
+        x, y = rng.choice([(3, 0), (2, 2), (3, 1), (1, 3)])
+    return json.dumps({"ts": i, "relations": {"Pos": [[x, y]]}}, separators=(",", ":"))
+
+
+def gen_q_amm_event(i: int, rng: random.Random) -> str:
+    if i % 40 == 39:
+        x, y, k = 10, 2, 20
+    else:
+        x = rng.choice([2, 4, 5])
+        y = rng.choice([4, 5])
+        k = x * y
+    return json.dumps({"ts": i, "relations": {"Pool": [[x, y, k]]}}, separators=(",", ":"))
+
+
+def gen_q_collinear_event(i: int, rng: random.Random) -> str:
+    x = (i % 5) + 1
+    if i % 25 == 24:
+        y = 2 * x + 5
+    else:
+        y = 2 * x + 1 + rng.choice([0, 0, 0, 0])
+    return json.dumps({"ts": i, "relations": {"Pt": [[x, y]]}}, separators=(",", ":"))
+
+
+def build_nra_batch_obj(n: int, seed: int) -> Dict[str, Any]:
+    rng = random.Random(seed + n)
+    formulas: List[Dict[str, Any]] = []
+    for i in range(n):
+        bucket = i % 20
+        if bucket == 19:
+            # 5% Sturm-fallback tangency trap: (x^2 - k)^2 <= 0
+            k = rng.choice([2, 3, 5, 7])
+            formulas.append({"kind": "atom", "poly": [k * k, 0, -2 * k, 0, 1], "op": "le"})
+        elif bucket % 4 == 0:
+            # Cauchy-tail true: -x^4 + a x^2 - b < 0
+            a = rng.randint(2, 6)
+            b = rng.randint(1, 3)
+            formulas.append({"kind": "atom", "poly": [-b, 0, a, 0, -1], "op": "lt"})
+        elif bucket % 4 == 1:
+            # Strictly positive SOS false: x^4 + a x^2 + b <= 0
+            a = rng.randint(1, 5)
+            b = rng.randint(1, 5)
+            formulas.append({"kind": "atom", "poly": [b, 0, a, 0, 1], "op": "le"})
+        elif bucket % 4 == 2:
+            # Double-well grid-true: x^4 - (a+1)x^2 + a < 0
+            a = rng.randint(2, 5)
+            formulas.append({"kind": "atom", "poly": [a, 0, -(a + 1), 0, 1], "op": "lt"})
+        else:
+            # Sextic SOS false: x^6 + a x^4 + b x^2 + c <= 0
+            a = rng.randint(1, 3)
+            b = rng.randint(1, 4)
+            c = rng.randint(1, 4)
+            formulas.append({"kind": "atom", "poly": [c, 0, b, 0, a, 0, 1], "op": "le"})
+    return {"grid_cells": 64, "formulas": formulas}
+
+
+def write_nra_batch_json(path: Path, n: int, seed: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    obj = build_nra_batch_obj(n, seed)
+    path.write_text(json.dumps(obj, separators=(",", ":")) + "\n", encoding="utf-8")
+
+
+def sha256_generated_nra_batch(n: int, seed: int) -> Tuple[str, int]:
+    raw = (json.dumps(build_nra_batch_obj(n, seed), separators=(",", ":")) + "\n").encode("utf-8")
+    return hashlib.sha256(raw).hexdigest(), len(raw)
+
+
+# ---------------------------------------------------------------------------
 # Authoritative Static Dataset & Policy Specs (total 57 datasets)
 # ---------------------------------------------------------------------------
 
@@ -337,6 +422,27 @@ SCALE_SPECS: List[Tuple[str, str, str, str, int, Callable[[int, random.Random], 
     # RQ4
     ("P2.3-MIXED-50k", "rq4", "benchmarks/policies/p2_3_near_overflow_window.json", "benchmarks/traces/rq4/p2_3_mixed_primes_50k.jsonl", 50_000, gen_mixed_primes_event),
     ("P2.3-EXTREME-10k", "rq4", "benchmarks/policies/p2_3_near_overflow_window.json", "benchmarks/traces/rq4/p2_3_extreme_i128_10k.jsonl", 10_000, gen_extreme_i128_event),
+    # Suite III NRA Scale
+    ("Q-ENERGY-10k", "suite3_nra_scale", "benchmarks/policies/suite3_nra/q_energy.json", "benchmarks/traces/suite3_nra_scale/q_energy_10k.jsonl", 10_000, gen_q_energy_event),
+    ("Q-CIRCLE-10k", "suite3_nra_scale", "benchmarks/policies/suite3_nra/q_circle.json", "benchmarks/traces/suite3_nra_scale/q_circle_10k.jsonl", 10_000, gen_q_circle_event),
+    ("Q-AMM-10k", "suite3_nra_scale", "benchmarks/policies/suite3_nra/q_amm.json", "benchmarks/traces/suite3_nra_scale/q_amm_10k.jsonl", 10_000, gen_q_amm_event),
+    ("Q-COLLINEAR-2k", "suite3_nra_scale", "benchmarks/policies/suite3_nra/q_collinear.json", "benchmarks/traces/suite3_nra_scale/q_collinear_2k.jsonl", 2_000, gen_q_collinear_event),
+]
+
+AUTHORITATIVE_SUITE3_NRA_SPECS: Tuple[Tuple[str, str, str, str, str, int, Optional[int]], ...] = (
+    ("suite3_nra/q_energy_ok", "suite3_nra", "benchmarks/policies/suite3_nra/q_energy.json", "benchmarks/traces/suite3_nra/q_energy_ok.jsonl", "core-nra-jsonl", 3, None),
+    ("suite3_nra/q_energy_violation", "suite3_nra", "benchmarks/policies/suite3_nra/q_energy.json", "benchmarks/traces/suite3_nra/q_energy_violation.jsonl", "core-nra-jsonl", 3, None),
+    ("suite3_nra/q_circle_ok", "suite3_nra", "benchmarks/policies/suite3_nra/q_circle.json", "benchmarks/traces/suite3_nra/q_circle_ok.jsonl", "core-nra-jsonl", 3, None),
+    ("suite3_nra/q_circle_violation", "suite3_nra", "benchmarks/policies/suite3_nra/q_circle.json", "benchmarks/traces/suite3_nra/q_circle_violation.jsonl", "core-nra-jsonl", 3, None),
+    ("suite3_nra/q_amm_ok", "suite3_nra", "benchmarks/policies/suite3_nra/q_amm.json", "benchmarks/traces/suite3_nra/q_amm_ok.jsonl", "core-nra-jsonl", 2, None),
+    ("suite3_nra/q_amm_violation", "suite3_nra", "benchmarks/policies/suite3_nra/q_amm.json", "benchmarks/traces/suite3_nra/q_amm_violation.jsonl", "core-nra-jsonl", 3, None),
+    ("suite3_nra/q_collinear_ok", "suite3_nra", "benchmarks/policies/suite3_nra/q_collinear.json", "benchmarks/traces/suite3_nra/q_collinear_ok.jsonl", "core-nra-jsonl", 3, None),
+    ("suite3_nra/q_collinear_violation", "suite3_nra", "benchmarks/policies/suite3_nra/q_collinear.json", "benchmarks/traces/suite3_nra/q_collinear_violation.jsonl", "core-nra-jsonl", 4, None),
+)
+
+NRA_BATCH_SCALE_SPECS: List[Tuple[str, str, str, str, int]] = [
+    ("Q-BARRIER-BATCH-4k", "suite3_nra_scale", "benchmarks/policies/suite3_nra/q_barrier_batch.json", "benchmarks/traces/suite3_nra_scale/q_barrier_batch_4k.json", 4_096),
+    ("Q-BARRIER-BATCH-16k", "suite3_nra_scale", "benchmarks/policies/suite3_nra/q_barrier_batch.json", "benchmarks/traces/suite3_nra_scale/q_barrier_batch_16k.json", 16_384),
 ]
 
 
@@ -345,6 +451,10 @@ def infer_format(suite: str, path: Path) -> str:
         return "dogwood-jsonl"
     if "q_split" in path.name:
         return "core-lia-jsonl"
+    if suite in ("suite3_nra", "suite3_nra_scale"):
+        if path.suffix == ".json":
+            return "nra-filter-batch-json"
+        return "core-nra-jsonl"
     if path.suffix == ".json":
         return "core-lra-json"
     if suite == "micro" and path.name.startswith("p1_"):
@@ -395,8 +505,40 @@ def build_manifest(repo_root: Path, seed: int) -> Dict[str, Any]:
             "generator_cmd": "static-suite2-fixture",
         })
 
-    # 3. Materialized scale datasets
+    # 3. Existing suite3_nra/ micro traces
+    for did, suite, pol_file, tr_file, exp_fmt, exp_n, exp_seed in AUTHORITATIVE_SUITE3_NRA_SPECS:
+        p = repo_root / tr_file
+        entries.append({
+            "id": did,
+            "suite": suite,
+            "policy_file": pol_file,
+            "trace_file": tr_file,
+            "format": exp_fmt,
+            "num_events": exp_n,
+            "seed": exp_seed,
+            "bytes": p.stat().st_size,
+            "sha256": sha256_file(p),
+            "generator_cmd": "static-suite3-nra-fixture",
+        })
+
+    # 4. Materialized scale datasets
     for did, suite, pol_file, tr_file, n, _ in SCALE_SPECS:
+        p = repo_root / tr_file
+        entries.append({
+            "id": did,
+            "suite": suite,
+            "policy_file": pol_file,
+            "trace_file": tr_file,
+            "format": infer_format(suite, p),
+            "num_events": n,
+            "seed": seed,
+            "bytes": p.stat().st_size,
+            "sha256": sha256_file(p),
+            "generator_cmd": gen_cmd,
+        })
+
+    # 5. Materialized Suite III NRA batch JSONs
+    for did, suite, pol_file, tr_file, n in NRA_BATCH_SCALE_SPECS:
         p = repo_root / tr_file
         entries.append({
             "id": did,
@@ -567,7 +709,7 @@ def verify_manifest(repo_root: Path) -> int:
         )
         errors += 1
 
-    # Authoritative static per-ID contract locking exact total 57 datasets.
+    # Authoritative static per-ID contract locking exact total 71 datasets.
     expected_by_id: Dict[
         str,
         Tuple[str, str, str, str, int, Optional[int], Optional[Callable[[int, random.Random], str]]],
@@ -575,6 +717,8 @@ def verify_manifest(repo_root: Path) -> int:
     for did, suite, pol_file, tr_file, exp_fmt, exp_n, exp_seed in AUTHORITATIVE_MICRO_SPECS:
         expected_by_id[did] = (suite, pol_file, tr_file, exp_fmt, exp_n, exp_seed, None)
     for did, suite, pol_file, tr_file, exp_fmt, exp_n, exp_seed in AUTHORITATIVE_SUITE2_SPECS:
+        expected_by_id[did] = (suite, pol_file, tr_file, exp_fmt, exp_n, exp_seed, None)
+    for did, suite, pol_file, tr_file, exp_fmt, exp_n, exp_seed in AUTHORITATIVE_SUITE3_NRA_SPECS:
         expected_by_id[did] = (suite, pol_file, tr_file, exp_fmt, exp_n, exp_seed, None)
     for did, suite, pol_file, tr_file, n, gen_fn in SCALE_SPECS:
         p = repo_root / tr_file
@@ -587,9 +731,20 @@ def verify_manifest(repo_root: Path) -> int:
             manifest_seed if type(manifest_seed) is int else None,
             gen_fn,
         )
+    for did, suite, pol_file, tr_file, n in NRA_BATCH_SCALE_SPECS:
+        p = repo_root / tr_file
+        expected_by_id[did] = (
+            suite,
+            pol_file,
+            tr_file,
+            infer_format(suite, p),
+            n,
+            manifest_seed if type(manifest_seed) is int else None,
+            None,
+        )
 
-    if len(expected_by_id) != 57:
-        print(f"FAIL [internal]: expected 57 authoritative datasets, got {len(expected_by_id)}", file=sys.stderr)
+    if len(expected_by_id) != 71:
+        print(f"FAIL [internal]: expected 71 authoritative datasets, got {len(expected_by_id)}", file=sys.stderr)
         return 1
 
     if manifest.get("total_files") != len(datasets) or len(datasets) != len(expected_by_id):
@@ -734,6 +889,11 @@ def main() -> int:
         out_path = repo_root / tr_file
         write_jsonl(out_path, n, gen_fn, args.seed)
         print(f"Generated {tr_file} ({n:,} events, {out_path.stat().st_size:,} bytes)", flush=True)
+
+    for did, _suite, _pol_file, tr_file, n in NRA_BATCH_SCALE_SPECS:
+        out_path = repo_root / tr_file
+        write_nra_batch_json(out_path, n, args.seed)
+        print(f"Generated {tr_file} ({n:,} formulas, {out_path.stat().st_size:,} bytes)", flush=True)
 
     manifest = build_manifest(repo_root, args.seed)
     manifest_path = repo_root / "benchmarks" / "traces" / "DATASET_MANIFEST.json"

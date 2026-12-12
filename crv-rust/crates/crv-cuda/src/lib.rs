@@ -12,18 +12,24 @@
 pub mod backend;
 pub mod helly;
 pub mod marshal;
+pub mod nra_filter;
 pub mod types;
 
 pub use backend::{
     AdaptiveDispatcher, CpuSimBackend, CudaPhaseTimings, DispatchStats, ExecutionTarget,
-    GpuBoundsMode, GpuTemporalBackend, HellyProfileBreakdown, PartitionedProfileBreakdown,
-    SingleTraceProfileBreakdown, StageBuffers,
+    GpuBoundsMode, GpuTemporalBackend, HellyProfileBreakdown, NraFilterProfileBreakdown,
+    PartitionedProfileBreakdown, SingleTraceProfileBreakdown, StageBuffers,
 };
+pub use crv_core::nra_interval_filter::NraFilterVerdict;
 pub use helly::{
     HellyEventInput, HellyWindowQuery, MarshaledHellyBatch, eval_helly_queries_exact,
     marshal_helly_batch,
 };
 pub use marshal::{MarshalError, marshal_partitioned_trace, marshal_single_trace};
+pub use nra_filter::{
+    GpuNraFilterBackend, MarshaledNraFilterBatch, NraFilterStats, decide_nra_batch_with_filter,
+    marshal_nra_filter_batch,
+};
 pub use types::{
     CsrTraceBatch, CudaFallbackReason, CudaInputError, ExcludedEntryGpu, FLAG_ETA, FLAG_THETA,
     HellyBoundGpu, HellyMonoidGpu, HellyWindowQueryGpu, I128Gpu, IntervalGpu, U128Gpu,

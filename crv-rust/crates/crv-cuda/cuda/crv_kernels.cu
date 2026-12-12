@@ -961,6 +961,427 @@ crv_cuda_status_t crv_cuda_eval_helly_csr(
         h_seg_offsets, h_event_monoids, h_excluded_sorted, h_queries,
         h_out_sat, h_out_scanned, NULL);
 }
+
+
+/* Route 3: certified 1D NRA interval filtering. */
+#include <math.h>
+
+static constexpr int MAX_RPN_STACK = 64;
+static constexpr int MAX_BISECT_STACK = 64;
+static constexpr uint8_t MAX_BISECT_DEPTH = 6;
+static constexpr uint8_t NRA_TAIL_MASK = CRV_NRA_TAIL_POS_TRUE | CRV_NRA_TAIL_NEG_TRUE;
+
+enum class IntervalBool3 : uint8_t { CertFalse, Unknown, CertTrue };
+
+struct NraExtInterval {
+    double lo;
+    double hi;
+    bool unknown;
+};
+
+__device__ __forceinline__ NraExtInterval nra_interval(double lo, double hi) {
+    return {lo, hi, !isfinite(lo) || !isfinite(hi)};
+}
+
+__device__ __forceinline__ NraExtInterval nra_add(NraExtInterval a, NraExtInterval b) {
+    if (a.unknown || b.unknown) return {0.0, 0.0, true};
+#ifdef __CUDA_ARCH__
+    return nra_interval(__dadd_rd(a.lo, b.lo), __dadd_ru(a.hi, b.hi));
+#else
+    return nra_interval(nextafter(a.lo + b.lo, -HUGE_VAL), nextafter(a.hi + b.hi, HUGE_VAL));
+#endif
+}
+
+[[maybe_unused]] __device__ __forceinline__ NraExtInterval nra_sub(
+    NraExtInterval a, NraExtInterval b)
+{
+    if (a.unknown || b.unknown) return {0.0, 0.0, true};
+#ifdef __CUDA_ARCH__
+    return nra_interval(__dsub_rd(a.lo, b.hi), __dsub_ru(a.hi, b.lo));
+#else
+    return nra_interval(nextafter(a.lo - b.hi, -HUGE_VAL), nextafter(a.hi - b.lo, HUGE_VAL));
+#endif
+}
+
+__device__ __forceinline__ NraExtInterval nra_mul(NraExtInterval a, NraExtInterval b) {
+    if (a.unknown || b.unknown) return {0.0, 0.0, true};
+    const double lhs[] = {a.lo, a.lo, a.hi, a.hi};
+    const double rhs[] = {b.lo, b.hi, b.lo, b.hi};
+    double lo = HUGE_VAL, hi = -HUGE_VAL;
+    for (int i = 0; i < 4; ++i) {
+#ifdef __CUDA_ARCH__
+        double down = __dmul_rd(lhs[i], rhs[i]);
+        double up = __dmul_ru(lhs[i], rhs[i]);
+#else
+        double down = nextafter(lhs[i] * rhs[i], -HUGE_VAL);
+        double up = nextafter(lhs[i] * rhs[i], HUGE_VAL);
+#endif
+        if (!isfinite(down) || !isfinite(up)) return {0.0, 0.0, true};
+        lo = fmin(lo, down);
+        hi = fmax(hi, up);
+    }
+    return {lo, hi, false};
+}
+
+__device__ __forceinline__ IntervalBool3 nra_not(IntervalBool3 value) {
+    if (value == IntervalBool3::CertTrue) return IntervalBool3::CertFalse;
+    if (value == IntervalBool3::CertFalse) return IntervalBool3::CertTrue;
+    return IntervalBool3::Unknown;
+}
+
+__device__ __forceinline__ IntervalBool3 nra_and(IntervalBool3 lhs, IntervalBool3 rhs) {
+    if (lhs == IntervalBool3::CertFalse || rhs == IntervalBool3::CertFalse) {
+        return IntervalBool3::CertFalse;
+    }
+    if (lhs == IntervalBool3::CertTrue && rhs == IntervalBool3::CertTrue) {
+        return IntervalBool3::CertTrue;
+    }
+    return IntervalBool3::Unknown;
+}
+
+__device__ __forceinline__ IntervalBool3 nra_or(IntervalBool3 lhs, IntervalBool3 rhs) {
+    if (lhs == IntervalBool3::CertTrue || rhs == IntervalBool3::CertTrue) {
+        return IntervalBool3::CertTrue;
+    }
+    if (lhs == IntervalBool3::CertFalse && rhs == IntervalBool3::CertFalse) {
+        return IntervalBool3::CertFalse;
+    }
+    return IntervalBool3::Unknown;
+}
+
+__device__ __forceinline__ bool nra_eval_poly(
+    const crv_nra_filter_batch_t& batch, uint32_t poly, NraExtInterval x, NraExtInterval& out)
+{
+    if (poly >= batch.poly_count) return false;
+    const uint32_t start = batch.h_poly_coeff_offsets[poly];
+    const uint32_t end = batch.h_poly_coeff_offsets[(uint64_t)poly + 1];
+    if (start > end || end > batch.coeff_count) return false;
+
+    out = {0.0, 0.0, false};
+    for (uint32_t i = end; i > start;) {
+        --i;
+        const double lo = batch.h_poly_coeff_lo[i];
+        const double hi = batch.h_poly_coeff_hi[i];
+        if (!isfinite(lo) || !isfinite(hi) || lo > hi) return false;
+        const NraExtInterval c = {lo, hi, false};
+        // Initializing with the leading coefficient omits the exact 0*x identity.
+        out = i == end - 1 ? c : nra_add(c, nra_mul(x, out));
+    }
+    return true;
+}
+
+__device__ __forceinline__ IntervalBool3 nra_eval_atom(uint8_t op, NraExtInterval value) {
+    if (value.unknown) return IntervalBool3::Unknown;
+    const double lo = value.lo, hi = value.hi;
+    const bool zero = lo == 0.0 && hi == 0.0;
+    const bool excludes_zero = hi < 0.0 || lo > 0.0;
+    bool certain, impossible;
+    switch (op) {
+        case CRV_NRA_CMP_EQ: certain = zero; impossible = excludes_zero; break;
+        case CRV_NRA_CMP_NE: certain = excludes_zero; impossible = zero; break;
+        case CRV_NRA_CMP_LT: certain = hi < 0.0; impossible = lo >= 0.0; break;
+        case CRV_NRA_CMP_LE: certain = hi <= 0.0; impossible = lo > 0.0; break;
+        case CRV_NRA_CMP_GT: certain = lo > 0.0; impossible = hi <= 0.0; break;
+        case CRV_NRA_CMP_GE: certain = lo >= 0.0; impossible = hi < 0.0; break;
+        default: return IntervalBool3::Unknown;
+    }
+    if (certain) return IntervalBool3::CertTrue;
+    if (impossible) return IntervalBool3::CertFalse;
+    return IntervalBool3::Unknown;
+}
+
+struct NraRpnValue {
+    uint32_t node;
+    IntervalBool3 verdict;
+};
+
+// A false return marks a fatal input/stack error independently of Kleene truth.
+__device__ __forceinline__ bool nra_eval_rpn(
+    const crv_nra_filter_batch_t& batch, uint32_t start, uint32_t end,
+    NraExtInterval x, IntervalBool3& out)
+{
+    NraRpnValue stack[MAX_RPN_STACK];
+    int depth = 0;
+    for (uint32_t node = start; node < end; ++node) {
+        const uint8_t kind = batch.h_node_kinds[node];
+        const uint32_t lhs = batch.h_node_lhs_or_poly[node];
+        const uint32_t rhs = batch.h_node_rhs[node];
+        IntervalBool3 value;
+        switch (kind) {
+            case CRV_NRA_NODE_GUARD_FALSE: value = IntervalBool3::CertFalse; break;
+            case CRV_NRA_NODE_GUARD_TRUE: value = IntervalBool3::CertTrue; break;
+            case CRV_NRA_NODE_ATOM: {
+                const uint8_t op = batch.h_node_op_or_val[node];
+                NraExtInterval interval;
+                if (op > CRV_NRA_CMP_GE || !nra_eval_poly(batch, lhs, x, interval)) return false;
+                value = nra_eval_atom(op, interval);
+                break;
+            }
+            case CRV_NRA_NODE_NEG:
+                if (depth < 1 || stack[depth - 1].node != lhs) return false;
+                value = nra_not(stack[--depth].verdict);
+                break;
+            case CRV_NRA_NODE_CONJ:
+            case CRV_NRA_NODE_DISJ: {
+                if (depth < 2 || stack[depth - 2].node != lhs || stack[depth - 1].node != rhs) {
+                    return false;
+                }
+                depth -= 2;
+                const IntervalBool3 a = stack[depth].verdict, b = stack[depth + 1].verdict;
+                value = kind == CRV_NRA_NODE_CONJ ? nra_and(a, b) : nra_or(a, b);
+                break;
+            }
+            default: return false;
+        }
+        if (depth == MAX_RPN_STACK) return false;
+        stack[depth++] = {node - start, value};
+    }
+    if (depth != 1) return false;
+    out = stack[0].verdict;
+    return true;
+}
+
+struct NraBisectCell {
+    double lo;
+    double hi;
+    uint8_t depth;
+};
+
+CRV_GLOBAL void k_filter_nra_windows(crv_nra_filter_batch_t batch, uint8_t* out) {
+    const uint64_t fid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (fid >= batch.formula_count) return;
+    out[fid] = CRV_NRA_VERDICT_UNKNOWN;
+    const uint32_t start = batch.h_formula_node_offsets[fid];
+    const uint32_t end = batch.h_formula_node_offsets[fid + 1];
+    if (start >= end || end > batch.node_count) return;
+    if ((batch.h_tail_true_flags[fid] & NRA_TAIL_MASK) != 0) {
+        out[fid] = CRV_NRA_VERDICT_DEFINITE_TRUE;
+        return;
+    }
+
+    const double b = batch.h_cauchy_bounds[fid];
+    const uint32_t grid_cells = batch.grid_cells;
+    if (!isfinite(b) || b < 1.0 || grid_cells == 0) return;
+    double cur_lo = -b;
+    bool all_false = true;
+    NraBisectCell work[MAX_BISECT_STACK];
+    for (uint32_t k = 0; k < grid_cells; ++k) {
+        double cur_hi = b;
+        if (k + 1 != grid_cells) {
+            const double candidate = ((2.0 * (double)(k + 1) / (double)grid_cells) - 1.0) * b;
+            cur_hi = fmax(cur_lo, fmin(candidate, b));
+        }
+        work[0] = {cur_lo, cur_hi, 0};
+        int len = 1;
+        while (len > 0) {
+            const NraBisectCell cell = work[--len];
+            IntervalBool3 verdict;
+            if (!nra_eval_rpn(batch, start, end, {cell.lo, cell.hi, false}, verdict)) return;
+            if (verdict == IntervalBool3::CertTrue) {
+                out[fid] = CRV_NRA_VERDICT_DEFINITE_TRUE;
+                return;
+            }
+            if (verdict == IntervalBool3::Unknown) {
+                const double mid = cell.lo * 0.5 + cell.hi * 0.5;
+                if (cell.depth < MAX_BISECT_DEPTH && cell.lo < mid && mid < cell.hi) {
+                    if (len + 2 > MAX_BISECT_STACK) return;
+                    const uint8_t depth = cell.depth + 1;
+                    work[len++] = {mid, cell.hi, depth};
+                    work[len++] = {cell.lo, mid, depth};
+                } else {
+                    all_false = false;
+                }
+            }
+        }
+        cur_lo = cur_hi;
+    }
+    if (all_false) out[fid] = CRV_NRA_VERDICT_DEFINITE_FALSE;
+}
+
+static bool nra_valid_offsets(const uint32_t* offsets, uint64_t rows, uint64_t total) {
+    if (!offsets || offsets[0] != 0 || offsets[rows] != total) return false;
+    for (uint64_t i = 0; i < rows; ++i) {
+        if (offsets[i] > offsets[i + 1]) return false;
+    }
+    return true;
+}
+
+static crv_cuda_status_t nra_validate_batch(const crv_nra_filter_batch_t* batch, const uint8_t* out) {
+    if (!batch || batch->grid_cells == 0) return CRV_CUDA_ERR_INVALID_ARG;
+    const uint64_t formulas = batch->formula_count, nodes = batch->node_count;
+    const uint64_t polys = batch->poly_count, coeffs = batch->coeff_count;
+    if (formulas > UINT32_MAX || nodes > UINT32_MAX || polys > UINT32_MAX || coeffs > UINT32_MAX ||
+        (formulas && (!out || !batch->h_tail_true_flags || !batch->h_cauchy_bounds)) ||
+        (nodes && (!batch->h_node_kinds || !batch->h_node_op_or_val ||
+                   !batch->h_node_lhs_or_poly || !batch->h_node_rhs)) ||
+        (coeffs && (!batch->h_poly_coeff_lo || !batch->h_poly_coeff_hi)) ||
+        !nra_valid_offsets(batch->h_formula_node_offsets, formulas, nodes) ||
+        !nra_valid_offsets(batch->h_poly_coeff_offsets, polys, coeffs)) {
+        return CRV_CUDA_ERR_INVALID_ARG;
+    }
+    for (uint64_t i = 0; i < coeffs; ++i) {
+        const double lo = batch->h_poly_coeff_lo[i], hi = batch->h_poly_coeff_hi[i];
+        if (!isfinite(lo) || !isfinite(hi) || lo > hi) return CRV_CUDA_ERR_INVALID_ARG;
+    }
+    uint32_t largest = 0;
+    for (uint64_t fid = 0; fid < formulas; ++fid) {
+        const double b = batch->h_cauchy_bounds[fid];
+        const uint32_t count = batch->h_formula_node_offsets[fid + 1] -
+                               batch->h_formula_node_offsets[fid];
+        if (!isfinite(b) || b < 1.0 || (batch->h_tail_true_flags[fid] & ~NRA_TAIL_MASK) || count == 0) {
+            return CRV_CUDA_ERR_INVALID_ARG;
+        }
+        if (count > largest) largest = count;
+    }
+    if (formulas == 0) return CRV_CUDA_OK;
+    uint32_t* roots = static_cast<uint32_t*>(malloc((size_t)largest * sizeof(uint32_t)));
+    if (!roots) return CRV_CUDA_ERR_RUNTIME;
+    crv_cuda_status_t status = CRV_CUDA_ERR_INVALID_ARG;
+    for (uint64_t fid = 0; fid < formulas; ++fid) {
+        const uint32_t start = batch->h_formula_node_offsets[fid];
+        const uint32_t end = batch->h_formula_node_offsets[fid + 1];
+        size_t depth = 0;
+        for (uint32_t node = start; node < end; ++node) {
+            const uint32_t lhs = batch->h_node_lhs_or_poly[node], rhs = batch->h_node_rhs[node];
+            switch (batch->h_node_kinds[node]) {
+                case CRV_NRA_NODE_GUARD_FALSE:
+                case CRV_NRA_NODE_GUARD_TRUE:
+                    break;
+                case CRV_NRA_NODE_ATOM:
+                    if (lhs >= polys || batch->h_node_op_or_val[node] > CRV_NRA_CMP_GE) goto cleanup;
+                    break;
+                case CRV_NRA_NODE_NEG:
+                    if (depth < 1 || roots[--depth] != lhs) goto cleanup;
+                    break;
+                case CRV_NRA_NODE_CONJ:
+                case CRV_NRA_NODE_DISJ:
+                    if (depth < 2 || roots[depth - 2] != lhs || roots[depth - 1] != rhs) goto cleanup;
+                    depth -= 2;
+                    break;
+                default: goto cleanup;
+            }
+            roots[depth++] = node - start;
+        }
+        if (depth != 1) goto cleanup;
+    }
+    status = CRV_CUDA_OK;
+
+cleanup:
+    free(roots);
+    return status;
+}
+
+template <typename T>
+static cudaError_t nra_alloc(const T*& dst, size_t count) {
+    if (!count) return cudaSuccess;
+    void* ptr = nullptr;
+    cudaError_t status = cudaMalloc(&ptr, count * sizeof(T));
+    if (status == cudaSuccess) dst = static_cast<T*>(ptr);
+    return status;
+}
+
+template <typename T>
+static cudaError_t nra_copy(
+    const T* dst, const T* src, size_t count, cudaStream_t stream)
+{
+    if (!count) return cudaSuccess;
+    return cudaMemcpyAsync(const_cast<T*>(dst), src, count * sizeof(T), cudaMemcpyHostToDevice, stream);
+}
+
+crv_cuda_status_t crv_cuda_filter_nra_csr_timed(
+    const crv_nra_filter_batch_t* batch, uint8_t* h_out_verdicts,
+    crv_cuda_phase_timings_t* out_timings)
+{
+    crv_zero_phase_timings(out_timings);
+    crv_cuda_status_t status = nra_validate_batch(batch, h_out_verdicts);
+    if (status != CRV_CUDA_OK) return status;
+    if (!crv_cuda_is_available()) return CRV_CUDA_ERR_NO_DEVICE;
+    if (batch->formula_count == 0) return CRV_CUDA_OK;
+
+    const size_t formulas = batch->formula_count, nodes = batch->node_count;
+    const size_t polys = batch->poly_count, coeffs = batch->coeff_count;
+    const unsigned int threads = 128;
+    const unsigned int blocks = (unsigned int)((formulas + threads - 1) / threads);
+    cudaStream_t stream = nullptr;
+    cudaEvent_t events[4] = {};
+    crv_cuda_phase_timings_t timings = {};
+    crv_nra_filter_batch_t dev = {};
+    const uint8_t* d_out = nullptr;
+    dev.formula_count = formulas;
+    dev.node_count = nodes;
+    dev.poly_count = polys;
+    dev.coeff_count = coeffs;
+    dev.grid_cells = batch->grid_cells;
+
+    CRV_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    if (out_timings) {
+        for (auto& event : events) CRV_CUDA_CHECK(cudaEventCreate(&event));
+    }
+#define CRV_NRA_ALLOC(field, count) CRV_CUDA_CHECK(nra_alloc(dev.field, count))
+    CRV_NRA_ALLOC(h_formula_node_offsets, formulas + 1);
+    CRV_NRA_ALLOC(h_node_kinds, nodes);
+    CRV_NRA_ALLOC(h_node_op_or_val, nodes);
+    CRV_NRA_ALLOC(h_node_lhs_or_poly, nodes);
+    CRV_NRA_ALLOC(h_node_rhs, nodes);
+    CRV_NRA_ALLOC(h_poly_coeff_offsets, polys + 1);
+    CRV_NRA_ALLOC(h_poly_coeff_lo, coeffs);
+    CRV_NRA_ALLOC(h_poly_coeff_hi, coeffs);
+    CRV_NRA_ALLOC(h_cauchy_bounds, formulas);
+    CRV_NRA_ALLOC(h_tail_true_flags, formulas);
+#undef CRV_NRA_ALLOC
+    CRV_CUDA_CHECK(nra_alloc(d_out, formulas));
+
+    if (out_timings) CRV_CUDA_CHECK(cudaEventRecord(events[0], stream));
+#define CRV_NRA_COPY(field, count) CRV_CUDA_CHECK(nra_copy(dev.field, batch->field, count, stream))
+    CRV_NRA_COPY(h_formula_node_offsets, formulas + 1);
+    CRV_NRA_COPY(h_node_kinds, nodes);
+    CRV_NRA_COPY(h_node_op_or_val, nodes);
+    CRV_NRA_COPY(h_node_lhs_or_poly, nodes);
+    CRV_NRA_COPY(h_node_rhs, nodes);
+    CRV_NRA_COPY(h_poly_coeff_offsets, polys + 1);
+    CRV_NRA_COPY(h_poly_coeff_lo, coeffs);
+    CRV_NRA_COPY(h_poly_coeff_hi, coeffs);
+    CRV_NRA_COPY(h_cauchy_bounds, formulas);
+    CRV_NRA_COPY(h_tail_true_flags, formulas);
+#undef CRV_NRA_COPY
+    if (out_timings) CRV_CUDA_CHECK(cudaEventRecord(events[1], stream));
+    k_filter_nra_windows<<<blocks, threads, 0, stream>>>(dev, const_cast<uint8_t*>(d_out));
+    CRV_CUDA_CHECK(cudaGetLastError());
+    if (out_timings) CRV_CUDA_CHECK(cudaEventRecord(events[2], stream));
+    CRV_CUDA_CHECK(cudaMemcpyAsync(h_out_verdicts, d_out, formulas, cudaMemcpyDeviceToHost, stream));
+    if (out_timings) CRV_CUDA_CHECK(cudaEventRecord(events[3], stream));
+    CRV_CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (out_timings) {
+        CRV_CUDA_CHECK(cudaEventElapsedTime(&timings.h2d_ms, events[0], events[1]));
+        CRV_CUDA_CHECK(cudaEventElapsedTime(&timings.kernel_ms, events[1], events[2]));
+        CRV_CUDA_CHECK(cudaEventElapsedTime(&timings.d2h_ms, events[2], events[3]));
+        timings.valid = 1;
+        *out_timings = timings;
+    }
+
+cleanup:
+    if (stream && status != CRV_CUDA_OK) (void)cudaStreamSynchronize(stream);
+    for (auto event : events) {
+        if (event) cudaEventDestroy(event);
+    }
+    const void* allocated[] = {
+        dev.h_formula_node_offsets, dev.h_node_kinds, dev.h_node_op_or_val,
+        dev.h_node_lhs_or_poly, dev.h_node_rhs, dev.h_poly_coeff_offsets,
+        dev.h_poly_coeff_lo, dev.h_poly_coeff_hi, dev.h_cauchy_bounds, dev.h_tail_true_flags, d_out,
+    };
+    for (const void* ptr : allocated) {
+        if (ptr) cudaFree(const_cast<void*>(ptr));
+    }
+    if (stream) cudaStreamDestroy(stream);
+    (void)cudaGetLastError();
+    return status;
+}
+
+crv_cuda_status_t crv_cuda_filter_nra_csr(
+    const crv_nra_filter_batch_t* batch, uint8_t* h_out_verdicts)
+{
+    return crv_cuda_filter_nra_csr_timed(batch, h_out_verdicts, nullptr);
+}
 #else
 int crv_cuda_is_available(void) {
     return 0;
@@ -1005,6 +1426,18 @@ crv_cuda_status_t crv_cuda_eval_helly_csr(
     const crv_helly_monoid_gpu*, const crv_excluded_entry_gpu*,
     const crv_helly_query_gpu*, uint8_t*, uint8_t*)
 {
+    return CRV_CUDA_ERR_NO_DEVICE;
+}
+
+
+crv_cuda_status_t crv_cuda_filter_nra_csr_timed(
+    const crv_nra_filter_batch_t*, uint8_t*, crv_cuda_phase_timings_t* out_timings)
+{
+    crv_zero_phase_timings(out_timings);
+    return CRV_CUDA_ERR_NO_DEVICE;
+}
+
+crv_cuda_status_t crv_cuda_filter_nra_csr(const crv_nra_filter_batch_t*, uint8_t*) {
     return CRV_CUDA_ERR_NO_DEVICE;
 }
 #endif

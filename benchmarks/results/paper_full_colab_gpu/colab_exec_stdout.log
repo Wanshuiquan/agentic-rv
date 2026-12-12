@@ -1,0 +1,338 @@
+
+=== CMD [22:08:57]: mkdir -p /content/work /content/results/paper_full_colab_gpu && tar -xzf /content/crv_paper_full_gpu.tar.gz -C /content/work && ls -la /content/work ===
+total 20
+drwxr-xr-x  5 root   root   4096 Dec 10 22:08 .
+drwxr-xr-x  1 root   root   4096 Dec 10 22:08 ..
+drwxr-xr-x  4 root   root   4096 Dec 10 22:08 benchmarks
+drwxr-xr-x  3 ubuntu ubuntu 4096 Dec  4 22:42 crv-rust
+drwxrwxr-x 13 ubuntu ubuntu 4096 Dec  7 12:22 dogwood
+[exit=0 at 22:08:57]
+
+=== CMD [22:08:57]: 
+export PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v rustc >/dev/null 2>&1; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+fi
+rustc --version
+cargo --version
+ ===
+info: downloading installer
+info: profile set to default
+info: default host tuple is x86_64-unknown-linux-gnu
+info: syncing channel updates for stable-x86_64-unknown-linux-gnu
+info: latest update on 2026-11-27 for version 1.100.1 (20ddd0171 2026-11-25)
+info: downloading 6 components
+info: default toolchain set to stable-x86_64-unknown-linux-gnu
+
+  stable-x86_64-unknown-linux-gnu installed - rustc 1.100.1 (20ddd0171 2026-11-25)
+
+
+Rust is installed now. Great!
+
+To get started you may need to restart your current shell.
+This would reload your PATH environment variable to include
+Cargo's bin directory ($HOME/.cargo/bin).
+
+To configure your current shell, you need to source the
+corresponding env file under $HOME/.cargo.
+
+Consider running the right command for your shell (note the leading DOT):
+. "$HOME/.cargo/env" # For sh/ash/dash/pdksh/bash
+cargo:rerun-if-env-changed=CC_x86_64-unknown-linux-gnu
+CC_x86_64-unknown-linux-gnu = None
+cargo:rerun-if-env-changed=CC_x86_64_unknown_linux_gnu
+CC_x86_64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=HOST_CC
+HOST_CC = None
+cargo:rerun-if-env-changed=CC
+CC = None
+cargo:rerun-if-env-changed=CC_ENABLE_DEBUG_OUTPUT
+cargo:rerun-if-env-changed=CPATH
+cargo:rerun-if-env-changed=C_INCLUDE_PATH
+cargo:rerun-if-env-changed=CPLUS_INCLUDE_PATH
+cargo:rerun-if-env-changed=OBJC_INCLUDE_PATH
+cargo:rerun-if-env-changed=OBJCPLUS_INCLUDE_PATH
+cargo:rerun-if-env-changed=COMPILER_PATH
+cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH
+cargo:rerun-if-env-changed=GCC_EXEC_PREFIX
+cargo:rerun-if-env-changed=CRATE_CC_NO_DEFAULTS
+CRATE_CC_NO_DEFAULTS = None
+cargo:rerun-if-env-changed=CFLAGS
+CFLAGS = None
+cargo:rerun-if-env-changed=HOST_CFLAGS
+HOST_CFLAGS = None
+cargo:rerun-if-env-changed=CFLAGS_x86_64_unknown_linux_gnu
+CFLAGS_x86_64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=CFLAGS_x86_64-unknown-linux-gnu
+CFLAGS_x86_64-unknown-linux-gnu = None
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+[exit=0 at 22:09:22]
+
+=== CMD [22:09:22]: 
+python3 - <<'PY'
+import importlib.util, subprocess, sys
+if importlib.util.find_spec("z3") is None:
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "z3-solver"])
+import z3, pathlib
+print("z3-solver version:", z3.get_version_string(), "path:", pathlib.Path(z3.__file__).parent)
+PY
+Z3_PKG=$(python3 -c 'import z3, pathlib; print(pathlib.Path(z3.__file__).parent)')
+ln -sf "$Z3_PKG"/include/*.h /usr/local/include/
+cp -a "$Z3_PKG"/lib/libz3.so* /usr/local/lib/
+ldconfig
+nm -D /usr/local/lib/libz3.so | grep Z3_mk_real_int64 | head -n 3
+ ===
+z3-solver version: 5.5.0 path: /usr/local/lib/python3.13/dist-packages/z3
+/sbin/ldconfig.real: /usr/local/lib/libur_loader.so.0 is not a symbolic link
+
+/sbin/ldconfig.real: /usr/local/lib/libur_adapter_level_zero_v2.so.0 is not a symbolic link
+
+/sbin/ldconfig.real: /usr/local/lib/libhwloc.so.15 is not a symbolic link
+
+/sbin/ldconfig.real: /usr/local/lib/libur_adapter_level_zero.so.0 is not a symbolic link
+
+/sbin/ldconfig.real: /usr/local/lib/libtbbmalloc_proxy.so.2 is not a symbolic link
+
+/sbin/ldconfig.real: /usr/local/lib/libtbbbind_2_5.so.3 is not a symbolic link
+
+/sbin/ldconfig.real: /usr/local/lib/libtcm_debug.so.1 is not a symbolic link
+
+/sbin/ldconfig.real: /usr/local/lib/libumf.so.1 is not a symbolic link
+
+/sbin/ldconfig.real: /usr/local/lib/libtcm.so.1 is not a symbolic link
+
+/sbin/ldconfig.real: /usr/local/lib/libur_adapter_opencl.so.0 is not a symbolic link
+
+/sbin/ldconfig.real: /usr/local/lib/libtbb.so.12 is not a symbolic link
+
+/sbin/ldconfig.real: /usr/local/lib/libtbbbind_2_0.so.3 is not a symbolic link
+
+/sbin/ldconfig.real: /usr/local/lib/libtbbbind.so.3 is not a symbolic link
+
+/sbin/ldconfig.real: /usr/local/lib/libtbbmalloc.so.2 is not a symbolic link
+
+000000000033cdd0 T Z3_mk_real_int64
+[exit=0 at 22:09:28]
+
+=== CMD [22:09:28]: 
+export PATH="$HOME/.cargo/bin:$PATH"
+{
+  echo "=== nvidia-smi ==="
+  nvidia-smi
+  echo "=== nvcc ==="
+  nvcc --version
+  echo "=== lscpu ==="
+  lscpu
+  echo "=== free -h ==="
+  free -h
+  echo "=== rustc ==="
+  rustc --version
+  echo "=== z3 ==="
+  python3 -c 'import z3; print("z3-solver:", z3.get_version_string())'
+} > /content/results/paper_full_colab_gpu/colab_hardware_provenance.txt
+cat /content/results/paper_full_colab_gpu/colab_hardware_provenance.txt | head -n 35
+ ===
+=== nvidia-smi ===
+Thu Dec 10 22:09:28 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 580.82.07              Driver Version: 580.82.07      CUDA Version: 13.0     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  Tesla T4                       Off |   00000000:00:04.0 Off |                    0 |
+| N/A   35C    P8              9W /   70W |       0MiB /  15360MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+=== nvcc ===
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2025 NVIDIA Corporation
+Built on Wed_Aug_20_01:58:59_PM_PDT_2025
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+=== lscpu ===
+Architecture:                            x86_64
+CPU op-mode(s):                          32-bit, 64-bit
+Address sizes:                           46 bits physical, 48 bits virtual
+Byte Order:                              Little Endian
+CPU(s):                                  2
+On-line CPU(s) list:                     0,1
+Vendor ID:                               GenuineIntel
+[exit=0 at 22:09:28]
+
+=== CMD [22:09:28]: 
+export PATH="$HOME/.cargo/bin:$PATH"
+export CRV_REQUIRE_NVCC=1
+export Z3_SYS_Z3_HEADER=/usr/local/include/z3.h
+export LIBRARY_PATH=/usr/local/lib:${LIBRARY_PATH:-}
+export LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}
+export CPATH=/usr/local/include:${CPATH:-}
+cd /content/work/crv-rust
+cargo build --release -p crv-smt-baseline 2>&1 | tee /content/results/paper_full_colab_gpu/build_stdout.log
+ ===
+warning: `package.homepage` is redundant with `package.documentation`
+  --> /content/work/dogwood/dogwood-language/Cargo.toml:9:12
+   |
+ 9 | homepage = "https://dogwood-policy.github.io/dogwood/"
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+10 | documentation = "https://dogwood-policy.github.io/dogwood/"
+   |                 -------------------------------------------
+   |
+   = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `dogwood-language` (manifest) generated 1 warning
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded convert_case v0.4.0
+  Downloaded rayon-core v1.13.0
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded autocfg v1.5.1
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded equivalent v1.0.3
+  Downloaded num v0.4.3
+  Downloaded synstructure v0.13.2
+  Downloaded itoa v1.0.19
+  Downloaded num-iter v0.1.46
+  Downloaded verus_builtin v0.0.0-2026-09-16-0054
+  Downloaded num-integer v0.1.47
+  Downloaded num-rational v0.4.2
+  Downloaded either v1.19.0
+  Downloaded num-complex v0.4.6
+  Downloaded zmij v1.0.23
+  Downloaded num-traits v0.2.19
+  Downloaded pkg-config v0.3.34
+  Downloaded quote v1.0.47
+  Downloaded serde_derive v1.0.229
+  Downloaded unicode-ident v1.0.27
+  Downloaded log v0.4.35
+  Downloaded proc-macro2 v1.0.107
+  Downloaded serde_core v1.0.229
+  Downloaded verus_prettyplease v0.0.0-2026-09-06-0133
+  Downloaded serde v1.0.229
+  Downloaded verus_state_machines_macros v0.0.0-2026-09-06-0133
+  Downloaded z3-sys v0.14.2
+  Downloaded indexmap v2.14.2
+  Downloaded memchr v2.8.3
+  Downloaded num-bigint v0.4.8
+  Downloaded verus_builtin_macros v0.0.0-2026-09-20-0158
+  Downloaded z3 v0.25.0
+  Downloaded hashbrown v0.17.2
+  Downloaded serde_json v1.0.154
+  Downloaded rayon v1.12.0
+  Downloaded syn v3.0.10
+  Downloaded vstd v0.0.0-2026-09-20-0158
+  Downloaded syn v2.0.119
+  Downloaded verus_syn v0.0.0-2026-09-06-0133
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling autocfg v1.5.1
+   Compiling num-traits v0.2.19
+   Compiling verus_syn v0.0.0-2026-09-06-0133
+   Compiling num-integer v0.1.47
+   Compiling crossbeam-utils v0.8.23
+   Compiling verus_prettyplease v0.0.0-2026-09-06-0133
+   Compiling num-bigint v0.4.8
+   Compiling syn v2.0.119
+   Compiling crossbeam-epoch v0.9.21
+   Compiling hashbrown v0.17.2
+   Compiling equivalent v1.0.3
+   Compiling indexmap v2.14.2
+   Compiling num-rational v0.4.2
+   Compiling synstructure v0.13.2
+   Compiling convert_case v0.4.0
+   Compiling vstd v0.0.0-2026-09-20-0158
+   Compiling crossbeam-deque v0.8.8
+   Compiling verus_builtin_macros v0.0.0-2026-09-20-0158
+   Compiling verus_state_machines_macros v0.0.0-2026-09-06-0133
+   Compiling rayon-core v1.13.0
+   Compiling verus_builtin v0.0.0-2026-09-16-0054
+   Compiling serde_core v1.0.229
+   Compiling either v1.19.0
+   Compiling rayon v1.12.0
+   Compiling zmij v1.0.23
+   Compiling pkg-config v0.3.34
+   Compiling z3-sys v0.14.2
+   Compiling crv-core v0.1.0 (/content/work/crv-rust/crates/crv-core)
+   Compiling syn v3.0.10
+   Compiling serde v1.0.229
+   Compiling serde_json v1.0.154
+   Compiling crv-cuda-ffi v0.1.0 (/content/work/crv-rust/crates/crv-cuda-ffi)
+   Compiling crv-parallel v0.1.0 (/content/work/crv-rust/crates/crv-parallel)
+   Compiling crv-cuda v0.1.0 (/content/work/crv-rust/crates/crv-cuda)
+   Compiling serde_derive v1.0.229
+   Compiling itoa v1.0.19
+   Compiling memchr v2.8.3
+   Compiling crv-dogwood v0.1.0 (/content/work/crv-rust/crates/crv-dogwood)
+   Compiling num-iter v0.1.46
+   Compiling num-complex v0.4.6
+   Compiling crv-bench v0.1.0 (/content/work/crv-rust/crates/crv-bench)
+   Compiling z3 v0.25.0
+   Compiling num v0.4.3
+   Compiling crv-cli v0.1.0 (/content/work/crv-rust/crates/crv-cli)
+   Compiling log v0.4.35
+   Compiling crv-smt-baseline v0.1.0 (/content/work/crv-rust/crates/crv-smt-baseline)
+    Finished `release` profile [optimized] target(s) in 2m 30s
+[exit=0 at 22:11:59]
+
+=== CMD [22:11:59]: 
+export LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}
+cd /content/work/crv-rust
+./target/release/crv-smt-baseline nra-parity --manifest ../benchmarks/policies/suite3_nra/manifest.json 2>&1 | tee /content/results/paper_full_colab_gpu/nra_parity_stdout.log
+ ===
+{
+  "batch_cases": 1,
+  "batch_formulas": 12,
+  "parity_mismatch": 0,
+  "temporal_cases": 8,
+  "temporal_points": 24
+}
+[exit=0 at 22:12:01]
+
+=== CMD [22:12:01]: 
+export LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}
+cd /content/work/crv-rust
+./target/release/crv-smt-baseline bench-nra   --windows 5,10 --events 20 --threads 2   --batches 64,512,4096,16384,50000 --fallback-rates 0.0,0.05,0.20   --cuda-mode hw --timeout-ms 1000   --out-dir /content/results/paper_full_colab_gpu 2>&1 | tee /content/results/paper_full_colab_gpu/bench_nra_stdout.log
+ ===
+[exit=0 at 22:13:53]
+
+=== CMD [22:13:53]: 
+export LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}
+cd /content/work/crv-rust
+./target/release/crv-smt-baseline bench-rq3   --tenants 100,500,1000,5000,10000,50000 --events-per-tenant 20   --z3-max-tenants 500 --long-n 1000000   --cuda-mode hw   --out-dir /content/results/paper_full_colab_gpu 2>&1 | tee /content/results/paper_full_colab_gpu/bench_rq3_stdout.log
+ ===
+[exit=0 at 22:14:11]
+
+=== CMD [22:14:11]: 
+export LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}
+cd /content/work/crv-rust
+./target/release/crv-smt-baseline bench-qe-compare   --threads 2 --tenants 64 --events-per-tenant 20 --windows 10,50,100   --cuda-mode hw   --out-dir /content/results/paper_full_colab_gpu 2>&1 | tee /content/results/paper_full_colab_gpu/bench_qe_compare_stdout.log
+ ===
+[exit=0 at 22:18:31]
+
+=== CMD [22:18:31]: ls -lh /content/results/paper_full_colab_gpu ===
+total 52K
+-rw-r--r-- 1 root root    0 Dec 10 22:12 bench_nra_stdout.log
+-rw-r--r-- 1 root root    0 Dec 10 22:14 bench_qe_compare_stdout.log
+-rw-r--r-- 1 root root    0 Dec 10 22:13 bench_rq3_stdout.log
+-rw-r--r-- 1 root root 4.0K Dec 10 22:11 build_stdout.log
+-rw-r--r-- 1 root root 5.0K Dec 10 22:09 colab_hardware_provenance.txt
+-rw-r--r-- 1 root root  119 Dec 10 22:12 nra_parity_stdout.log
+-rw-r--r-- 1 root root 1.6K Dec 10 22:14 rq3_memory.csv
+-rw-r--r-- 1 root root 2.5K Dec 10 22:14 rq3_throughput.csv
+-rw-r--r-- 1 root root  11K Dec 10 22:13 rq5_nra_batch_filter.csv
+-rw-r--r-- 1 root root 3.5K Dec 10 22:12 rq5_nra_temporal.csv
+-rw-r--r-- 1 root root 8.5K Dec 10 22:18 rq6_qe_paradigm_compare.csv
+[exit=0 at 22:18:31]
+0

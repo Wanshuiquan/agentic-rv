@@ -32,6 +32,8 @@ pub enum Z3Logic {
     QfLia,
     Lra,
     Lia,
+    QfNra,
+    Nra,
 }
 
 impl Z3Logic {
@@ -41,6 +43,8 @@ impl Z3Logic {
             Z3Logic::QfLia => "QF_LIA",
             Z3Logic::Lra => "LRA",
             Z3Logic::Lia => "LIA",
+            Z3Logic::QfNra => "QF_NRA",
+            Z3Logic::Nra => "NRA",
         }
     }
 }
@@ -98,6 +102,22 @@ impl Z3BaselineConfig {
         Self {
             mode: Z3Mode::IncQe,
             logic: Z3Logic::Lia,
+            ..Self::default()
+        }
+    }
+
+    pub fn qf_nra() -> Self {
+        Self {
+            mode: Z3Mode::IncQf,
+            logic: Z3Logic::QfNra,
+            ..Self::default()
+        }
+    }
+
+    pub fn qe_nra() -> Self {
+        Self {
+            mode: Z3Mode::IncQe,
+            logic: Z3Logic::Nra,
             ..Self::default()
         }
     }

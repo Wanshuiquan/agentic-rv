@@ -9,6 +9,7 @@ use crv_bench::z3_oracle::{
     EnvSlice, collect_smtlib_tokens, exact_rat_is_wf, future_window_index_range,
     past_window_index_range, strip_even_negs_core,
 };
+use crv_core::nra_rqc::{BoolNRA, UniPolyRat};
 use crv_core::rqc::{LowerBound, UpperBound};
 use crv_core::{
     CmpOp, CoreFormula, ExactInt, ExactRat, IndexedTrace, IntArithAtom, IntFormula,
@@ -1254,6 +1255,34 @@ pub(crate) fn int_formula_to_z3_ast_prevalidated(
         &mut used,
     )?;
     Ok((skolem_vars, body))
+}
+
+/// Translates a univariate `UniPolyRat` at `z` into an exact `z3::ast::Real` via Horner's method.
+pub fn uni_poly_to_z3_real(p: &UniPolyRat, z: &Real) -> Real {
+    if p.coeffs.is_empty() {
+        return Real::from_rational(0, 1);
+    }
+    let mut iter = p.coeffs.iter().rev();
+    let mut acc = exact_rat_to_real(iter.next().expect("non-empty"));
+    for c in iter {
+        acc = acc * z + exact_rat_to_real(c);
+    }
+    acc
+}
+
+/// Translates a 1D `BoolNRA` formula at `z` into an exact `z3::ast::Bool`.
+pub fn bool_nra_to_z3_ast(phi: &BoolNRA, z: &Real) -> Bool {
+    match phi {
+        BoolNRA::Guard(b) => Bool::from_bool(*b),
+        BoolNRA::Atom { poly, op } => {
+            let lhs = uni_poly_to_z3_real(poly, z);
+            let zero = Real::from_rational(0, 1);
+            cmp_op_real(*op, &lhs, &zero)
+        }
+        BoolNRA::Neg(p) => bool_nra_to_z3_ast(p, z).not(),
+        BoolNRA::Conj(p, q) => bool_and(&[bool_nra_to_z3_ast(p, z), bool_nra_to_z3_ast(q, z)]),
+        BoolNRA::Disj(p, q) => bool_or(&[bool_nra_to_z3_ast(p, z), bool_nra_to_z3_ast(q, z)]),
+    }
 }
 
 #[cfg(test)]

@@ -1928,3 +1928,1265 @@ fn cli_round21_minor1_minor2_iterative_eq_and_metadata_number_regressions() {
     ]);
     assert!(TraceEventSpec::from_iter_json(&ev_valid).is_ok());
 }
+
+#[test]
+fn cli_core_rqc_modes_and_sep_tp() {
+    let dir = temp_dir("core_rqc_modes");
+    let lin_pol = dir.join("lin.json");
+    let nra_pol = dir.join("nra.json");
+    let unb_pol = dir.join("unbounded.json");
+    let sep_pol = dir.join("sep_tp.json");
+    let trace_path = dir.join("trace.json");
+
+    // ∃x ∈ ℝ. Once_[0, 1](R(x)) ∧ x >= 2 ∧ x <= 4
+    let lin_json = serde_json::json!({
+        "kind": "ex_r",
+        "inner": {
+            "kind": "conj",
+            "lhs": {
+                "kind": "once",
+                "interval": { "left": 0, "right": 1 },
+                "inner": { "kind": "rel", "rel": "R", "args": [0] }
+            },
+            "rhs": {
+                "kind": "conj",
+                "lhs": {
+                    "kind": "atom",
+                    "op": "ge",
+                    "lhs": { "kind": "var", "id": 0 },
+                    "rhs": { "kind": "const", "value": 2 }
+                },
+                "rhs": {
+                    "kind": "atom",
+                    "op": "le",
+                    "lhs": { "kind": "var", "id": 0 },
+                    "rhs": { "kind": "const", "value": 4 }
+                }
+            }
+        }
+    });
+    fs::write(&lin_pol, serde_json::to_string_pretty(&lin_json).unwrap()).unwrap();
+
+    // Nonlinear: ∃x ∈ ℝ. x*x - 2 = 0 (always true over ℝ)
+    let nra_json = serde_json::json!({
+        "kind": "ex_r",
+        "inner": {
+            "kind": "atom",
+            "op": "eq",
+            "lhs": {
+                "kind": "sub",
+                "lhs": {
+                    "kind": "mul",
+                    "lhs": { "kind": "var", "id": 0 },
+                    "rhs": { "kind": "var", "id": 0 }
+                },
+                "rhs": { "kind": "const", "value": 2 }
+            },
+            "rhs": { "kind": "const", "value": 0 }
+        }
+    });
+    fs::write(&nra_pol, serde_json::to_string_pretty(&nra_json).unwrap()).unwrap();
+
+    // Unbounded temporal horizon: Once_[0, ∞)(P())
+    let unb_json = serde_json::json!({
+        "kind": "once",
+        "interval": { "left": 0 },
+        "inner": { "kind": "rel", "rel": "P", "args": [] }
+    });
+    fs::write(&unb_pol, serde_json::to_string_pretty(&unb_json).unwrap()).unwrap();
+
+    // Bound Tp under ExR: ∃x ∈ ℝ. Tp(0) ∧ (x >= 1)
+    let sep_json = serde_json::json!({
+        "kind": "ex_r",
+        "inner": {
+            "kind": "conj",
+            "lhs": { "kind": "tp", "var": 0 },
+            "rhs": {
+                "kind": "atom",
+                "op": "ge",
+                "lhs": { "kind": "var", "id": 0 },
+                "rhs": { "kind": "const", "value": 1 }
+            }
+        }
+    });
+    fs::write(&sep_pol, serde_json::to_string_pretty(&sep_json).unwrap()).unwrap();
+
+    let trace_json = serde_json::json!({
+        "base_idx": 0,
+        "events": [
+            { "ts": 0, "relations": { "R": [[3]], "T": [[0]] } },
+            { "ts": 2, "relations": { "R": [[5]], "P": [[]], "T": [[1]] } }
+        ]
+    });
+    fs::write(&trace_path, serde_json::to_string_pretty(&trace_json).unwrap()).unwrap();
+
+    // All 4 --rqc modes agree on lin_pol -> [true, false].
+    for mode in ["window", "philly", "nra", "nra-collapse"] {
+        let chk = Command::new(bin_path())
+            .args(["check-policy", "--policy"])
+            .arg(&lin_pol)
+            .args(["--rqc", mode, "--json"])
+            .output()
+            .unwrap();
+        assert!(chk.status.success(), "check-policy failed for {mode}: {}", String::from_utf8_lossy(&chk.stderr));
+        let chk_v: serde_json::Value = serde_json::from_slice(&chk.stdout).unwrap();
+        assert_eq!(chk_v["valid"], serde_json::Value::Bool(true));
+
+        let ev = Command::new(bin_path())
+            .args(["eval-core", "--policy"])
+            .arg(&lin_pol)
+            .arg("--trace")
+            .arg(&trace_path)
+            .args(["--rqc", mode, "--json"])
+            .output()
+            .unwrap();
+        assert!(ev.status.success(), "eval-core failed for {mode}: {}", String::from_utf8_lossy(&ev.stderr));
+        let ev_v: serde_json::Value = serde_json::from_slice(&ev.stdout).unwrap();
+        assert_eq!(ev_v["traces"][0]["verdicts"], serde_json::json!([true, false]));
+    }
+
+    // --sep-tp rejected on window & nra.
+    for bad_mode in ["window", "nra"] {
+        let bad = Command::new(bin_path())
+            .args(["check-policy", "--policy"])
+            .arg(&lin_pol)
+            .args(["--rqc", bad_mode, "--sep-tp", "--json"])
+            .output()
+            .unwrap();
+        assert!(!bad.status.success(), "--sep-tp should fail for {bad_mode}");
+    }
+
+    // Nonlinear policy: rejected by window & philly (exit code 2), accepted by nra & nra-collapse.
+    for rej_mode in ["window", "philly"] {
+        let rej = Command::new(bin_path())
+            .args(["check-policy", "--policy"])
+            .arg(&nra_pol)
+            .args(["--rqc", rej_mode, "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(rej.status.code(), Some(2), "expected exit 2 for {rej_mode}");
+        let rej_v: serde_json::Value = serde_json::from_slice(&rej.stdout).unwrap();
+        assert_eq!(rej_v["valid"], serde_json::Value::Bool(false));
+    }
+    for ok_mode in ["nra", "nra-collapse"] {
+        let ev = Command::new(bin_path())
+            .args(["eval-core", "--policy"])
+            .arg(&nra_pol)
+            .arg("--trace")
+            .arg(&trace_path)
+            .args(["--rqc", ok_mode, "--json"])
+            .output()
+            .unwrap();
+        assert!(ev.status.success(), "nonlinear eval-core failed for {ok_mode}");
+        let ev_v: serde_json::Value = serde_json::from_slice(&ev.stdout).unwrap();
+        assert_eq!(ev_v["traces"][0]["verdicts"], serde_json::json!([true, true]));
+    }
+
+    // Unbounded Once_[0, inf): nra rejects (exit 2), nra-collapse accepts with "unbounded" horizon & [false, true].
+    let unb_rej = Command::new(bin_path())
+        .args(["check-policy", "--policy"])
+        .arg(&unb_pol)
+        .args(["--rqc", "nra", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(unb_rej.status.code(), Some(2));
+    let unb_ok = Command::new(bin_path())
+        .args(["eval-core", "--policy"])
+        .arg(&unb_pol)
+        .arg("--trace")
+        .arg(&trace_path)
+        .args(["--rqc", "nra-collapse", "--json"])
+        .output()
+        .unwrap();
+    assert!(unb_ok.status.success(), "nra-collapse unbounded failed: {}", String::from_utf8_lossy(&unb_ok.stderr));
+    let unb_v: serde_json::Value = serde_json::from_slice(&unb_ok.stdout).unwrap();
+    assert_eq!(unb_v["past_horizon"], serde_json::json!("unbounded"));
+    assert_eq!(unb_v["traces"][0]["verdicts"], serde_json::json!([false, true]));
+
+    // sep_tp: ExR binding Tp(0) fails philly without --sep-tp (exit 2), succeeds with --sep-tp on TimesInDataDomain trace -> [false, true].
+    let sep_no = Command::new(bin_path())
+        .args(["check-policy", "--policy"])
+        .arg(&sep_pol)
+        .args(["--rqc", "philly", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(sep_no.status.code(), Some(2));
+    let sep_yes = Command::new(bin_path())
+        .args(["eval-core", "--policy"])
+        .arg(&sep_pol)
+        .arg("--trace")
+        .arg(&trace_path)
+        .args(["--rqc", "philly", "--sep-tp", "--json"])
+        .output()
+        .unwrap();
+    assert!(sep_yes.status.success(), "philly --sep-tp eval failed: {}", String::from_utf8_lossy(&sep_yes.stderr));
+    let sep_v: serde_json::Value = serde_json::from_slice(&sep_yes.stdout).unwrap();
+    assert_eq!(sep_v["traces"][0]["verdicts"], serde_json::json!([false, true]));
+}
+
+#[test]
+fn cli_check_lia_and_eval_lia_window_and_philly() {
+    let dir = temp_dir("lia_cli");
+    let ok_pol = dir.join("lia_ok.json");
+    let bad_pol = dir.join("lia_bad.json");
+    let sep_pol = dir.join("lia_sep_tp.json");
+    let trace_path = dir.join("lia_trace.json");
+
+    // ∃x ∈ ℤ. Once_[0, 1](R(x)) ∧ (x + y ≡ 0 (mod 3))
+    let ok_json = serde_json::json!({
+        "kind": "ex_z",
+        "inner": {
+            "kind": "conj",
+            "lhs": {
+                "kind": "once",
+                "interval": { "left": 0, "right": 1 },
+                "inner": { "kind": "rel", "rel": "R", "args": [0] }
+            },
+            "rhs": {
+                "kind": "atom",
+                "atom": {
+                    "kind": "congr",
+                    "expr": {
+                        "kind": "add",
+                        "lhs": { "kind": "var", "id": 0 },
+                        "rhs": { "kind": "var", "id": 1 }
+                    },
+                    "modulus": 3,
+                    "rem": 0
+                }
+            }
+        }
+    });
+    fs::write(&ok_pol, serde_json::to_string_pretty(&ok_json).unwrap()).unwrap();
+
+    // NonAffineProduct: Var(0) * Var(1) = 0
+    let bad_json = serde_json::json!({
+        "kind": "atom",
+        "op": "eq",
+        "lhs": {
+            "kind": "mul",
+            "lhs": { "kind": "var", "id": 0 },
+            "rhs": { "kind": "var", "id": 1 }
+        },
+        "rhs": { "kind": "const", "value": 0 }
+    });
+    fs::write(&bad_pol, serde_json::to_string_pretty(&bad_json).unwrap()).unwrap();
+
+    // ∃x ∈ ℤ. Tp(0) ∧ (x ≡ 1 (mod 2))
+    let sep_json = serde_json::json!({
+        "kind": "ex_z",
+        "inner": {
+            "kind": "conj",
+            "lhs": { "kind": "tp", "var": 0 },
+            "rhs": {
+                "kind": "atom",
+                "atom": {
+                    "kind": "congr",
+                    "expr": { "kind": "var", "id": 0 },
+                    "modulus": 2,
+                    "rem": 1
+                }
+            }
+        }
+    });
+    fs::write(&sep_pol, serde_json::to_string_pretty(&sep_json).unwrap()).unwrap();
+
+    let trace_json = serde_json::json!({
+        "base_idx": 0,
+        "events": [
+            { "ts": 0, "relations": { "R": [[2]], "T": [[0]] } },
+            { "ts": 2, "relations": { "R": [[4]], "T": [[1]] } }
+        ]
+    });
+    fs::write(&trace_path, serde_json::to_string_pretty(&trace_json).unwrap()).unwrap();
+
+    // Invalid LIA policy exits with code 2 & valid=false.
+    let bad_chk = Command::new(bin_path())
+        .args(["check-lia", "--policy"])
+        .arg(&bad_pol)
+        .args(["--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_chk.status.code(), Some(2));
+    let bad_v: serde_json::Value = serde_json::from_slice(&bad_chk.stdout).unwrap();
+    assert_eq!(bad_v["valid"], serde_json::Value::Bool(false));
+
+    // --sep-tp rejected on window.
+    let bad_sep = Command::new(bin_path())
+        .args(["check-lia", "--policy"])
+        .arg(&ok_pol)
+        .args(["--rqc", "window", "--sep-tp"])
+        .output()
+        .unwrap();
+    assert!(!bad_sep.status.success());
+
+    // window vs philly vs philly --sep-tp parity -> [true, false] with --env '[1]'.
+    for extra in [&["--rqc", "window"][..], &["--rqc", "philly"][..], &["--rqc", "philly", "--sep-tp"][..]] {
+        let chk = Command::new(bin_path())
+            .args(["check-lia", "--policy"])
+            .arg(&ok_pol)
+            .args(extra)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(chk.status.success(), "check-lia failed for {extra:?}: {}", String::from_utf8_lossy(&chk.stderr));
+        let chk_v: serde_json::Value = serde_json::from_slice(&chk.stdout).unwrap();
+        assert_eq!(chk_v["valid"], serde_json::Value::Bool(true));
+
+        let ev = Command::new(bin_path())
+            .args(["eval-lia", "--policy"])
+            .arg(&ok_pol)
+            .arg("--trace")
+            .arg(&trace_path)
+            .args(["--env", "[1]"])
+            .args(extra)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(ev.status.success(), "eval-lia failed for {extra:?}: {}", String::from_utf8_lossy(&ev.stderr));
+        let ev_v: serde_json::Value = serde_json::from_slice(&ev.stdout).unwrap();
+        assert_eq!(ev_v["traces"][0]["verdicts"], serde_json::json!([true, false]));
+    }
+
+    // --anchor 1 selects single verdict [false].
+    let ev_anchor = Command::new(bin_path())
+        .args(["eval-lia", "--policy"])
+        .arg(&ok_pol)
+        .arg("--trace")
+        .arg(&trace_path)
+        .args(["--env", "[1]", "--anchor", "1", "--rqc", "philly", "--json"])
+        .output()
+        .unwrap();
+    assert!(ev_anchor.status.success());
+    let anchor_v: serde_json::Value = serde_json::from_slice(&ev_anchor.stdout).unwrap();
+    assert_eq!(anchor_v["traces"][0]["verdicts"], serde_json::json!([false]));
+
+    // sep_tp for ExZ binding Tp(0): philly without --sep-tp exits 2, with --sep-tp gives [false, true].
+    let sep_no = Command::new(bin_path())
+        .args(["check-lia", "--policy"])
+        .arg(&sep_pol)
+        .args(["--rqc", "philly", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(sep_no.status.code(), Some(2));
+
+    let sep_yes = Command::new(bin_path())
+        .args(["eval-lia", "--policy"])
+        .arg(&sep_pol)
+        .arg("--trace")
+        .arg(&trace_path)
+        .args(["--rqc", "philly", "--sep-tp", "--json"])
+        .output()
+        .unwrap();
+    assert!(sep_yes.status.success(), "eval-lia philly --sep-tp failed: {}", String::from_utf8_lossy(&sep_yes.stderr));
+    let sep_v: serde_json::Value = serde_json::from_slice(&sep_yes.stdout).unwrap();
+    assert_eq!(sep_v["traces"][0]["verdicts"], serde_json::json!([false, true]));
+}
+
+#[test]
+fn cli_filter_nra_modes_and_parity() {
+    let dir = temp_dir("filter_nra");
+    let batch_path = dir.join("batch.json");
+
+    // 0: x^2 + 1 <= 0 -> false (DefiniteFalse across Cauchy box & tails)
+    // 1: x^4 - 5x^2 + 4 < 0 -> true (non-convex two-interval witness x = 3/2)
+    // 2: Guard(false) -> false
+    // 3: (x^2 - 2)^2 <= 0 -> true (even-root tangency fallback to exact CPU nra_decide_1)
+    let batch_json = serde_json::json!({
+        "grid_cells": 64,
+        "formulas": [
+            { "kind": "atom", "poly": [1, 0, 1], "op": "le" },
+            { "kind": "atom", "poly": [4, 0, -5, 0, 1], "op": "lt" },
+            { "kind": "guard", "value": false },
+            { "kind": "atom", "poly": [4, 0, -4, 0, 1], "op": "le" }
+        ]
+    });
+    let raw_batch = serde_json::to_string_pretty(&batch_json).unwrap();
+    fs::write(&batch_path, &raw_batch).unwrap();
+
+    for mode in ["software", "cpu-sim", "auto"] {
+        let out = Command::new(bin_path())
+            .args(["filter-nra", "--batch"])
+            .arg(&batch_path)
+            .args(["--mode", mode, "--min-batch", "1", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "filter-nra failed for {mode}: {}", String::from_utf8_lossy(&out.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["mode"], serde_json::json!(mode));
+        assert_eq!(v["grid_cells"], serde_json::json!(64));
+        assert_eq!(v["min_batch"], serde_json::json!(1));
+        assert_eq!(v["total_formulas"], serde_json::json!(4));
+        assert_eq!(v["verdicts"], serde_json::json!([false, true, false, true]));
+        assert_eq!(v["true_count"], serde_json::json!(2));
+        assert_eq!(v["false_count"], serde_json::json!(2));
+        assert!(v["definite_false_count"].as_u64().unwrap() >= 1);
+        assert!(v["unknown_fallback_count"].as_u64().unwrap() >= 1);
+        assert!(v["total_ns"].as_u64().is_some());
+    }
+
+    // --batch-json inline path + --grid-cells override.
+    let inline_out = Command::new(bin_path())
+        .args(["filter-nra", "--batch-json", &raw_batch, "--mode", "cpu-sim", "--grid-cells", "32", "--min-batch", "1", "--json"])
+        .output()
+        .unwrap();
+    assert!(inline_out.status.success());
+    let iv: serde_json::Value = serde_json::from_slice(&inline_out.stdout).unwrap();
+    assert_eq!(iv["grid_cells"], serde_json::json!(32));
+    assert_eq!(iv["verdicts"], serde_json::json!([false, true, false, true]));
+
+    // Validation errors: --grid-cells 0 and conflicting --batch + --batch-json.
+    assert!(
+        !Command::new(bin_path())
+            .args(["filter-nra", "--batch-json", &raw_batch, "--grid-cells", "0"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !Command::new(bin_path())
+            .args(["filter-nra", "--batch"])
+            .arg(&batch_path)
+            .args(["--batch-json", &raw_batch])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // --mode cuda-hw: parity if GPU available, non-zero error if unavailable.
+    let hw_out = Command::new(bin_path())
+        .args(["filter-nra", "--batch"])
+        .arg(&batch_path)
+        .args(["--mode", "cuda-hw", "--min-batch", "1", "--json"])
+        .output()
+        .unwrap();
+    if crv_cuda_ffi::cuda_hardware_available() {
+        assert!(hw_out.status.success(), "cuda-hw failed unexpectedly: {}", String::from_utf8_lossy(&hw_out.stderr));
+        let hv: serde_json::Value = serde_json::from_slice(&hw_out.stdout).unwrap();
+        assert_eq!(hv["backend"], serde_json::json!("cuda-hw"));
+        assert_eq!(hv["verdicts"], serde_json::json!([false, true, false, true]));
+        assert!(hv["gpu_phase_timings"].is_object());
+    } else {
+        assert!(!hw_out.status.success(), "cuda-hw should fail when CUDA hardware is unavailable");
+    }
+}
+
+#[test]
+fn cli_schema_ext_deep_32768_and_serde_depth_bounds() {
+    use crv_cli::schema::{CmpOpSpec, PolySpec};
+    use crv_cli::schema_ext::{
+        BoolNraSpec, IntArithAtomSpec, IntFormulaSpec, IntPolySpec, IntSpec, UniPolyRatSpec,
+        parse_bool_nra_str, parse_int_formula_str, parse_int_trace_str,
+        parse_nra_filter_batch_str,
+    };
+
+    // 1. 2 MiB thread stack test at depth 32,768 across IntPolySpec, IntFormulaSpec, BoolNraSpec.
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            const DEPTH: usize = 32_768;
+
+            // IntPolySpec depth 32,768
+            let mut p1 = IntPolySpec::Var { id: 0 };
+            let mut p2 = IntPolySpec::Var { id: 1 };
+            for _ in 0..DEPTH {
+                p1 = IntPolySpec::Add {
+                    lhs: Box::new(p1),
+                    rhs: Box::new(IntPolySpec::Const { value: IntSpec::Int(1) }),
+                };
+                p2 = IntPolySpec::Add {
+                    lhs: Box::new(p2),
+                    rhs: Box::new(IntPolySpec::Const { value: IntSpec::Int(1) }),
+                };
+            }
+            let p1_clone = p1.clone();
+            assert_eq!(p1, p1_clone);
+            assert_ne!(p1, p2);
+            assert!(!format!("{p1:?}").is_empty());
+            drop(p2);
+
+            // IntFormulaSpec depth 32,768 -> to_json_string -> parse_int_formula_str roundtrip
+            let mut f1 = IntFormulaSpec::Tp { var: 0 };
+            let mut f2 = IntFormulaSpec::Tp { var: 1 };
+            for _ in 0..DEPTH {
+                f1 = IntFormulaSpec::Neg { inner: Box::new(f1) };
+                f2 = IntFormulaSpec::Neg { inner: Box::new(f2) };
+            }
+            let f1_clone = f1.clone();
+            assert_eq!(f1, f1_clone);
+            assert_ne!(f1, f2);
+            assert!(!format!("{f1:?}").is_empty());
+            let f1_json = f1.to_json_string();
+            let f1_parsed = parse_int_formula_str(&f1_json).expect("32,768-deep IntFormulaSpec parse");
+            assert_eq!(f1_parsed, f1_clone);
+            drop(f2);
+            drop(f1_parsed);
+            drop(f1_clone);
+            drop(f1);
+
+            // IntFormulaSpec wrapping depth-32,768 IntPolySpec
+            let deep_atom_formula = IntFormulaSpec::Atom {
+                atom: IntArithAtomSpec::Cmp {
+                    op: CmpOpSpec::Eq,
+                    lhs: p1,
+                    rhs: IntPolySpec::Const { value: IntSpec::Int(0) },
+                },
+            };
+            let deep_atom_json = deep_atom_formula.to_json_string();
+            let deep_atom_parsed = parse_int_formula_str(&deep_atom_json)
+                .expect("32,768-deep IntPolySpec inside IntFormulaSpec");
+            assert_eq!(deep_atom_parsed, deep_atom_formula);
+            drop(deep_atom_parsed);
+            drop(deep_atom_formula);
+
+            // BoolNraSpec depth 32,768 -> to_json_string -> parse_bool_nra_str roundtrip
+            let mut b1 = BoolNraSpec::Guard { value: true };
+            let mut b2 = BoolNraSpec::Guard { value: false };
+            for _ in 0..DEPTH {
+                b1 = BoolNraSpec::Neg { inner: Box::new(b1) };
+                b2 = BoolNraSpec::Neg { inner: Box::new(b2) };
+            }
+            let b1_clone = b1.clone();
+            assert_eq!(b1, b1_clone);
+            assert_ne!(b1, b2);
+            assert!(!format!("{b1:?}").is_empty());
+            let b1_json = b1.to_json_string();
+            let b1_parsed = parse_bool_nra_str(&b1_json).expect("32,768-deep BoolNraSpec parse");
+            assert_eq!(b1_parsed, b1_clone);
+            drop(b2);
+            drop(b1_parsed);
+            drop(b1_clone);
+            drop(b1);
+
+            let _ = std::mem::size_of::<PolySpec>();
+        })
+        .unwrap();
+    handle.join().unwrap();
+
+    // 2. Serde 0-based depth limit <= 64 Ok vs 65 Err across schema_ext types.
+    let make_int_neg = |d: usize| {
+        let mut f = IntFormulaSpec::Tp { var: 0 };
+        for _ in 0..d {
+            f = IntFormulaSpec::Neg { inner: Box::new(f) };
+        }
+        f
+    };
+    let int_64 = make_int_neg(64);
+    let int_64_s = serde_json::to_string(&int_64).expect("IntFormulaSpec Neg^64 Serialize Ok");
+    assert_eq!(
+        serde_json::from_str::<IntFormulaSpec>(&int_64_s).expect("IntFormulaSpec Neg^64 Deserialize Ok"),
+        int_64
+    );
+    let int_65 = make_int_neg(65);
+    assert!(serde_json::to_string(&int_65).is_err());
+    assert!(serde_json::from_str::<IntFormulaSpec>(&int_65.to_json_string()).is_err());
+
+    let make_int_add = |d: usize| {
+        let mut p = IntPolySpec::Var { id: 0 };
+        for _ in 0..d {
+            p = IntPolySpec::Add {
+                lhs: Box::new(p),
+                rhs: Box::new(IntPolySpec::Const { value: IntSpec::Int(1) }),
+            };
+        }
+        p
+    };
+    let atom_64 = IntFormulaSpec::Atom {
+        atom: IntArithAtomSpec::Cmp {
+            op: CmpOpSpec::Eq,
+            lhs: make_int_add(62),
+            rhs: IntPolySpec::Var { id: 0 },
+        },
+    };
+    let atom_64_s = serde_json::to_string(&atom_64).expect("IntFormulaSpec::Atom(Add^62) depth 64 Ok");
+    assert_eq!(
+        serde_json::from_str::<IntFormulaSpec>(&atom_64_s).expect("Deserialize depth 64 Ok"),
+        atom_64
+    );
+    let atom_65 = IntFormulaSpec::Atom {
+        atom: IntArithAtomSpec::Cmp {
+            op: CmpOpSpec::Eq,
+            lhs: make_int_add(63),
+            rhs: IntPolySpec::Var { id: 0 },
+        },
+    };
+    assert!(serde_json::to_string(&atom_65).is_err());
+    assert!(serde_json::from_str::<IntFormulaSpec>(&atom_65.to_json_string()).is_err());
+
+    let make_b_neg = |d: usize| {
+        let mut b = BoolNraSpec::Atom {
+            poly: UniPolyRatSpec { coeffs: vec![] },
+            op: CmpOpSpec::Eq,
+        };
+        for _ in 0..d {
+            b = BoolNraSpec::Neg { inner: Box::new(b) };
+        }
+        b
+    };
+    let b_64 = make_b_neg(64);
+    let b_64_s = serde_json::to_string(&b_64).expect("BoolNraSpec Neg^64 Serialize Ok");
+    assert_eq!(
+        serde_json::from_str::<BoolNraSpec>(&b_64_s).expect("BoolNraSpec Neg^64 Deserialize Ok"),
+        b_64
+    );
+    let b_65 = make_b_neg(65);
+    assert!(serde_json::to_string(&b_65).is_err());
+    assert!(serde_json::from_str::<BoolNraSpec>(&b_65.to_json_string()).is_err());
+
+    // 3. Duplicate-key rejection across schema_ext parsers.
+    assert!(parse_int_formula_str(r#"{"kind":"tp","var":0,"var":1}"#).is_err());
+    assert!(parse_int_trace_str(r#"{"events":[{"ts":0,"ts":1}]}"#).is_err());
+    assert!(parse_bool_nra_str(r#"{"kind":"guard","value":true,"value":false}"#).is_err());
+    assert!(parse_nra_filter_batch_str(r#"{"formulas":[],"formulas":[]}"#).is_err());
+}
+
+#[test]
+fn cli_filter_nra_exhaustive_thresholds_and_errors() {
+    use serde_json::{Value, json};
+
+    let dir = temp_dir("filter_nra_thresholds");
+    let path = dir.join("batch.json");
+    let formulas = json!([
+        {"kind": "guard", "value": true},
+        {"kind": "atom", "poly": [], "op": "ne"},
+        {"kind": "atom", "poly": [4, 0, -4, 0, 1], "op": "eq"}
+    ]);
+    let raw = json!({"grid_cells": 11, "formulas": formulas}).to_string();
+    fs::write(&path, &raw).unwrap();
+    let file_input = ["--batch", path.to_str().unwrap()];
+    let inline_input = ["--batch-json", &raw];
+    let run = |input: &[&str], flags: &[&str]| {
+        Command::new(bin_path())
+            .arg("filter-nra")
+            .args(input)
+            .args(flags)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let report = |input: &[&str], flags: &[&str]| -> Value {
+        let out = run(input, flags);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["verdicts"], json!([true, false, true]));
+        assert_eq!(result["total_formulas"], 3);
+        assert_eq!(result["true_count"], 2);
+        assert_eq!(result["false_count"], 1);
+        result
+    };
+
+    let hw_available = crv_cuda_ffi::cuda_hardware_available();
+    let auto_backend = if hw_available { "cuda-hw" } else { "cpu-sim" };
+    for (mode, backend) in [
+        ("software", "software"),
+        ("cpu-sim", "cpu-sim"),
+        ("auto", auto_backend),
+    ] {
+        for input in [&file_input, &inline_input] {
+            let result = report(input, &["--mode", mode, "--min-batch", "3"]);
+            assert_eq!(result["mode"], mode);
+            assert_eq!(result["backend"], backend);
+            assert_eq!(result["grid_cells"], 11);
+            assert_eq!(result["fallback_triggered"], false);
+        }
+    }
+
+    let default_grid = formulas.to_string();
+    for (input, override_flags, expected_grid) in [
+        (inline_input, &[][..], 11),
+        (inline_input, &["--grid-cells", "7"][..], 7),
+        (
+            ["--batch-json", &default_grid],
+            &[][..],
+            crv_core::DEFAULT_NRA_FILTER_GRID_CELLS,
+        ),
+    ] {
+        let mut flags = vec!["--mode", "software"];
+        flags.extend_from_slice(override_flags);
+        assert_eq!(report(&input, &flags)["grid_cells"], expected_grid);
+    }
+
+    for (threshold, fallback) in [("4", true), ("3", false), ("2", false)] {
+        let result = report(
+            &inline_input,
+            &["--mode", "cpu-sim", "--min-batch", threshold],
+        );
+        assert_eq!(result["min_batch"], threshold.parse::<usize>().unwrap());
+        assert_eq!(result["fallback_triggered"], fallback);
+        if fallback {
+            assert_eq!(result["backend"], "cpu-fallback");
+            assert_eq!(result["fallback_reason"], "BelowGpuThreshold");
+            assert_eq!(result["unknown_fallback_count"], 3);
+        } else {
+            assert_eq!(result["backend"], "cpu-sim");
+            assert!(result["fallback_reason"].is_null());
+            assert_eq!(result["unknown_fallback_count"], 1);
+        }
+    }
+
+    let zero_grid = json!({"grid_cells": 0, "formulas": formulas}).to_string();
+    for (input, flags, expected) in [
+        (&inline_input[..], &["--unknown"][..], "unknown flag"),
+        (&inline_input, &["--mode", "bogus"], "unsupported"),
+        (&inline_input, &["--mode", "--json"], "unsupported"),
+        (&inline_input, &["--grid-cells", "0"], "at least 1"),
+        (&inline_input, &["--grid-cells", "-1"], "invalid integer"),
+        (&inline_input, &["--min-batch", "none"], "invalid integer"),
+        (
+            &["--batch-json", &zero_grid],
+            &["--grid-cells", "7"],
+            "at least 1",
+        ),
+        (&file_input, &inline_input, "cannot specify both"),
+        (&[], &[], "is required"),
+    ] {
+        let out = run(input, flags);
+        assert_eq!(out.status.code(), Some(1), "{input:?} {flags:?}");
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected), "{input:?} {flags:?}: {stderr}");
+    }
+    if !hw_available {
+        let out = run(&inline_input, &["--mode", "cuda-hw", "--min-batch", "4"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("CUDA hardware is unavailable"));
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_lia_exhaustive_exit_codes_anchors_and_env() {
+    use num_bigint::BigInt;
+    use serde_json::{Value, json};
+
+    let dir = temp_dir("lia_cli_exit_codes");
+    let write = |name: &str, body: Value| {
+        let path = dir.join(name);
+        fs::write(&path, body.to_string()).unwrap();
+        path
+    };
+    let big = BigInt::from(1u8) << 200usize;
+    let trace_json = json!({
+        "base_idx": 11,
+        "events": [
+            {"ts": 0, "relations": {"R": [[(&big + 7u8).to_string()]], "T": [[11]]}},
+            {"ts": 2, "relations": {"R": [[(&big + 8u8).to_string()]], "T": [[12]]}},
+            {"ts": 3, "relations": {"T": [[13]]}}
+        ]
+    });
+    let trace = write("trace.json", trace_json.clone());
+    let mut missing_local_timepoint = trace_json;
+    missing_local_timepoint["events"][0]["relations"]["T"] = json!([[11], [12]]);
+    missing_local_timepoint["events"][1]["relations"]["T"] = json!([]);
+    let bad_timepoint = write("timepoint.json", missing_local_timepoint);
+    let vr = |id| json!({"kind": "var", "id": id});
+    let policy = write(
+        "linear.json",
+        json!({
+            "kind": "ex_z",
+            "inner": {
+                "kind": "conj",
+                "lhs": {"kind": "once", "interval": {"left": 0, "right": 1},
+                        "inner": {"kind": "rel", "rel": "R", "args": [0]}},
+                "rhs": {"kind": "cmp", "op": "eq",
+                        "lhs": {"kind": "add", "lhs": vr(0), "rhs": vr(1)},
+                        "rhs": vr(2)}
+            }
+        }),
+    );
+    let sep_policy = write(
+        "separation.json",
+        json!({
+            "kind": "ex_z",
+            "inner": {"kind": "conj", "lhs": {"kind": "tp", "var": 0},
+                      "rhs": {"kind": "congr", "expr": vr(0), "modulus": 2, "rem": 0}}
+        }),
+    );
+    let malformed = dir.join("malformed.json");
+    fs::write(&malformed, "{").unwrap();
+    let absent = dir.join("absent.json");
+
+    let run =
+        |sub: &str, policy: &std::path::Path, trace: Option<&std::path::Path>, flags: &[&str]| {
+            let mut command = Command::new(bin_path());
+            command.args([sub, "--policy"]).arg(policy);
+            if let Some(trace) = trace {
+                command.arg("--trace").arg(trace);
+            }
+            command.args(flags).arg("--json").output().unwrap()
+        };
+    let expect_json = |out: std::process::Output, code| -> Value {
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let expect_error = |out: std::process::Output, diagnostic: &str| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            stderr.contains(diagnostic),
+            "expected {diagnostic:?} in {stderr:?}"
+        );
+    };
+
+    let numeric_env = format!("[-7,{big}]");
+    let string_env = json!([-7, big.to_string()]).to_string();
+    for mode_flags in [
+        &["--rqc", "window"][..],
+        &["--rqc", "philly"],
+        &["--rqc", "philly", "--sep-tp"],
+    ] {
+        assert_eq!(
+            expect_json(run("check-lia", &policy, None, mode_flags), 0)["valid"],
+            true
+        );
+        for env in [&numeric_env, &string_env] {
+            let mut flags = mode_flags.to_vec();
+            flags.extend(["--env", env]);
+            let full = expect_json(run("eval-lia", &policy, Some(&trace), &flags), 0);
+            let report = &full["traces"][0];
+            assert_eq!(report["base_idx"], 11);
+            assert_eq!(report["verdicts"], json!([true, false, false]));
+            assert_eq!(report["true_count"], 1);
+            assert_eq!(report["false_count"], 2);
+
+            for (anchor, index) in [("0", 0), ("2", 2)] {
+                let mut selected = flags.clone();
+                selected.extend(["--anchor", anchor]);
+                let single = expect_json(run("eval-lia", &policy, Some(&trace), &selected), 0);
+                assert_eq!(
+                    single["traces"][0]["verdicts"],
+                    json!([report["verdicts"][index]])
+                );
+            }
+            flags.extend(["--anchor", "3"]);
+            expect_error(run("eval-lia", &policy, Some(&trace), &flags), "anchor");
+        }
+    }
+
+    let rejected = [
+        (
+            "NonAffineProduct",
+            json!({"kind": "cmp", "op": "eq",
+                                    "lhs": {"kind": "mul", "lhs": vr(0), "rhs": vr(1)},
+                                    "rhs": {"kind": "const", "value": 0}}),
+        ),
+        (
+            "InvalidModulus",
+            json!({"kind": "congr", "expr": vr(0), "modulus": 0, "rem": 0}),
+        ),
+        (
+            "UnguardedAdom",
+            json!({"kind": "ex_adom",
+                                "inner": {"kind": "neg", "inner": {"kind": "rel", "rel": "R", "args": [0]}}}),
+        ),
+        (
+            "UnboundedHorizon",
+            json!({"kind": "once", "interval": {"left": 0},
+                                   "inner": {"kind": "rel", "rel": "P", "args": []}}),
+        ),
+    ];
+    for (diagnostic, body) in rejected {
+        let invalid = write(&format!("{diagnostic}.json"), body);
+        for mode in ["window", "philly"] {
+            let flags = ["--rqc", mode];
+            let checked = expect_json(run("check-lia", &invalid, None, &flags), 2);
+            assert_eq!(checked["valid"], false);
+            assert!(
+                checked["error"].as_str().unwrap().contains(diagnostic),
+                "{mode}: {checked}"
+            );
+            expect_error(run("eval-lia", &invalid, Some(&trace), &flags), diagnostic);
+        }
+    }
+
+    for (sub, trace_arg) in [("check-lia", None), ("eval-lia", Some(trace.as_path()))] {
+        expect_error(run(sub, &absent, trace_arg, &[]), "failed to read");
+        expect_error(
+            run(sub, &malformed, trace_arg, &[]),
+            "invalid LIA policy JSON",
+        );
+        expect_error(
+            run(sub, &policy, trace_arg, &["--rqc", "window", "--sep-tp"]),
+            "only supported",
+        );
+    }
+    expect_error(
+        run("eval-lia", &policy, Some(&absent), &[]),
+        "failed to read",
+    );
+    expect_error(
+        run("eval-lia", &policy, Some(&trace), &["--env", "[\"1.5\"]"]),
+        "invalid --env JSON",
+    );
+
+    let philly = ["--rqc", "philly"];
+    let separated = ["--rqc", "philly", "--sep-tp"];
+    assert_eq!(
+        expect_json(run("check-lia", &sep_policy, None, &philly), 2)["valid"],
+        false
+    );
+    assert_eq!(
+        expect_json(run("check-lia", &sep_policy, None, &separated), 0)["valid"],
+        true
+    );
+    let verdicts = expect_json(run("eval-lia", &sep_policy, Some(&trace), &separated), 0);
+    assert_eq!(
+        verdicts["traces"][0]["verdicts"],
+        json!([false, true, false])
+    );
+    expect_error(
+        run("eval-lia", &sep_policy, Some(&bad_timepoint), &separated),
+        "global timepoint is missing from its own snapshot",
+    );
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_core_rqc_four_mode_matrix_and_error_contracts() {
+    use serde_json::{Value, json};
+
+    let dir = temp_dir("core_rqc_multi_trace");
+    let write = |name: &str, body: Value| {
+        let path = dir.join(name);
+        fs::write(&path, body.to_string()).unwrap();
+        path
+    };
+    let traces = [
+        write(
+            "trace_a.json",
+            json!({"base_idx": 10, "events": [
+                {"ts": 0, "relations": {"R": [["3/2"]], "T": [[10]], "P": [[]]}},
+                {"ts": 1, "relations": {"R": [["4/3"]], "T": [[11]]}},
+                {"ts": 3, "relations": {"R": [["4/3"]], "T": [[12]]}}
+            ]}),
+        ),
+        write(
+            "trace_b.json",
+            json!({"base_idx": 42, "events": [
+                {"ts": 0, "relations": {"R": [["4/3"]]}},
+                {"ts": 2, "relations": {"R": [[2]], "T": [[42], [43]], "P": [[]]}}
+            ]}),
+        ),
+    ];
+    let var = |id| json!({"kind": "var", "id": id});
+    let linear = write(
+        "linear.json",
+        json!({
+            "kind": "ex_r",
+            "inner": {
+                "kind": "conj",
+                "lhs": {"kind": "once", "interval": {"left": 0, "right": 1},
+                        "inner": {"kind": "rel", "rel": "R", "args": [0]}},
+                "rhs": {"kind": "atom", "op": "ge", "lhs": var(0), "rhs": var(1)}
+            }
+        }),
+    );
+    let nonlinear = write(
+        "nonlinear.json",
+        json!({
+            "kind": "ex_r",
+            "inner": {"kind": "atom", "op": "eq", "rhs": var(1),
+                      "lhs": {"kind": "mul", "lhs": var(0), "rhs": var(0)}}
+        }),
+    );
+    let sep_policy = write(
+        "separation.json",
+        json!({
+            "kind": "ex_r",
+            "inner": {"kind": "conj", "lhs": {"kind": "tp", "var": 0},
+                      "rhs": {"kind": "atom", "op": "ge", "lhs": var(0),
+                              "rhs": {"kind": "const", "value": 11}}}
+        }),
+    );
+    let unguarded = write(
+        "unguarded.json",
+        json!({
+            "kind": "ex_adom",
+            "inner": {"kind": "neg", "inner": {"kind": "rel", "rel": "R", "args": [0]}}
+        }),
+    );
+    let unbounded = write(
+        "unbounded.json",
+        json!({
+            "kind": "once", "interval": {"left": 0},
+            "inner": {"kind": "rel", "rel": "P", "args": []}
+        }),
+    );
+
+    let run = |sub: &str, policy: &std::path::Path, trace_paths: &[PathBuf], flags: &[&str]| {
+        let mut command = Command::new(bin_path());
+        command.args([sub, "--policy"]).arg(policy);
+        for path in trace_paths {
+            command.arg("--trace").arg(path);
+        }
+        command.args(flags).arg("--json").output().unwrap()
+    };
+    let expect_json = |out: std::process::Output, code| -> Value {
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let expect_error = |out: std::process::Output, diagnostic: &str| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            stderr.contains(diagnostic),
+            "expected {diagnostic:?} in {stderr:?}"
+        );
+    };
+    let expect_traces = |report: &Value, expected: &[Value]| {
+        let reports = report["traces"].as_array().unwrap();
+        assert_eq!(reports.len(), expected.len());
+        for (index, (got, want)) in reports.iter().zip(expected).enumerate() {
+            assert_eq!(got["path"], traces[index].to_str().unwrap());
+            assert_eq!(got["base_idx"], [10, 42][index]);
+            assert_eq!(&got["verdicts"], want);
+            let verdicts = want.as_array().unwrap();
+            let yes = verdicts
+                .iter()
+                .filter(|v| v.as_bool() == Some(true))
+                .count();
+            assert_eq!(got["true_count"], yes);
+            assert_eq!(got["false_count"], verdicts.len() - yes);
+        }
+    };
+
+    for mode in ["window", "philly", "nra", "nra-collapse"] {
+        let flags = ["--rqc", mode, "--env", "[\"3/2\"]"];
+        let report = expect_json(run("eval-core", &linear, &traces, &flags), 0);
+        assert_eq!(report["past_horizon"], "1");
+        assert_eq!(report["future_horizon"], "0");
+        expect_traces(&report, &[json!([true, true, false]), json!([false, true])]);
+
+        let nonlinear_ok = matches!(mode, "nra" | "nra-collapse");
+        let check = run("check-policy", &nonlinear, &[], &["--rqc", mode]);
+        assert_eq!(
+            expect_json(check, if nonlinear_ok { 0 } else { 2 })["valid"],
+            nonlinear_ok
+        );
+        if nonlinear_ok {
+            let report = expect_json(run("eval-core", &nonlinear, &traces, &flags), 0);
+            expect_traces(&report, &[json!([true, true, true]), json!([true, true])]);
+        }
+
+        for (policy, diagnostic, expected) in [
+            // The collapsed evaluator can use later values from the same trace's active domain.
+            (
+                &unguarded,
+                "UnguardedAdom",
+                [json!([true, true, true]), json!([true, true])],
+            ),
+            (
+                &unbounded,
+                "UnboundedHorizon",
+                [json!([true, true, true]), json!([false, true])],
+            ),
+        ] {
+            let collapse = mode == "nra-collapse";
+            let check = run("check-policy", policy, &[], &["--rqc", mode]);
+            let report = expect_json(check, if collapse { 0 } else { 2 });
+            assert_eq!(report["valid"], collapse);
+            if collapse {
+                let report = expect_json(run("eval-core", policy, &traces, &flags), 0);
+                expect_traces(&report, &expected);
+                if diagnostic == "UnboundedHorizon" {
+                    assert_eq!(report["past_horizon"], "unbounded");
+                }
+            } else {
+                assert!(
+                    report["error"].as_str().unwrap().contains(diagnostic),
+                    "{mode}: {report}"
+                );
+            }
+        }
+    }
+
+    for mode in ["window", "nra"] {
+        let flags = ["--rqc", mode, "--sep-tp"];
+        expect_error(
+            run("check-policy", &sep_policy, &[], &flags),
+            "only supported",
+        );
+        expect_error(
+            run("eval-core", &sep_policy, &traces, &flags),
+            "only supported",
+        );
+    }
+    let separated = ["--rqc", "philly", "--sep-tp"];
+    let good = expect_json(run("eval-core", &sep_policy, &traces[..1], &separated), 0);
+    expect_traces(&good, &[json!([false, true, true])]);
+    expect_error(
+        run("eval-core", &sep_policy, &traces, &separated),
+        "trace global timepoints missing from active data domain",
+    );
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_schema_ext_adversarial_json_and_deep_32768() {
+    use crv_cli::schema::CmpOpSpec;
+    use crv_cli::schema_ext::{
+        BoolNraSpec, IntArithAtomSpec, IntPolySpec, IntSpec, NraFilterBatchSpec, parse_int_env_str,
+        parse_int_formula_str, parse_int_trace_str, parse_nra_filter_batch_str,
+    };
+    use crv_core::iter_json::IterJsonValue;
+
+    let nested_duplicate = r#"{"formulas":[],"metadata":[{"extra":1,"\u0065xtra":2}]}"#;
+    let error = parse_nra_filter_batch_str(nested_duplicate).unwrap_err();
+    assert!(
+        error.contains("duplicate") && error.contains("extra"),
+        "{error}"
+    );
+    let error = parse_int_formula_str(r#"{"kind":"tp","var":0,"var":1}"#).unwrap_err();
+    assert!(
+        error.contains("duplicate") && error.contains("var"),
+        "{error}"
+    );
+
+    // Unique undeclared fields are ignored. They cannot replace required fields or kinds.
+    let with_extra = r#"{"formulas":[{"kind":"guard","value":true,"tag":"metadata"}],"extra":7}"#;
+    assert_eq!(
+        parse_nra_filter_batch_str(with_extra),
+        parse_nra_filter_batch_str(r#"[{"kind":"guard","value":true}]"#)
+    );
+    assert!(
+        parse_nra_filter_batch_str(r#"{"formula":[]}"#)
+            .unwrap_err()
+            .contains("formulas")
+    );
+    assert!(
+        parse_nra_filter_batch_str(r#"[{"kind":"alien","value":true}]"#)
+            .unwrap_err()
+            .contains("unknown BoolNraSpec kind")
+    );
+    for error in [
+        parse_nra_filter_batch_str(r#"{"formulas":[]} []"#).unwrap_err(),
+        parse_int_formula_str(r#"{"kind":"tp","var":0} garbage"#).unwrap_err(),
+    ] {
+        assert!(error.contains("trailing"), "{error}");
+    }
+
+    for zero in [r#""1/0""#, r#"{"num":1,"den":0}"#] {
+        let raw_batch = format!(r#"[{{"kind":"atom","poly":[{zero}],"op":"eq"}}]"#);
+        let batch = parse_nra_filter_batch_str(&raw_batch).expect("rational representation parses");
+        assert_eq!(
+            batch.to_bool_nras().unwrap_err(),
+            "rational denominator cannot be zero"
+        );
+        let raw_trace = format!(r#"{{"events":[{{"ts":{zero}}}]}}"#);
+        let error = parse_int_trace_str(&raw_trace).unwrap_err();
+        assert!(
+            error.contains("rational denominator cannot be zero"),
+            "{error}"
+        );
+    }
+    let zero_modulus = parse_int_formula_str(
+        r#"{"kind":"congr","expr":{"kind":"var","id":0},"modulus":0,"rem":0}"#,
+    )
+    .unwrap()
+    .to_int_formula()
+    .unwrap();
+    assert_eq!(
+        crv_core::compile_lia(&zero_modulus).err(),
+        Some(crv_core::LiaCompileError::InvalidModulus)
+    );
+    for malformed in ["1.5", "+-1", ""] {
+        let raw = serde_json::json!([malformed]).to_string();
+        let error = parse_int_env_str(&raw).unwrap_err();
+        assert!(error.contains("integer literal"), "{raw}: {error}");
+        assert!(IntSpec::Text(malformed.to_owned()).to_exact_int().is_err());
+    }
+    assert!(parse_int_env_str("[1.5]").is_err());
+
+    fn assert_serde_depth_boundary<T>(at_limit: T, over_limit: T, over_json: String)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug + PartialEq,
+    {
+        let json = serde_json::to_string(&at_limit).expect("depth 64 must serialize");
+        assert_eq!(
+            serde_json::from_str::<T>(&json).expect("depth 64 must deserialize"),
+            at_limit
+        );
+        let error = serde_json::to_string(&over_limit).unwrap_err();
+        assert!(error.to_string().contains("depth"), "{error}");
+        let error = serde_json::from_str::<T>(&over_json).unwrap_err();
+        assert!(error.to_string().contains("depth"), "{error}");
+    }
+
+    let make_poly = |depth| {
+        (0..depth).fold(IntPolySpec::Var { id: 7 }, |rhs, _| IntPolySpec::Sub {
+            lhs: Box::new(IntPolySpec::Const {
+                value: IntSpec::Int(-3),
+            }),
+            rhs: Box::new(rhs),
+        })
+    };
+    let poly65 = make_poly(65);
+    let json65 = poly65.to_json_string();
+    assert_serde_depth_boundary(make_poly(64), poly65, json65);
+
+    let make_atom = |poly_depth| IntArithAtomSpec::Cmp {
+        op: CmpOpSpec::Ge,
+        lhs: make_poly(poly_depth),
+        rhs: IntPolySpec::Var { id: 0 },
+    };
+    let atom65 = make_atom(64);
+    let json65 = atom65.to_json_string();
+    assert_serde_depth_boundary(make_atom(63), atom65, json65);
+
+    // Batch depth is measured from each formula root.
+    let make_batch = |depth| NraFilterBatchSpec {
+        grid_cells: Some(8),
+        formulas: vec![
+            BoolNraSpec::Guard { value: false },
+            (0..depth).fold(BoolNraSpec::Guard { value: true }, |inner, _| {
+                BoolNraSpec::Neg {
+                    inner: Box::new(inner),
+                }
+            }),
+        ],
+    };
+    let batch65 = make_batch(65);
+    let json65 = batch65.to_json_string();
+    assert_eq!(parse_nra_filter_batch_str(&json65).unwrap(), batch65);
+    assert_serde_depth_boundary(make_batch(64), batch65, json65);
+
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let poly = make_poly(32_768);
+            let mut bytes = Vec::new();
+            poly.write_json(&mut bytes).unwrap();
+            let text = poly.to_json_string();
+            assert_eq!(bytes, text.as_bytes());
+            let raw = IterJsonValue::parse_unique(&text, "IntPolySpec").unwrap();
+            let roundtrip = IntPolySpec::from_iter_json(&raw).unwrap();
+            assert_eq!(roundtrip, poly);
+            assert_eq!(roundtrip.to_json_string(), text);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

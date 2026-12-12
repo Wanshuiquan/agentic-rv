@@ -1,0 +1,16 @@
+# provenance: {"git_commit":"fd631fb972501e1752cc649bbf9e23789bf6b631","git_dirty":true,"source_tree_sha256":"ab8140a93dce5f2cf357af2d575e992f9654d1b1519efdb6dc2952e531b8cc8b","source_file_count":126,"cargo_lock_sha256":"96a84945b7f0dc49aeed211b78ff14ea7c4c485212c84b48d5b5f9e6384661ba","build_profile":"release","build_target":"x86_64-unknown-linux-gnu","runtime_checkout_sha256":"ab8140a93dce5f2cf357af2d575e992f9654d1b1519efdb6dc2952e531b8cc8b","runtime_checkout_file_count":126,"runtime_matches_build_source":true,"cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","gpu_device":"none (CpuSimBackend)"}
+engine,tenants,observed_tenants,events_per_tenant,process_peak_hwm_mib,baseline_rss_mib,post_rss_mib,hwm_delta_mib,rss_delta_mib,bytes_per_tenant_hwm_delta,verdict_parity,status
+agentic-rv-csr,100,100,20,6.555,6.355,6.555,0.199,0.199,2089.0,ok,ok
+z3-since,100,100,20,74.102,6.848,74.102,67.254,67.254,705208.3,ok,ok
+agentic-rv-csr,500,500,20,8.172,7.660,8.172,0.512,0.512,1073.2,ok,ok
+z3-since,500,500,20,245.055,11.156,245.055,233.898,233.898,490520.6,ok,ok
+agentic-rv-csr,1000,1000,20,10.254,8.941,10.254,1.312,1.312,1376.3,ok,ok
+z3-since,1000,1000,20,458.461,16.457,458.461,442.004,442.004,463474.7,ok,ok
+agentic-rv-csr,5000,5000,20,25.793,20.633,25.793,4.922,5.160,1032.2,ok,ok
+z3-since,5000,5000,20,2166.383,59.117,2166.383,2107.266,2107.266,441925.6,ok,ok
+agentic-rv-csr,10000,10000,20,46.242,35.234,46.242,8.855,11.008,928.6,ok,ok
+z3-since,10000,NA,20,NA,NA,NA,NA,NA,NA,skipped,skipped_above_cap
+agentic-rv-csr,50000,50000,20,198.680,153.184,198.680,32.680,45.496,685.3,ok,ok
+z3-since,50000,NA,20,NA,NA,NA,NA,NA,NA,skipped,skipped_above_cap
+agentic-rv-csr,100000,100000,20,399.059,300.812,399.059,71.645,98.246,751.2,ok,ok
+z3-since,100000,NA,20,NA,NA,NA,NA,NA,NA,skipped,skipped_above_cap

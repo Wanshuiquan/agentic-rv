@@ -1,0 +1,3 @@
+{"ts": 0, "relations": {"Pool": [[4, 4, 16]]}}
+{"ts": 5, "relations": {"Pool": [[10, 2, 20]]}}
+{"ts": 16, "relations": {"Pool": [[2, 4, 8]]}}

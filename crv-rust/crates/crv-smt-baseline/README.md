@@ -130,6 +130,13 @@ cargo run --release -p crv-smt-baseline -- bench-suite2-gpu \
 # Local multi-core CPU baseline matching Colab CSR matrix
 cargo run --release -p crv-smt-baseline -- bench-csr-cpu \
   --threads 16 --out-dir /tmp/local_cpu
+
+# Suite III NRA parity & RQ5/RQ6 benchmarks
+cargo run --release -p crv-smt-baseline -- nra-parity --manifest ../benchmarks/policies/suite3_nra/manifest.json
+cargo run --release -p crv-smt-baseline -- bench-nra \
+  --windows 5,10,20 --events 40 --threads 16 --batches 64,512,4096 --fallback-rates 0.0,0.05,0.20 --cuda-mode sim --timeout-ms 500 --out-dir /tmp/paper_pilot
+cargo run --release -p crv-smt-baseline -- bench-qe-compare \
+  --threads 16 --tenants 64 --events-per-tenant 20 --windows 10,50,100 --cuda-mode sim --out-dir /tmp/paper_pilot
 ```
 
 ---

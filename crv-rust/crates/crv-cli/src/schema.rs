@@ -16,7 +16,7 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use serde::{Deserialize, Serialize};
 
-fn format_bounded_snippet(raw: &str) -> String {
+pub(super) fn format_bounded_snippet(raw: &str) -> String {
     const MAX_ERR_SNIPPET_CHARS: usize = 64;
     let total_bytes = raw.len();
     let mut chars = raw.chars();
@@ -32,14 +32,14 @@ fn format_bounded_snippet(raw: &str) -> String {
 // Shared iterative heap-stack traits (32,768-depth stack safety on 2 MiB)
 // ---------------------------------------------------------------------------
 
-trait IterDrop: Sized {
+pub(super) trait IterDrop: Sized {
     type Item;
     fn is_leaf(&self) -> bool;
     fn drain_children(&mut self, stack: &mut Vec<Self::Item>);
     fn drain_item(item: Self::Item, stack: &mut Vec<Self::Item>);
 }
 
-fn iter_drop<T: IterDrop>(root: &mut T) {
+pub(super) fn iter_drop<T: IterDrop>(root: &mut T) {
     if root.is_leaf() {
         return;
     }
@@ -51,7 +51,7 @@ fn iter_drop<T: IterDrop>(root: &mut T) {
 }
 
 #[inline]
-fn take_non_leaf<T, Item>(
+pub(super) fn take_non_leaf<T, Item>(
     slot: &mut T,
     dummy: T,
     is_leaf: fn(&T) -> bool,
@@ -63,11 +63,11 @@ fn take_non_leaf<T, Item>(
     }
 }
 
-trait IterEqPair<'a>: Sized {
+pub(super) trait IterEqPair<'a>: Sized {
     fn step(self, stack: &mut Vec<Self>) -> bool;
 }
 
-fn iter_eq<'a, P: IterEqPair<'a>>(init: P) -> bool {
+pub(super) fn iter_eq<'a, P: IterEqPair<'a>>(init: P) -> bool {
     let mut stack = vec![init];
     while let Some(pair) = stack.pop() {
         if !pair.step(&mut stack) {
@@ -77,11 +77,11 @@ fn iter_eq<'a, P: IterEqPair<'a>>(init: P) -> bool {
     true
 }
 
-trait IterDebugTok<'a>: Sized {
+pub(super) trait IterDebugTok<'a>: Sized {
     fn step(self, f: &mut core::fmt::Formatter<'_>, stack: &mut Vec<Self>) -> core::fmt::Result;
 }
 
-fn fmt_iter_debug<'a, T: IterDebugTok<'a>>(
+pub(super) fn fmt_iter_debug<'a, T: IterDebugTok<'a>>(
     init: T,
     f: &mut core::fmt::Formatter<'_>,
 ) -> core::fmt::Result {
@@ -92,12 +92,12 @@ fn fmt_iter_debug<'a, T: IterDebugTok<'a>>(
     Ok(())
 }
 
-enum PostOrderOp<'a, N, B> {
+pub(super) enum PostOrderOp<'a, N, B> {
     Enter(&'a N),
     Build(B),
 }
 
-trait FromIterJsonTrusted: Sized {
+pub(super) trait FromIterJsonTrusted: Sized {
     const TYPE_NAME: &'static str;
     fn from_iter_json_trusted(v: &IterJsonValue) -> Result<Self, String>;
 }
@@ -246,7 +246,7 @@ impl IntervalSpec {
     }
 }
 
-fn parse_interval_raw(spec: &IntervalSpec) -> Result<Interval, String> {
+pub(super) fn parse_interval_raw(spec: &IntervalSpec) -> Result<Interval, String> {
     let left = spec.left.to_exact_rat()?;
     let right = match &spec.right {
         Some(r) => RightBound::Finite(r.to_exact_rat()?),
@@ -989,21 +989,21 @@ pub struct TemporalTraceSpec {
     pub events: Vec<TemporalEventSpec>,
 }
 
-struct TraceJsonLabels {
-    empty_err: &'static str,
-    array_ctx: &'static str,
-    array_err_prefix: &'static str,
-    obj_ctx: &'static str,
-    obj_validate_prefix: &'static str,
-    non_container_err: &'static str,
-    single_parse_prefix: &'static str,
-    jsonl_parse_prefix: &'static str,
-    jsonl_ctx_prefix: &'static str,
-    jsonl_err_prefix: &'static str,
-    jsonl_container_err_prefix: &'static str,
+pub(super) struct TraceJsonLabels {
+    pub(super) empty_err: &'static str,
+    pub(super) array_ctx: &'static str,
+    pub(super) array_err_prefix: &'static str,
+    pub(super) obj_ctx: &'static str,
+    pub(super) obj_validate_prefix: &'static str,
+    pub(super) non_container_err: &'static str,
+    pub(super) single_parse_prefix: &'static str,
+    pub(super) jsonl_parse_prefix: &'static str,
+    pub(super) jsonl_ctx_prefix: &'static str,
+    pub(super) jsonl_err_prefix: &'static str,
+    pub(super) jsonl_container_err_prefix: &'static str,
 }
 
-fn parse_json_or_jsonl_events<E, Out>(
+pub(super) fn parse_json_or_jsonl_events<E, Out>(
     raw: &str,
     labels: &TraceJsonLabels,
     mut decode_event: impl FnMut(&IterJsonValue) -> Result<E, String>,
@@ -1582,7 +1582,7 @@ pub enum DogwoodFormulaSpec {
     },
 }
 
-enum DropDwSpec {
+pub(super) enum DropDwSpec {
     Term(DogwoodTermSpec),
     Formula(DogwoodFormulaSpec),
 }
@@ -2534,7 +2534,7 @@ pub fn parse_dogwood_events_str(raw: &str) -> Result<Vec<DogwoodEvent>, String> 
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn obj_entries<'a>(
+pub(super) fn obj_entries<'a>(
     v: &'a IterJsonValue,
     ctx: &str,
 ) -> Result<&'a [(String, IterJsonValue)], String> {
@@ -2543,12 +2543,12 @@ fn obj_entries<'a>(
 }
 
 #[inline]
-fn obj_get<'a>(entries: &'a [(String, IterJsonValue)], key: &str) -> Option<&'a IterJsonValue> {
+pub(super) fn obj_get<'a>(entries: &'a [(String, IterJsonValue)], key: &str) -> Option<&'a IterJsonValue> {
     entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
 #[inline]
-fn obj_req<'a>(
+pub(super) fn obj_req<'a>(
     entries: &'a [(String, IterJsonValue)],
     key: &str,
     ctx: &str,
@@ -2557,12 +2557,12 @@ fn obj_req<'a>(
 }
 
 #[inline]
-fn parse_str<'a>(v: &'a IterJsonValue, ctx: &str) -> Result<&'a str, String> {
+pub(super) fn parse_str<'a>(v: &'a IterJsonValue, ctx: &str) -> Result<&'a str, String> {
     v.as_str().ok_or_else(|| format!("expected string for {ctx}"))
 }
 
 #[inline]
-fn obj_req_str<'a>(
+pub(super) fn obj_req_str<'a>(
     entries: &'a [(String, IterJsonValue)],
     key: &str,
     ctx: &str,
@@ -2571,18 +2571,18 @@ fn obj_req_str<'a>(
 }
 
 #[inline]
-fn parse_bool(v: &IterJsonValue, ctx: &str) -> Result<bool, String> {
+pub(super) fn parse_bool(v: &IterJsonValue, ctx: &str) -> Result<bool, String> {
     v.as_bool().ok_or_else(|| format!("expected boolean for {ctx}"))
 }
 
 #[inline]
-fn parse_i64(v: &IterJsonValue, ctx: &str) -> Result<i64, String> {
+pub(super) fn parse_i64(v: &IterJsonValue, ctx: &str) -> Result<i64, String> {
     v.as_i64()
         .ok_or_else(|| format!("expected signed 64-bit integer for {ctx}"))
 }
 
 #[inline]
-fn parse_usize(v: &IterJsonValue, ctx: &str) -> Result<usize, String> {
+pub(super) fn parse_usize(v: &IterJsonValue, ctx: &str) -> Result<usize, String> {
     let n = v
         .as_u64()
         .ok_or_else(|| format!("expected non-negative integer for {ctx}"))?;
@@ -2590,7 +2590,7 @@ fn parse_usize(v: &IterJsonValue, ctx: &str) -> Result<usize, String> {
 }
 
 #[inline]
-fn parse_array<'a>(v: &'a IterJsonValue, ctx: &str) -> Result<&'a [IterJsonValue], String> {
+pub(super) fn parse_array<'a>(v: &'a IterJsonValue, ctx: &str) -> Result<&'a [IterJsonValue], String> {
     v.as_array()
         .ok_or_else(|| format!("expected JSON array for {ctx}"))
 }
@@ -2625,7 +2625,7 @@ fn parse_nonempty_string_vec(v: &IterJsonValue, ctx: &str) -> Result<Vec<String>
 }
 
 #[inline]
-fn parse_var_id_vec(v: &IterJsonValue, ctx: &str) -> Result<Vec<VarId>, String> {
+pub(super) fn parse_var_id_vec(v: &IterJsonValue, ctx: &str) -> Result<Vec<VarId>, String> {
     parse_array(v, ctx)?
         .iter()
         .map(|it| parse_usize(it, ctx))
@@ -3589,7 +3589,7 @@ impl<'de> serde::de::Visitor<'de> for BoundedIterJsonSeed {
     }
 }
 
-fn deserialize_via_bounded_seed<'de, T, D>(
+pub(super) fn deserialize_via_bounded_seed<'de, T, D>(
     deserializer: D,
     convert: impl FnOnce(&IterJsonValue) -> Result<T, String>,
 ) -> Result<T, D::Error>
@@ -3601,7 +3601,7 @@ where
     convert(&val).map_err(serde::de::Error::custom)
 }
 
-trait SerdeDepthGuard {
+pub(super) trait SerdeDepthGuard {
     fn exceeds_serde_depth(&self, max_depth: usize) -> bool {
         let _ = max_depth;
         false
@@ -3712,8 +3712,8 @@ impl_deserialize_spec!(
 // Iterative heap-backed JSON serialization & depth-guarded `serde::Serialize`
 // ---------------------------------------------------------------------------
 
-const SAFE_SERDE_SERIALIZER_MAX_DEPTH: usize = 64;
-const SERDE_DEPTH_ERR: &str =
+pub(super) const SAFE_SERDE_SERIALIZER_MAX_DEPTH: usize = 64;
+pub(super) const SERDE_DEPTH_ERR: &str =
     "nesting depth exceeds safe recursive serde::Serializer limit; use write_json / to_json_string";
 
 enum DepthRoot<'a> {
@@ -3832,7 +3832,7 @@ fn spec_depth_exceeds_limit(root: DepthRoot<'_>, max_depth: usize) -> bool {
     false
 }
 
-struct Bounded<'a, T: ?Sized>(&'a T);
+pub(super) struct Bounded<'a, T: ?Sized>(pub(super) &'a T);
 struct BoundedPair<'a, V>(&'a str, &'a V);
 struct BoundedPairs<'a, V>(&'a [(String, V)]);
 
@@ -4510,3 +4510,10 @@ impl_write_json!(
     DogwoodPolicyFileSpec => JsonSerTok::DwPolicy,
     DogwoodEventSpec => JsonSerTok::DwEvent,
 );
+
+pub(super) use impl_bounded_serialize;
+pub(super) use impl_deserialize_spec;
+pub(super) use impl_from_iter_json;
+pub(super) use push_toks;
+pub(super) use ser_map;
+pub use crate::schema_ext::*;

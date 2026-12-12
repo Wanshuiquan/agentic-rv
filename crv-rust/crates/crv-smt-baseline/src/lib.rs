@@ -5,6 +5,7 @@ pub mod config;
 pub mod gpu_cpu_eval;
 pub mod metrics;
 pub mod monitor;
+pub mod nra_eval;
 pub mod paper_eval;
 pub mod suite2;
 

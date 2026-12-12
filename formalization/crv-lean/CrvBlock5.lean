@@ -10,5 +10,6 @@ public import CrvBlock5.LiaCutSampling
 public import CrvBlock5.LiaSymbolicElim
 public import CrvBlock5.LiaCompiler
 public import CrvBlock5.LiaHellyDeque
+public import CrvBlock5.RqcLIA
 
 @[expose] public section

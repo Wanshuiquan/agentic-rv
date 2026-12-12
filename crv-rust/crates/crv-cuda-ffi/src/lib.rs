@@ -15,6 +15,8 @@ use crv_cuda::{
     IntervalGpu, MarshaledHellyBatch, U128Gpu,
 };
 
+use crv_cuda::nra_filter::{GpuNraFilterBackend, MarshaledNraFilterBatch, NraFilterVerdict};
+
 const CRV_CUDA_OK: c_int = 0;
 const CRV_CUDA_ERR_NO_DEVICE: c_int = 2;
 
@@ -56,7 +58,52 @@ const _: () = {
     assert!(offset_of!(RawCudaPhaseTimings, _pad) == 13);
 };
 
+#[repr(C)]
+struct RawNraFilterBatch {
+    formula_count: u64,
+    node_count: u64,
+    poly_count: u64,
+    coeff_count: u64,
+    h_formula_node_offsets: *const u32,
+    h_node_kinds: *const u8,
+    h_node_op_or_val: *const u8,
+    h_node_lhs_or_poly: *const u32,
+    h_node_rhs: *const u32,
+    h_poly_coeff_offsets: *const u32,
+    h_poly_coeff_lo: *const f64,
+    h_poly_coeff_hi: *const f64,
+    h_cauchy_bounds: *const f64,
+    h_tail_true_flags: *const u8,
+    grid_cells: u32,
+    _pad: [u8; 4],
+}
+
+const _: () = {
+    assert!(size_of::<RawNraFilterBatch>() == 120 && align_of::<RawNraFilterBatch>() == 8);
+    assert!(offset_of!(RawNraFilterBatch, formula_count) == 0);
+    assert!(offset_of!(RawNraFilterBatch, node_count) == 8);
+    assert!(offset_of!(RawNraFilterBatch, poly_count) == 16);
+    assert!(offset_of!(RawNraFilterBatch, coeff_count) == 24);
+    assert!(offset_of!(RawNraFilterBatch, h_formula_node_offsets) == 32);
+    assert!(offset_of!(RawNraFilterBatch, h_node_kinds) == 40);
+    assert!(offset_of!(RawNraFilterBatch, h_node_op_or_val) == 48);
+    assert!(offset_of!(RawNraFilterBatch, h_node_lhs_or_poly) == 56);
+    assert!(offset_of!(RawNraFilterBatch, h_node_rhs) == 64);
+    assert!(offset_of!(RawNraFilterBatch, h_poly_coeff_offsets) == 72);
+    assert!(offset_of!(RawNraFilterBatch, h_poly_coeff_lo) == 80);
+    assert!(offset_of!(RawNraFilterBatch, h_poly_coeff_hi) == 88);
+    assert!(offset_of!(RawNraFilterBatch, h_cauchy_bounds) == 96);
+    assert!(offset_of!(RawNraFilterBatch, h_tail_true_flags) == 104);
+    assert!(offset_of!(RawNraFilterBatch, grid_cells) == 112);
+    assert!(offset_of!(RawNraFilterBatch, _pad) == 116);
+};
+
 unsafe extern "C" {
+    fn crv_cuda_filter_nra_csr_timed(
+        batch: *const RawNraFilterBatch,
+        h_out_verdicts: *mut u8,
+        out_timings: *mut RawCudaPhaseTimings,
+    ) -> c_int;
     fn crv_cuda_is_available() -> c_int;
     fn crv_cuda_device_name(out_buf: *mut c_char, buf_cap: usize) -> c_int;
     fn crv_cuda_eval_temporal_csr_timed(
@@ -329,5 +376,178 @@ impl GpuTemporalBackend for CudaHardwareBackend {
         } else {
             Err(status_to_fallback(status))
         }
+    }
+}
+
+fn ptr_or_null<T>(slice: &[T]) -> *const T {
+    if slice.is_empty() {
+        ptr::null()
+    } else {
+        slice.as_ptr()
+    }
+}
+
+impl GpuNraFilterBackend for CudaHardwareBackend {
+    fn filter_backend_name(&self) -> &'static str {
+        "cuda-hw-nra-filter"
+    }
+
+    fn filter_execution_target(&self) -> ExecutionTarget {
+        ExecutionTarget::CudaHardware
+    }
+
+    fn is_nra_filter_hardware_available(&self) -> bool {
+        cuda_hardware_available()
+    }
+
+    fn launch_nra_filter_batch(
+        &self,
+        batch: &MarshaledNraFilterBatch,
+    ) -> Result<Vec<NraFilterVerdict>, CudaFallbackReason> {
+        self.launch_nra_filter_batch_timed(batch)
+            .map(|(out, _)| out)
+    }
+
+    fn launch_nra_filter_batch_timed(
+        &self,
+        batch: &MarshaledNraFilterBatch,
+    ) -> Result<(Vec<NraFilterVerdict>, Option<CudaPhaseTimings>), CudaFallbackReason> {
+        if !self.is_nra_filter_hardware_available() {
+            return Err(CudaFallbackReason::HardwareUnavailable);
+        }
+        let count = batch.formula_count();
+        if count == 0 {
+            return Ok((Vec::new(), None));
+        }
+
+        let raw_batch = RawNraFilterBatch {
+            formula_count: count as u64,
+            node_count: batch.node_count() as u64,
+            poly_count: batch.poly_count() as u64,
+            coeff_count: batch.poly_coeff_lo().len() as u64,
+            h_formula_node_offsets: ptr_or_null(batch.formula_node_offsets()),
+            h_node_kinds: ptr_or_null(batch.node_kinds()),
+            h_node_op_or_val: ptr_or_null(batch.node_op_or_val()),
+            h_node_lhs_or_poly: ptr_or_null(batch.node_lhs_or_poly()),
+            h_node_rhs: ptr_or_null(batch.node_rhs()),
+            h_poly_coeff_offsets: ptr_or_null(batch.poly_coeff_offsets()),
+            h_poly_coeff_lo: ptr_or_null(batch.poly_coeff_lo()),
+            h_poly_coeff_hi: ptr_or_null(batch.poly_coeff_hi()),
+            h_cauchy_bounds: ptr_or_null(batch.cauchy_bounds()),
+            h_tail_true_flags: ptr_or_null(batch.tail_true_flags()),
+            grid_cells: batch.grid_cells(),
+            _pad: [0; 4],
+        };
+        let mut out = vec![NraFilterVerdict::Unknown as u8; count];
+        let mut timings = RawCudaPhaseTimings::default();
+        // SAFETY: MarshaledNraFilterBatch construction validates all input column lengths.
+        // These slices outlive the synchronous C call, which writes at most count bytes and
+        // initializes the exclusively borrowed timings struct.
+        let status =
+            unsafe { crv_cuda_filter_nra_csr_timed(&raw_batch, out.as_mut_ptr(), &mut timings) };
+        if status != CRV_CUDA_OK {
+            return Err(status_to_fallback(status));
+        }
+        let verdicts = out
+            .into_iter()
+            .map(|value| match value {
+                0 => Ok(NraFilterVerdict::DefiniteFalse),
+                1 => Ok(NraFilterVerdict::Unknown),
+                2 => Ok(NraFilterVerdict::DefiniteTrue),
+                _ => Err(CudaFallbackReason::DeviceRuntimeFailure),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok((verdicts, raw_timings_to_opt(timings)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crv_cuda::nra_filter::{decide_nra_batch_with_filter, marshal_nra_filter_batch};
+
+    #[test]
+    fn nra_route_empty_batch_and_no_device_fallback() {
+        let backend = CudaHardwareBackend::default();
+        let batch = marshal_nra_filter_batch(&[], 1).unwrap();
+        assert_eq!(
+            backend.filter_execution_target(),
+            ExecutionTarget::CudaHardware
+        );
+        if backend.is_nra_filter_hardware_available() {
+            assert_eq!(
+                backend.launch_nra_filter_batch_timed(&batch),
+                Ok((vec![], None))
+            );
+        } else {
+            assert_eq!(
+                backend.launch_nra_filter_batch(&batch),
+                Err(CudaFallbackReason::HardwareUnavailable)
+            );
+            let (out, stats) = decide_nra_batch_with_filter(&backend, &[], 1, 0).unwrap();
+            assert!(out.is_empty());
+            assert_eq!(
+                stats.target,
+                ExecutionTarget::CpuFallback(CudaFallbackReason::HardwareUnavailable)
+            );
+            assert_eq!(stats.phase_timings, None);
+        }
+    }
+
+    #[test]
+    fn nra_guard_batch_uses_device_or_reports_unavailability() {
+        use crv_cuda::nra_filter::{NRA_NODE_GUARD_FALSE, NRA_NODE_GUARD_TRUE, NRA_TAIL_POS_TRUE};
+
+        let batch = MarshaledNraFilterBatch::try_new(
+            vec![0, 1, 2],
+            vec![NRA_NODE_GUARD_FALSE, NRA_NODE_GUARD_TRUE],
+            vec![0, 0],
+            vec![0, 0],
+            vec![0, 0],
+            vec![0],
+            vec![],
+            vec![],
+            vec![1.0, 1.0],
+            vec![0, NRA_TAIL_POS_TRUE],
+            1,
+        )
+        .unwrap();
+        let backend = CudaHardwareBackend::default();
+        let result = backend.launch_nra_filter_batch_timed(&batch);
+        if backend.is_nra_filter_hardware_available() {
+            let (verdicts, timings) = result.unwrap();
+            assert_eq!(
+                verdicts,
+                [
+                    NraFilterVerdict::DefiniteFalse,
+                    NraFilterVerdict::DefiniteTrue
+                ]
+            );
+            assert!(timings.is_some());
+        } else {
+            assert_eq!(result, Err(CudaFallbackReason::HardwareUnavailable));
+        }
+    }
+
+    #[cfg(not(crv_nvcc_linked))]
+    #[test]
+    fn nra_host_stub_clears_phase_timings() {
+        let mut timings = RawCudaPhaseTimings {
+            h2d_ms: 1.0,
+            kernel_ms: 2.0,
+            d2h_ms: 3.0,
+            valid: 1,
+            _pad: [0xff; 3],
+        };
+        // SAFETY: the stub ignores both batch and output pointers and writes the timings struct.
+        let status =
+            unsafe { crv_cuda_filter_nra_csr_timed(ptr::null(), ptr::null_mut(), &mut timings) };
+        assert_eq!(status, CRV_CUDA_ERR_NO_DEVICE);
+        assert_eq!(
+            (timings.h2d_ms, timings.kernel_ms, timings.d2h_ms),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(timings.valid, 0);
+        assert_eq!(timings._pad, [0; 3]);
     }
 }
