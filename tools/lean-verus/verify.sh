@@ -29,11 +29,15 @@ expect_rejection() {
         echo "$module mutation did not apply" >&2
         exit 1
     fi
-    if (cd "$mutant" && cargo verus focus -p crv-core -- --verify-module "$module") > "$log" 2>&1; then
+    # The unmodified crate passed full verification above. Focus each
+    # mutation on the changed function when the name is unambiguous.
+    local -a focus=(--verify-only-module "$module")
+    if [[ -n ${4:-} ]]; then focus+=(--verify-function "$4"); fi
+    if (cd "$mutant" && cargo verus focus -p crv-core -- "${focus[@]}") > "$log" 2>&1; then
         echo "Verus accepted the $module mutant" >&2
         exit 1
     fi
-    if ! grep -A5 '^error: postcondition not satisfied' "$log" | grep -F "$expected" >/dev/null; then
+    if ! sed -n '/^error: postcondition not satisfied/,/failed this postcondition/p' "$log" | grep -F "$expected" >/dev/null; then
         tail -n 60 "$log" >&2
         exit 1
     fi
@@ -75,6 +79,11 @@ sed -i '/^    pub fn mul(/,/^    }/s/Self::from_pair_verified(num, den)/Self::fr
 expect_rejection num 'rat_eq(res.view_rat(), rat_mul(' rat-mul
 cp "$mutant/pristine/num.rs" "$rational"
 
+# A missing result on an exact square violates the reverse implication.
+sed -i '/^    pub(crate) fn exact_sqrt(/,/^    }/s/^        Some(root)$/        None/' "$rational"
+expect_rejection num 'root.is_some() <==> (exists|p: int, q: int|' rat-sqrt '*exact_sqrt'
+cp "$mutant/pristine/num.rs" "$rational"
+
 # [0, 1] on [0, 0] satisfies the old length, order and coverage clauses.
 # Only the reverse implication from CRV.mem_sortDedup rules out the extra 1.
 for kind in int rat; do
@@ -99,7 +108,7 @@ done
 for module in trace lia_compiler; do
     file="$mutant/crates/crv-core/src/$module.rs"
     sed -i '/^fn clone_.*snapshot(/,/^}/s/s.relations.clone()/Arc::new(Vec::new())/' "$file"
-    expect_rejection "$module" 'res == *s' "clone-$module"
+    expect_rejection "$module" 'res == *s' "clone-$module" 'clone_*'
     cp "$mutant/pristine/$module.rs" "$file"
 done
 
@@ -109,97 +118,114 @@ expect_rejection lia_rqc_philly 'res == is_no_ex_z_spec(*f)'
 cp "$mutant/pristine/lia_rqc_philly.rs" "$lia"
 
 sed -i '/^pub fn has_no_bound_ex_z_tp(/,/^}/s/^    check_lia_binders/    !check_lia_binders/' "$lia"
-expect_rejection lia_rqc_philly 'res == has_no_bound_ex_z_tp_spec(*f)' lia-bound-tp
+expect_rejection lia_rqc_philly 'res == has_no_bound_ex_z_tp_spec(*f)' lia-bound-tp has_no_bound_ex_z_tp
 cp "$mutant/pristine/lia_rqc_philly.rs" "$lia"
 
 sed -i '/^pub fn is_linear_in_ex_z(/,/^}/s/^    check_lia_binders/    !check_lia_binders/' "$lia"
-expect_rejection lia_rqc_philly 'res == is_linear_in_ex_z_spec(*f)' lia-linear
+expect_rejection lia_rqc_philly 'res == is_linear_in_ex_z_spec(*f)' lia-linear is_linear_in_ex_z
 cp "$mutant/pristine/lia_rqc_philly.rs" "$lia"
 
 lra="$mutant/crates/crv-core/src/lra_rqc_philly.rs"
 sed -i '/^pub fn has_no_bound_real_lra_tp(/,/^}/s/^    check_lra_binder_scope/    !check_lra_binder_scope/' "$lra"
-expect_rejection lra_rqc_philly 'result == has_no_bound_real_lra_tp_spec(*f)' lra-bound-tp
+expect_rejection lra_rqc_philly 'result == has_no_bound_real_lra_tp_spec(*f)' lra-bound-tp has_no_bound_real_lra_tp
 cp "$mutant/pristine/lra_rqc_philly.rs" "$lra"
 
 sed -i '/^pub fn has_linear_ex_r_targets(/,/^}/s/^    check_lra_binder_scope/    !check_lra_binder_scope/' "$lra"
-expect_rejection lra_rqc_philly 'result == has_linear_ex_r_targets_spec(*f)' lra-linear
+expect_rejection lra_rqc_philly 'result == has_linear_ex_r_targets_spec(*f)' lra-linear has_linear_ex_r_targets
 cp "$mutant/pristine/lra_rqc_philly.rs" "$lra"
 
 # Replacing a verified output with a different body or result must fail at
 # the public source-derived contract, even after the local proofs succeeded.
 compiler="$mutant/crates/crv-core/src/compiler.rs"
 sed -i '/^pub fn compile_lra(/,/^}/s/^    Ok(plan)$/    Ok(build_lra_ctra(ExecutableQuery::Affine(QueryPlan::Tp(0)), plan.past, plan.future))/' "$compiler"
-expect_rejection compiler 'Ok(plan) => plan.wf()' lra-compile
+expect_rejection compiler 'Ok(plan) => plan.wf()' lra-compile compile_lra
 cp "$mutant/pristine/compiler.rs" "$compiler"
 
 sed -i '/^pub fn try_eval_plan(/,/^}/s/^    try_eval_plan_checked(plan, trace, anchor, env, &proj_eliminate)$/    Err(NraEvalError::MalformedEnv)/' "$compiler"
-expect_rejection compiler '==> res == Ok(eval_plan_spec(' lra-eval
+expect_rejection compiler '==> res == Ok(eval_plan_spec(' lra-eval try_eval_plan
 cp "$mutant/pristine/compiler.rs" "$compiler"
 
 lia_compiler="$mutant/crates/crv-core/src/lia_compiler.rs"
 sed -i '/^pub fn compile_lia(/,/^}/s/^    Ok(plan)$/    Ok(build_lia_ctra(LiaExecutableQuery::Affine(LiaQueryPlan::Tp(0)), plan.past, plan.future))/' "$lia_compiler"
-expect_rejection lia_compiler 'Ok(plan) => plan.wf()' lia-compile
+expect_rejection lia_compiler 'Ok(plan) => plan.wf()' lia-compile compile_lia
+cp "$mutant/pristine/lia_compiler.rs" "$lia_compiler"
+
+sed -i '/^pub fn lia_query_is_wf(/,/^}/s/^    lia_exec_admission_verified(q)$/    true/' "$lia_compiler"
+expect_rejection lia_compiler 'b == lia_query_wf_spec(*q)' lia-query lia_query_is_wf
+cp "$mutant/pristine/lia_compiler.rs" "$lia_compiler"
+
+sed -i '/^pub fn try_eval_lia_plan(/,/^}/s/^    lia_mixed_try_eval_plan(plan, trace, anchor, env, lia_eval_affine_query)$/    Err(LiaEvalError::MalformedEnv)/' "$lia_compiler"
+expect_rejection lia_compiler '==> res == Ok(eval_lia_plan_spec(' lia-eval try_eval_lia_plan
 cp "$mutant/pristine/lia_compiler.rs" "$lia_compiler"
 
 nra="$mutant/crates/crv-core/src/nra_compiler.rs"
 sed -i '/^pub fn compile_nra(/,/^}/s/^    Ok(plan)$/    Ok(NraCTRAPlan { body: NraExecutableQuery::Tp(0), past: plan.past, future: plan.future, projected: OnceLock::default() })/' "$nra"
-expect_rejection nra_compiler 'Ok(plan) => plan.wf()' nra-compile
+expect_rejection nra_compiler 'Ok(plan) => plan.wf()' nra-compile compile_nra
 cp "$mutant/pristine/nra_compiler.rs" "$nra"
 
+sed -i '/^pub fn eval_nra_plan(/,/^}/s/^        eval_nra_closed(.*)$/        Err(NraEvalError::MalformedEnv)/' "$nra"
+expect_rejection nra_compiler '==> res == Ok(eval_nra_plan_spec(' nra-eval eval_nra_plan
+cp "$mutant/pristine/nra_compiler.rs" "$nra"
+
+decision="$mutant/crates/crv-core/src/nra_rqc.rs"
+sed -i '/^pub fn nra_decide_1(/,/^}/s/^            return Ok(true);$/            return Ok(false);/' "$decision"
+expect_rejection nra_rqc 'bool_nra_wf_spec(*phi) ==> res == Ok(nra_decide_1_spec(*phi))' nra-witness nra_decide_1
+cp "$mutant/pristine/nra_rqc.rs" "$decision"
+
 sed -i '/^pub fn compile_lia_philly_rqc(/,/^}/s/^    Ok(plan)$/    Err(LiaPhillyRqcError::NonLinearExZTarget)/' "$lia"
-expect_rejection lia_rqc_philly 'match res {' lia-philly-compile
+expect_rejection lia_rqc_philly 'match res {' lia-philly-compile compile_lia_philly_rqc
 cp "$mutant/pristine/lia_rqc_philly.rs" "$lia"
 
 sed -i '/^pub fn compile_lra_philly_rqc(/,/^}/s/^    Ok(plan)$/    Err(LraPhillyRqcError::BinderIndexOverflow)/' "$lra"
-expect_rejection lra_rqc_philly 'match lra_philly_input_error_spec(' lra-philly-compile
+expect_rejection lra_rqc_philly 'match lra_philly_input_error_spec(' lra-philly-compile compile_lra_philly_rqc
 cp "$mutant/pristine/lra_rqc_philly.rs" "$lra"
 
 # Even a quantifier-free replacement with valid machine indices has to
 # agree with the exact Lean collapse and preserve the original semantics.
 sed -i '/^pub fn rqc_collapse_lra_philly(/,/^}/s/^    Ok(p)$/    Ok(CoreFormula::Tp(0))/' "$lra"
-expect_rejection lra_rqc_philly 'if !has_linear_ex_r_targets_spec(*f)' lra-collapse
+expect_rejection lra_rqc_philly 'if !has_linear_ex_r_targets_spec(*f)' lra-collapse rqc_collapse_lra_philly
 cp "$mutant/pristine/lra_rqc_philly.rs" "$lra"
 
 # An integer result still has to implement the source semantics.
 sed -i '/^pub fn rqc_collapse_lia_philly(/,/^}/s/^    Ok(out)$/    Ok(IntFormula::Tp(0))/' "$lia"
-expect_rejection lia_rqc_philly 'Ok(collapsed) => is_no_ex_z_spec(collapsed)' lia-collapse
+expect_rejection lia_rqc_philly 'Ok(collapsed) => is_no_ex_z_spec(collapsed)' lia-collapse rqc_collapse_lia_philly
 cp "$mutant/pristine/lia_rqc_philly.rs" "$lia"
 
 # A missing event time must never be treated as a successful evaluation.
 sed -i '/^pub fn try_eval_lia_philly_plan(/,/^}/s/return Err(LiaPhillyRqcError::TimesNotInDataDomain);/return Ok(true);/' "$lia"
-expect_rejection lia_rqc_philly 'let trace_ok = int_trace_wf_spec(*trace)' lia-time
+expect_rejection lia_rqc_philly 'let trace_ok = int_trace_wf_spec(*trace)' lia-time try_eval_lia_philly_plan
 cp "$mutant/pristine/lia_rqc_philly.rs" "$lia"
 sed -i '/^pub fn try_eval_lra_philly_plan(/,/^}/s/return Err(LraPhillyRqcError::TimesNotInDataDomain);/return Ok(true);/' "$lra"
-expect_rejection lra_rqc_philly 'result == match lra_philly_eval_error_spec(' lra-time
+expect_rejection lra_rqc_philly 'result == match lra_philly_eval_error_spec(' lra-time try_eval_lra_philly_plan
 cp "$mutant/pristine/lra_rqc_philly.rs" "$lra"
 
 # The common ray test must decline unsupported mixed constraints.
 project="$mutant/crates/crv-core/src/lia_compiler.rs"
 sed -i '/^fn unit_has_unbounded_solution(/,/^}/s/^        false$/        true/' "$project"
-expect_rejection lia_compiler 'ok ==> forall|env: Seq<int>|' unit-projection
+expect_rejection lia_compiler 'ok ==> forall|env: Seq<int>|' unit-projection unit_has_unbounded_solution
 cp "$mutant/pristine/lia_compiler.rs" "$project"
 
 # An unsuccessful slice search must never certify the full projection.
 sed -i '/^fn project_on_zero_slice(/,/^}/s/^    found$/    Some(false)/' "$project"
-expect_rejection lia_compiler 'found.is_some() ==> forall|t: IntIndexedTrace' zero-slice
+expect_rejection lia_compiler 'found.is_some() ==> forall|t: IntIndexedTrace' zero-slice project_on_zero_slice
 cp "$mutant/pristine/lia_compiler.rs" "$project"
 
 for kind in lra nra; do
     if [[ $kind == lra ]]; then module=compiler; else module=nra_compiler; fi
     file="$mutant/crates/crv-core/src/$module.rs"
     sed -i "/^pub fn ${kind}_query_is_wf(/,/^}/s/^    true$/    false/" "$file"
-    expect_rejection "$module" "b == ${kind}_query_wf_spec(*q)" "$kind-query"
+    expect_rejection "$module" "b == ${kind}_query_wf_spec(*q)" "$kind-query" "${kind}_query_is_wf"
     cp "$mutant/pristine/$module.rs" "$file"
 done
 
 filter="$mutant/crates/crv-core/src/nra_interval_filter.rs"
 sed -i '/^pub fn tail_sign_at_inf(/,/^}/s/Ok(eval_tail(phi, positive_inf))/Ok(eval_tail(phi, !positive_inf))/' "$filter"
-expect_rejection nra_interval_filter 'bool_nra_wf_spec(*phi) ==> match res' tail-direction
+expect_rejection nra_interval_filter 'bool_nra_wf_spec(*phi) ==> match res' tail-direction tail_sign_at_inf
 cp "$mutant/pristine/nra_interval_filter.rs" "$filter"
 
 # An interval gap can never justify reporting unsatisfiability.
 sed -i '/^pub fn filter_bool_nra_software(/,/^}/s/Ok(NraFilterVerdict::Unknown)/Ok(NraFilterVerdict::DefiniteFalse)/' "$filter"
-expect_rejection nra_interval_filter 'grid_intervals_wf_spec(grid@)) ==> match res' filter-gap
+expect_rejection nra_interval_filter 'grid_intervals_wf_spec(grid@)) ==> match res' filter-gap filter_bool_nra_software
 cp "$mutant/pristine/nra_interval_filter.rs" "$filter"
 
 (

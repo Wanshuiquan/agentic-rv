@@ -41,6 +41,33 @@ theorem compareRat_both_invalid (a b : Pair) (ha : ¬ rat_wf a) (hb : ¬ rat_wf 
   · have hnot : ¬ (a.2 = b.2) := he
     simp [compareRat, rat_cmp_keys, ha, hb, hnot]
 
+/-- The witness may use any positive denominator, including an unreduced one. -/
+def squareWitness (r x : Pair) : Prop := rat_eq (rat_mul r r) x
+
+theorem squareWitness_iff (x : Pair) (hx : rat_wf x) :
+    (∃ r, rat_wf r ∧ squareWitness r x) ↔ ∃ z : ℚ, z * z = value x := by
+  constructor
+  · rintro ⟨r, hr, h⟩
+    exact ⟨value r, (value_mul r r).symm.trans ((rat_eq_iff (wf_mul hr hr) hx).mp h)⟩
+  · rintro ⟨z, hz⟩
+    refine ⟨ofRat z, wf_ofRat z, (rat_eq_iff (wf_mul (wf_ofRat z) (wf_ofRat z)) hx).mpr ?_⟩
+    simpa only [value_mul, value_ofRat] using hz
+
+private def emitExactSqrt : MetaM Unit := do
+  let witness (root : String) := withBody ``squareWitness [root, "self.view_rat()"] fun scope e => do
+    return (← Numeric.translate scope e).code
+  let candidate ← witness "(p, q)"
+  let result ← witness "root.unwrap().view_rat()"
+  LeanVerus.emit "num" "ExactRat" "exact_sqrt" "exec" (``squareWitness_iff).toString
+    (String.intercalate "\n" [
+      "pub(crate) fn exact_sqrt(&self) -> (root: Option<Self>)",
+      "    requires self.wf(),",
+      "    ensures",
+      "        root.is_some() <==> (exists|p: int, q: int| q > 0 &&",
+      "            #[trigger] " ++ candidate ++ "),",
+      "        root.is_some() ==> root.unwrap().wf() &&",
+      "            " ++ result ++ ","])
+
 private def renderKeysApp : Extension := fun _ recur e => do
   if e.isAppOfArity ``rat_cmp_keys 2 then
     let args := e.getAppArgs
@@ -80,9 +107,10 @@ private def emitCompare : MetaM Unit := do
 
 run_cmd liftTermElabM do
   let allowed := [``propext, ``Classical.choice, ``Quot.sound]
-  for decl in [``compareRat_valid, ``compareRat_invalid_first, ``compareRat_both_invalid] do
+  for decl in [``squareWitness_iff, ``compareRat_valid, ``compareRat_invalid_first, ``compareRat_both_invalid] do
     let extra := (← Lean.collectAxioms decl).filter fun ax => !allowed.contains ax
     unless extra.isEmpty do throwError "unexpected axioms in {decl}: {extra}"
+  emitExactSqrt
   emitKeys
   emitCompare
 

@@ -1509,6 +1509,21 @@ pub fn tail_sign_at_inf(phi: &BoolNRA, positive_inf: bool) -> (res: Result<bool,
     Ok(eval_tail(phi, positive_inf))
 }
 
+/// A true unbounded tail gives a shared real witness for the whole formula.
+pub(crate) fn has_tail_witness(phi: &BoolNRA) -> (found: bool)
+    requires bool_nra_wf_spec(*phi),
+    ensures
+        found == (tail_sign_spec(*phi, true) || tail_sign_spec(*phi, false)),
+        found ==> nra_decide_1_spec(*phi),
+{
+    let found = eval_tail(phi, true) || eval_tail(phi, false);
+    proof {
+        lemma_tail_witness(*phi, true);
+        lemma_tail_witness(*phi, false);
+    }
+    found
+}
+
 /// Certified software 1D NRA filter checking Cauchy tails and outward-interval
 /// witness/coverage on `grid` (`CRV.filterBoolNRA`).
 pub fn filter_bool_nra_software(
@@ -1524,11 +1539,7 @@ pub fn filter_bool_nra_software(
     if !phi.is_wf() || !grid_wf(grid) {
         return Err(malformed_interval());
     }
-    if eval_tail(phi,true) || eval_tail(phi,false) {
-        proof {
-            lemma_tail_witness(*phi,true);
-            lemma_tail_witness(*phi,false);
-        }
+    if has_tail_witness(phi) {
         return Ok(NraFilterVerdict::DefiniteTrue);
     }
     let bound = cauchy_bound(phi);

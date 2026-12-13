@@ -31,6 +31,24 @@ def queryFormula {σ : RV.Vocabulary} : {V : Type} → NraProgram σ V → CoreF
   | _, .eventually I p => .eventually I (queryFormula p)
   | _, .until I p q => .until I (queryFormula p) (queryFormula q)
 
+/-- The runtime dispatch test must see every real binder, including under
+    negation, active-domain binders and both temporal directions. -/
+def projectionFree {σ : RV.Vocabulary} : {V : Type} → NraProgram σ V → Bool
+  | _, .pureQF _ | _, .rel _ _ | _, .tp _ => true
+  | _, .exR _ => false
+  | _, .neg p | _, .exAdom p | _, .prev _ p | _, .once _ p
+  | _, .next _ p | _, .eventually _ p => projectionFree p
+  | _, .conj p q | _, .disj p q | _, .since _ p q | _, .until _ p q =>
+      projectionFree p && projectionFree q
+
+theorem projectionFree_eq {σ : RV.Vocabulary} {V : Type} (q : NraProgram σ V) :
+    projectionFree q = (queryFormula q).NoExR := by
+  induction q with
+  | pureQF f =>
+    simp only [projectionFree, queryFormula]
+    induction f <;> simp_all [qfFormula, CoreFormula.NoExR]
+  | _ => simp [projectionFree, queryFormula, CoreFormula.NoExR, *]
+
 theorem qfFormula_sat {σ : RV.Vocabulary} {V : Type} (q : QFPolyFormula V)
     (τ : IndexedTrace σ) (i : Fin τ.len) (ν : V → ℝ) :
     (qfFormula q).sat τ i ν ↔ q.sat ν := by
@@ -157,6 +175,38 @@ private def emitProjection (isQf : Bool) : MetaM Unit := do
       s!"    decreases {param},", "{", "    match " ++ param ++ " {"] ++
       rows.map Prod.snd ++ ["    }", "}"])
   LeanVerus.emit "nra_compiler" "" rustName "spec" source.toString code
+
+private def projectionFreeArm (eqn : Name) : MetaM (Name × String) := do
+  forallTelescope (← getConstInfo eqn).type fun _ goal => do
+    let eq ← application goal ``Eq 3
+    let args ← application eq[1]! ``projectionFree 3
+    let input := args[2]!
+    let some ctor := input.getAppFn.constName? | throwError "expected query constructor"
+    let some m := queryCases.find? (·.src == ctor) | throwError "unsupported query {ctor}"
+    let head := "        NraExecutableQuery::" ++ m.rust
+    if m.children == 0 || ctor == ``NraProgram.exR then
+      let noBinder := ctor != ``NraProgram.exR
+      same eq[2]! (toExpr noBinder)
+      let fields := if ctor == ``NraProgram.rel then " { .. }" else "(_)"
+      return (ctor, head ++ fields ++ " => " ++ toString noBinder ++ ",")
+    let recArgs ← if m.children == 2 then application eq[2]! ``Bool.and 2 else pure #[eq[2]!]
+    let base := if m.interval then 3 else 2
+    for sub in recArgs, k in [:m.children] do
+      let actual ← application sub ``projectionFree 3
+      same actual[2]! input.getAppArgs[base + k]!
+    let first := head ++ (if m.interval then "(_, " else "(")
+    return (ctor, first ++ if m.children == 1 then "p) => nra_no_real_projection(*p),"
+      else "p, q) => nra_no_real_projection(*p) && nra_no_real_projection(*q),")
+
+private def emitProjectionFree : MetaM Unit := do
+  let some eqns ← getEqnsFor? ``projectionFree | throwError "missing projectionFree equations"
+  let rows ← eqns.toList.mapM projectionFreeArm
+  let names := rows.map Prod.fst
+  unless names.length == queryCases.length && names.Nodup && queryCases.all (fun c => names.contains c.src) do
+    throwError "incomplete projection dispatch"
+  LeanVerus.emit "nra_compiler" "" "nra_no_real_projection" "spec" (``projectionFree).toString
+    (String.intercalate "\n" (["pub(crate) open spec fn nra_no_real_projection(q: NraExecutableQuery) -> bool",
+      "    decreases q,", "{", "    match q {"] ++ rows.map Prod.snd ++ ["    }", "}"]))
 
 private def emitAdapters : MetaM Unit := do
   let some wf := (← getConstInfo ``queryWf).value? | throwError "missing NRA well-formedness"
@@ -327,6 +377,32 @@ private def externalEval : MetaM Unit := do
     check sides[0]! enough ok
     let error ← mkAppOptM ``Except.error #[some (mkConst ``Unit), some (mkConst ``Bool), some (mkConst ``Unit.unit)]
     check sides[1]! short error
+  -- Validation and window selection have already run in the checked caller.
+  -- The residual algorithm has the full-window query semantics.
+  LeanVerus.emit "nra_compiler" "" "eval_nra_real_projection" "exec" (``queryFormula_sat).toString
+    (String.intercalate "\n" [
+      "pub(crate) fn eval_nra_real_projection(",
+      "    plan: &NraCTRAPlan,",
+      "    window: &IndexedTrace,",
+      "    adom: &[ExactRat],",
+      "    local: usize,",
+      "    env: &[ExactRat],",
+      "    Ghost(source): Ghost<IndexedTrace>,",
+      "    Ghost(source_anchor): Ghost<usize>,",
+      ") -> (out: Result<bool, NraEvalError>)",
+      "    requires",
+      "        plan.wf(), window.wf_spec(), local < window.ts_spec().len(),",
+      "        source.wf_spec(), source_anchor < source.ts_spec().len(),",
+      "        eval_nra_spec(nra_query_formula_spec(plan.body_spec()), *window, local, env@)",
+      "            == eval_nra_plan_spec(*plan, source, source_anchor, env@),",
+      "        env_rat_wf(env@), env@.len() >= nra_query_min_env_spec(plan.body_spec()),",
+      "        env_rat_wf(adom@),",
+      "        forall|k:int| 0<=k<adom@.len() ==>",
+      "            crate::trace::trace_active_domain_contains(*window,(#[trigger] adom@[k]).view_rat()),",
+      "        forall|r:(int,int)| crate::num::rat_wf(r) && #[trigger] crate::trace::trace_active_domain_contains(*window,r) ==>",
+      "            exists|k:int| 0<=k<adom@.len() && crate::num::rat_eq((#[trigger] adom@[k]).view_rat(),r),",
+      "        !nra_no_real_projection(plan.body_spec()),",
+      "    ensures out == Ok(eval_nra_spec(nra_query_formula_spec(plan.body_spec()), *window, local, env@)),"])
   LeanVerus.emit "nra_compiler" "" "eval_nra_plan" "exec" (``evalNraPlan_slice).toString
     (String.intercalate "\n" [
       "pub fn eval_nra_plan(",
@@ -403,11 +479,12 @@ private def emitRuntimeDemand : MetaM Unit := do
 
 run_meta do
   let allowed := [``propext, ``Classical.choice, ``Quot.sound]
-  for decl in [``qfFormula_sat, ``queryFormula_sat, ``queryWf_iff, ``evalNraPlan_slice, ``compileNRA_sound, ``CRV.horizon_locality] do
+  for decl in [``projectionFree_eq, ``qfFormula_sat, ``queryFormula_sat, ``queryWf_iff, ``evalNraPlan_slice, ``compileNRA_sound, ``CRV.horizon_locality] do
     let unexpected := (← Lean.collectAxioms decl).filter fun axiomName => !allowed.contains axiomName
     unless unexpected.isEmpty do throwError "unexpected axioms in {decl}: {unexpected}"
   emitProjection true
   emitProjection false
+  emitProjectionFree
   emitAdapters
   emitEvaluation
   emitCompile

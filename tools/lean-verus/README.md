@@ -30,6 +30,8 @@
 - LRA 的常规环境长度按 `usize::MAX` 饱和。Philly 编译器在转换前用 `core_formula_exact_env_spec` 计算精确需求。变量下标至多为 `usize::MAX`，因此需求上界为 `usize::MAX + 1`。Verus 检查了边界 `Tp(usize::MAX)` 的两种长度。
 - `IndexedTrace::active_domain_values` 在一次遍历中按有理数值全局去重。后置条件保证合法性、无重复、来源及覆盖，返回顺序由测试检查。逐项查重的最坏比较次数随输入元素个数呈平方增长，未证明 Rust 的复杂度界。
 
+[Rational.lean](Rational.lean) 证明，对分母为正的数对，存在表示平方根的数对等价于在 ℚ 中存在平方根。编译器将同一平方关系用于 `ExactRat::exact_sqrt` 的完备性和返回值检查。Verus 验证任意精度整数二分和 Bézout 反向证明，适用于未约分的输入。未找到有理平方根不能推出在 ℝ 中无解。
+
 ## 排序、快照和量词检查
 
 与 `8d7d766` 相比，以下 7 个原外部实现都有 Lean 生成合约并通过 Verus 检查。提交 `c3886fd` 时还剩 22 个公开和 2 个私有外部函数。
@@ -44,32 +46,28 @@
 
 ## 查询、投影和区间滤波
 
-相对 `065fd7f`，5 个编译入口、两个 Philly 折叠和 LRA 求值入口的执行体通过 Verus，剩余 4 个外部函数都有 Lean 生成合约。绑定器按字节只读核对这些合约，连 `write` 也不能改写。检查还会拒绝新增外部函数、丢失原有公开接口、把接口移到普通 Rust，或漏掉已登记的生成来源。
+相对 `065fd7f`，`crv-core` 的外部函数从 12 个降到 2 个。原来的 12 个公开入口都已经过 Verus 检查，其中两个 NRA 入口仍有条件地调用受信任的实现。覆盖清单把这两个受限可见函数记作新增外部函数，净减少 10 个。绑定器只读核对其 Lean 生成合约，并拒绝未登记的外部函数、缺失的原公开接口和被移出 Verus 的执行体。三项不透明外部类型另外统计。
 
 | 运行路径 | 已检查的性质 | 仍需验证的实现 |
 |---|---|---|
-| LRA | `compile_lra`、仿射与参数矩阵的语义、查询良构、环境宽度、时间窗、求值前置检查、参数矩阵的实例化和一维实数判定、`try_eval_plan` 的一般仿射查询实例化、虚拟代入和时序执行 | 批量入口的调度 |
-| LIA | `compile_lia`、仿射与参数矩阵、互补上下界、参数周期与样本数、单侧单位不等式和零切片见证、求值前置检查、有界周期的一维切点判定 | `lia_query_is_wf` 的一般仿射摘要和投影、`try_eval_lia_plan` 的 Cooper 消元与执行 |
-| 两类 Philly | `compile_lra_philly_rqc`、`compile_lia_philly_rqc`、输入检查、窗口内语义和错误顺序。两条折叠路径均已证明变量分离、候选完备性、代入、嵌套消元和错误条件。整数路径还证明了缩放和整除约束 | 编译后的通用求值入口，见 LRA、LIA 两行 |
-| NRA | `compile_nra`、查询良构、环境长度、有理多项式与原子求值、布尔短路、精确有理点采样、区间滤波的确定结论、稠密多项式加减乘、Horner 求值、有理根剥离、部分 Sturm 与多项式除法步骤 | `eval_nra_plan` 的嵌套消元和执行、`nra_decide_1` 的一般实根隔离及覆盖 |
+| LRA | `compile_lra`、仿射与参数矩阵的语义、查询良构、环境宽度、时间窗、参数矩阵实例化、一维实数判定、`try_eval_plan` 的一般仿射查询实例化、虚拟代入和时序执行 | 批量入口的调度 |
+| LIA | `compile_lia`、`lia_query_is_wf` 的完整准入检查、`try_eval_lia_plan` 的窗口、实例化、Cooper 消元和求值 | 批量调度与单独调用的普通 Rust 方法 |
+| 两类 Philly | 编译、输入检查、窗口语义和错误顺序。两条折叠路径均已证明变量分离、候选完备性、代入、嵌套消元和错误条件。整数路径还证明了缩放和整除约束 | 同上，批量调度不在单锚点证明内 |
+| NRA | 编译、验证、窗口和无实数量词求值。一维求解覆盖仿射公式、两侧尾部见证、有理点见证、系数符号与幂次奇偶性判定，以及部分二次式 | `eval_nra_real_projection` 的一般实数投影与缓存，`decide_sturm_residual` 的代数根处理和完整性 |
 
 [locality.rs](../../crv-rust/crates/crv-core/src/locality.rs) 证明按过去和未来跨度截取窗口后，锚点处的语义保持不变。实数与整数两条路径都覆盖活动域量词、相同时间戳、双向时序算子和切片中的全局事件编号。批量入口和普通 Rust 方法不自动继承单锚点的 Verus 证明。
 
 通用编译器在显式工作栈上构造计划。LRA 和 LIA 直接保留投影，NRA 保留实数量词。旧的作用域收紧与部分编译期消元不再是这些入口的必经路径。LIA 在编译时折叠相同表达式上的互补非严格不等式，并为消掉的自由变量补足环境需求。NRA 的求值器对单个原子中统一的高次幂按奇偶性降次。小型 NRA 计划在首次通过校验后可缓存与环境和轨迹无关的符号投影，降次与缓存仍依赖求值入口的可信合约。推迟消元可能改变重复求值成本、计划的形状以及 LIA 周期预算的判定时机。生成的通用编译合约约束成功结果，未证明所有输入的接受集合或资源成本与旧版相同。
 
-[PresburgerEvalModel.lean](PresburgerEvalModel.lean) 证明，对缩放后只含同向单位不等式与不等关系的合取或析取，任意正周期都有一个满足公式的整数倍。Verus 证明 `unit_has_unbounded_solution` 成功时，每个环境都有这样的倍数。未命中该充分条件时仍走通用投影逻辑。原实现对两个嵌套投影下的 256 条同向约束预留 8,405,248 项，在 192 MiB 地址空间限制下返回 `ModulusPeriodOverflow`。现在该查询直接得到真值。
+整数准入检查把仿射系数按变量稀疏索引。Verus 证明该索引与规格中的摘要一致，检查消元主元、缩放、最大公因数、最小公倍数、周期预算和嵌套绑定。通过准入后，`try_eval_lia_plan` 对布尔、活动域和时序节点按需求值，遇到投影才实例化带整除约束的公式。
 
-对于连续两层存在投影，候选向量的预估字节数超过 16 MiB 或预留失败时，求值器先试 `project_on_zero_slice`。对比较合取，它固定外层变量为零，用整数区间算法找内层见证。生成器检查 `CRV.ConstIntAffineExpr.split_reconstruct` 的仿射等式和 `zeroSlice_sound` 的量词顺序。Verus 证明有见证时原查询为真。若排除表有 E 项，逐个核对候选在最坏情况下需要 O(E²) 次比较。
+Cooper 证明的关键是代表元覆盖。沿联合周期把整数见证移向零，同余原子的真值保持不变。如果某个比较发生变化，就在对应切点的一个周期范围内找到候选。否则继续平移到基础余数区。代入时同时检查整除守卫。连续存在量词由显式深度优先栈处理，已证明每层至多一个扫描帧，并用字典序下降证明终止。存在量词之间有否定时必须对同一个外层值判定内层无解。
 
-零切片没有见证时，求值器按联合周期和切点逐个代入 Cooper 候选。完整矩阵保留依赖外层变量的守卫。只要一个候选有解就可以返回真，全部判假才返回假。符号消元与流式求值共用候选枚举器。阈值只控制单个向量的策略选择。若整式周期过大，按阈值切换的路径会重试原来的分解算法。
+[PresburgerEvalModel.lean](PresburgerEvalModel.lean) 也给出了单侧投影见证、存在前缀的分配律和交替量词的采样定理。单独的普通 Rust 求值方法仍有各自的存储策略。它们的分配失败行为不属于上述单锚点证明。
 
-Lean 的 `liaStreamTwo_exists` 证明两层存在量词的等价变换。`liaStreamTwo_decide` 进一步把实际单变量决定器 `CRV.tieredLiaDecide1` 接到短路扫描，要求规范化和去重后仍覆盖所有原始切点值。Rust 中的规范化、遍历、替换和单变量决定器与该模型的一致性仍需验证。
+[资源回归](lia-resource-regression.sh) 先验证预期结果，再在 192 MiB 地址空间内运行单侧约束、混合界、零切片外的见证、否定和 3、4、8、17、32 层连续投影。另有 192 个带区间守卫和同余关系的有界查询与穷举对照。栈帧数的证明不限制每帧持有的公式大小，也没有给出 Rust 全路径的空间、时间或分配成功保证。
 
-若两个投影之间有一层否定，查询要求存在同一个外层值，使所有内层候选都不成立。此时不能逐个交换量词。求值器先试外层零点，再取联合周期的基础余数与每个外层切点左右各一个周期内的整数，逐点在原矩阵上判定内层无解。联合周期包括与内层变量无关的同余原子。`liaStreamAlternating_any` 将外层切点去重、逐点判断和 `CRV.tieredLiaDecide1` 连到原始交替量词语义。证明使用仿射线性化保真、周期整除与单切点采样定理，仍要求内层切点值覆盖。Rust 端维护访问过的不同切点，并且一次只生成一个切点的邻域。
-
-`liaStreamCandidates_length` 与 `liaStreamOuterSamples_length` 分别给出内层替换和外层样本的完整列表长度。各自有 D 个切点、周期为 M 时，长度为 M + D × (2M + 1)。短路可以减少探测次数。公式没有计入构造每个替换式和单变量判定的成本。切点集合和单次判定仍需要内存，整个求值器没有 16 MiB 的空间保证。
-
-[资源回归](lia-resource-regression.sh) 在隔离副本中基于现有合约验证预期结果，再对测试进程施加 192 MiB 地址空间限制。前三组输入分别保留所有下界、把最后一项换成上界 16384、把上界降至 16383。第三组需要非零外层见证。第四组对第三组的内层投影取反，外层零点即为见证。脚本还在同一个内存限制下对 192 个带区间守卫和同余关系的有界查询进行穷举，分别与两种候选存储策略比较。其他量词结构仍可能因分配失败而返回错误，底层无条件成功分支仍属于信任边界。
+[NraPlan.lean](NraPlan.lean) 证明 `projectionFree` 与 `CoreFormula.NoExR` 一致，并逐条检查生成分支。没有实数量词的查询走 Verus 检查的求值栈。对于单层实数存在量词下含关系、时间点或时序结构的查询，求值器先尝试在已检查的路径中固定外部参数并实例化为一元公式。此路径最多展开 12 层、128 个节点，单个窗口或活动域最多枚举 32 项。预算不足或不支持的形状会回到一般投影。有理平方根、尾部见证等不能决定的一元结果仍可能依赖 Sturm。进入外部投影前，调用者必须证明窗口语义等于源计划语义，且活动域枚举双向覆盖。实根存在性仍是独立的证明缺口。[可复现实验](experiments/real-existence/README.md) 对照了 Lean、Verus 和 Z3 对实数存在量词的处理。
 
 [NraPrimitives.lean](NraPrimitives.lean)、[Representation.lean](Representation.lean) 和 [FiniteFallback.lean](FiniteFallback.lean) 把 Horner 求值、Cauchy 界两端的符号以及确定判定的可靠性关联到 [CertifiedIntervalFilter](../../formalization/crv-lean/CrvBlock6/CertifiedIntervalFilter.lean)。Verus 在每个 Horner 步骤证明四个端点乘积包住整个区间的取值，再按三值逻辑组合。确定真提供实数见证。确定假要求两端为假，网格覆盖中间的闭区间，且所有网格单元都为假。合约容许返回 `Unknown`，没有声称与 Lean 的每个 verdict 一致。若公式节点及系数总数为 n，网格有 g 个单元，直接计数的上界为 O(n(g+1)+g log(g+1)) 次节点访问及有理数操作。这个估计不包括精确大数位运算成本，也没有建立 Rust 总运行时间的机器证明。
 
@@ -83,7 +81,7 @@ Lean 的 `liaStreamTwo_exists` 证明两层存在量词的等价变换。`liaStr
 | `./tools/lean-verus/run.sh check` | 生成、解析并比较生产声明及覆盖清单。出现差异时输出 diff 并返回非零。 |
 | `./tools/lean-verus/run.sh write` | 通过签名和范围检查后，原位更新受管理的声明和清单。保留执行体与证明体。 |
 | `./tools/lean-verus/run.sh test` | 运行 check、覆盖完整性检查、Lean 输入变更测试、Rust 解析测试和 Python 绑定测试。 |
-| `./tools/lean-verus/run.sh verify` | 运行 test、`cargo verus verify -p crv-core`、31 个错误实现的反例测试和 `cargo test -p crv-core`。 |
+| `./tools/lean-verus/run.sh verify` | 运行 test、`cargo verus verify -p crv-core`、36 个错误实现的反例测试和 `cargo test -p crv-core`。 |
 | `./tools/lean-verus/lia-resource-regression.sh` | 在 Linux 上独立复核受限内存的整数投影样例。 |
 
 Linux 环境需要 Bash、Python 3.10+、Elan、[项目指定的 Lean](../../formalization/crv-lean/lean-toolchain)、Rust 2024 工具链、Cargo 和仓库的共享 Mathlib 构建缓存。先按根目录 [AGENTS.md](../../AGENTS.md) 准备 `formalization/.lake/packages`。Rust 索引器有独立的 [Cargo.lock](index/Cargo.lock)，首次构建可能需要下载依赖。已有缓存时可以设 `CARGO_NET_OFFLINE=true`。验证还需仓库 [Rust 环境](../../crv-rust/README.md) 的 Verus、Z3 和路径依赖。脚本优先使用 `dependency/verus-0.2026.09.20-x86-linux`。
@@ -128,7 +126,7 @@ ensures
 | [Big](Big.lean)、[Snapshot](Snapshot.lean) | 数位的数学值、嵌套关系、合法性和快照成员谓词。原生大数与数位的一致性依赖转换代码。 |
 | [RealAst](RealAst.lean)、[RealEnv](RealEnv.lean)、[RealEval](RealEval.lean)、[RealExpr](RealExpr.lean) | 实数表达式、公式和计划视图、环境需求、窗口内求值与时间索引。外部入口尚未证明其实现满足这些定义。 |
 | [PresburgerEvalModel](PresburgerEvalModel.lean)、[PresburgerEnv](PresburgerEnv.lean)、[LiaAdmission](LiaAdmission.lean) | Lean 模型中的整数公式与计划求值、重定基址、编译正确性和查询结构。私有 Verus 辅助定义描述准入策略，集合折叠与 Rust 有序映射的对应、形状预算和实现的一致性仍需证明。 |
-| [NraPrimitives](NraPrimitives.lean)、[NraPlan](NraPlan.lean) | 布尔公式良定义、无穷远符号、实数存在量词语义和计划求值。Sturm 实根隔离及精确判定程序仍受信任。 |
+| [NraPrimitives](NraPrimitives.lean)、[NraPlan](NraPlan.lean) | 布尔公式良定义、无穷远符号、实数存在量词语义和计划求值。一般 Sturm 实根隔离和嵌套实数投影仍受信任。 |
 | [Audit](Audit.lean) 和各入口的检查 | 模型定理使用的公理限于 `propext`、`Classical.choice`、`Quot.sound`。Verus 检查非外部实现的证明义务。 |
 
 [LraSeparation](LraSeparation.lean) 按 Lean 方程修正了原手写规格在两种边界输入上的行为。穿过绑定器时，负数表示的缺失目标仍然缺失。关系分离的剩余计数超过参数个数时，先递减到有效范围再处理。正常调用使用实际参数长度和非负变量下标。两处变动都在 ghost 定义中。

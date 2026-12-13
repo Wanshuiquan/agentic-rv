@@ -203,6 +203,13 @@ theorem tailSign_implies_decide (phi : CRV.BoolNRA) (positive : Bool) :
   | true =>
     exact ⟨(CRV.cauchyBoundQ phi : ℝ), (CRV.tail_sign_pos_sound phi le_rfl).mp h⟩
 
+theorem eitherTail_implies_decide (phi : CRV.BoolNRA) :
+    (tailSign phi true || tailSign phi false) = true → CRV.nraDecide1 phi = true := by
+  intro h
+  rcases Bool.or_eq_true_iff.mp h with hp | hn
+  · exact tailSign_implies_decide phi true hp
+  · exact tailSign_implies_decide phi false hn
+
 private def fieldOption (e self : Expr) : MetaM (String × String) := do
   let some head := e.getAppFn.constName? | throwError "expected a horizon field"
   let args ← appArgs e head 1
@@ -345,5 +352,21 @@ run_meta do
       "                && tail_sign_implies_exists_spec(*phi, positive_inf),",
       "            Err(_) => false,",
       "        },"])
+
+  let src := ``eitherTail_implies_decide
+  checkAxioms src
+  forallTelescope (← getConstInfo src).type fun xs goal => do
+    unless xs.size == 2 do throwError "expected a formula and a disjunction of tail signs"
+    let sides ← appArgs (← eqTrue (← inferType xs[1]!)) ``Bool.or 2
+    for side in sides, dir in [true, false] do
+      requireType side (mkApp2 (mkConst ``tailSign) xs[0]! (toExpr dir))
+    requireType (← eqTrue goal) (mkApp (mkConst ``CRV.nraDecide1) xs[0]!)
+  LeanVerus.emit "nra_interval_filter" "" "has_tail_witness" "exec" src.toString
+    (String.intercalate "\n" [
+      "pub(crate) fn has_tail_witness(phi: &BoolNRA) -> (found: bool)",
+      "    requires bool_nra_wf_spec(*phi),",
+      "    ensures",
+      "        found == (tail_sign_spec(*phi, true) || tail_sign_spec(*phi, false)),",
+      "        found ==> nra_decide_1_spec(*phi),"])
 
 end LeanVerus.CoreRepresentation

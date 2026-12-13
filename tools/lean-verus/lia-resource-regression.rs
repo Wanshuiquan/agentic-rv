@@ -228,7 +228,7 @@ mod resource_regression {
         let trace =
             IntIndexedTrace::try_new(vec![ExactRat::zero()], vec![IntSnapshot::default()], 0).unwrap();
         let literal = |x| IntPoly::Const(ExactInt::from_i64(x));
-        for variables in [3, 4, 8] {
+        for variables in [3, 4, 8, 17, 32] {
             let lhs = (1..variables).fold(literal(16_384).mul(IntPoly::Var(0)),
                 |lhs, v| lhs.add(IntPoly::Var(v)));
             let clauses = (0..256).map(|bound| {

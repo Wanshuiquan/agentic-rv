@@ -506,7 +506,193 @@ pub enum ExactRat {
     Big(BigRat),
 }
 
+#[verifier::spinoff_prover]
+fn integer_sqrt_floor(n: &ExactInt) -> (root: ExactInt)
+    requires n.view_int() >= 0,
+    ensures 0 <= root.view_int(),
+        root.view_int() * root.view_int() <= n.view_int()
+            < (root.view_int() + 1) * (root.view_int() + 1),
+{
+    let one = ExactInt::one();
+    let two = ExactInt::from_i128(2);
+    let mut lo = ExactInt::zero();
+    let mut hi = n.add(&one);
+    assert(n.view_int() < hi.view_int()*hi.view_int()) by (nonlinear_arith)
+        requires n.view_int() >= 0, hi.view_int() == n.view_int()+1;
+    loop
+        invariant
+            n.view_int() >= 0,
+            0 <= lo.view_int() < hi.view_int(),
+            lo.view_int()*lo.view_int() <= n.view_int() < hi.view_int()*hi.view_int(),
+            one.view_int() == 1, two.view_int() == 2,
+        decreases hi.view_int() - lo.view_int(),
+    {
+        if hi.eq_int(&lo.add(&one)) { return lo; }
+        let sum = lo.add(&hi);
+        let (mid, _) = sum.div_rem_euclid_pos(&two);
+        assert(lo.view_int() < mid.view_int() < hi.view_int());
+        if mid.mul(&mid).le_int(n) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+/// A Euclidean reduction produces integer factors with a Bézout identity.
+#[verifier::spinoff_prover]
+proof fn lemma_primitive_integer_pair(a: int, b: int) -> (parts: (int,int,int,int,int))
+    requires b >= 0, b == 0 ==> a > 0,
+    ensures
+        parts.0 > 0, a == parts.0*parts.1, b == parts.0*parts.2,
+        parts.3*parts.1 + parts.4*parts.2 == 1,
+    decreases b,
+{
+    if b == 0 {
+        assert(a*1 == a && a*0 == 0 && 1*1+0*0 == 1) by (nonlinear_arith);
+        return (a,1,0,1,0);
+    }
+    let q = a/b;
+    let r = a%b;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(a,b);
+    let (g,u,v,x,y) = lemma_primitive_integer_pair(b,r);
+    assert(a == g*(q*u+v) && b == g*u && y*(q*u+v)+(x-y*q)*u == 1)
+        by (nonlinear_arith)
+        requires a == b*q+r, b == g*u, r == g*v, x*u+y*v == 1;
+    (g,q*u+v,u,y,x-y*q)
+}
+
+proof fn lemma_square_of_sum(a: int,b: int)
+    ensures (a+b)*(a+b) == a*a+2*a*b+b*b,
+{
+    assert((a+b)*(a+b) == a*a+2*a*b+b*b) by (nonlinear_arith);
+}
+
+proof fn lemma_product_square(a: int,b: int)
+    ensures (a*b)*(a*b) == (a*a)*(b*b),
+{
+    assert((a*b)*(a*b) == (a*a)*(b*b)) by (nonlinear_arith);
+}
+
+proof fn lemma_group_cross_product(a:int,b:int,c:int,d:int)
+    ensures 2*a*b*(c*d) == (2*a*c*b)*d,
+{
+    use vstd::arithmetic::mul::{lemma_mul_is_associative,lemma_mul_is_commutative};
+    let e = 2*a;
+    lemma_mul_is_associative(e*b,c,d);
+    lemma_mul_is_associative(e,b,c);
+    lemma_mul_is_commutative(b,c);
+    lemma_mul_is_associative(e,c,b);
+}
+
+proof fn lemma_square_expansion(x:int,y:int,u:int,v:int)
+    ensures (x*u+y*v)*(x*u+y*v) == x*x*(u*u)+v*(2*x*y*u+y*y*v),
+{
+    use vstd::arithmetic::mul::{lemma_mul_is_associative,lemma_mul_is_commutative,lemma_mul_is_distributive_add};
+    let a=x*u;
+    let b=y*v;
+    lemma_square_of_sum(a,b);
+    lemma_product_square(x,u);
+    lemma_product_square(y,v);
+    lemma_mul_is_associative(2,x,u);
+    lemma_group_cross_product(x,u,y,v);
+    lemma_mul_is_associative(y*y,v,v);
+    lemma_mul_is_commutative(2*x*y*u,v);
+    lemma_mul_is_commutative(y*y*v,v);
+    lemma_mul_is_distributive_add(v,2*x*y*u,y*y*v);
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_rational_square_int(n: int, d: int, p: int, q: int) -> (k: int)
+    requires d > 0, q > 0, rat_eq(rat_mul((p,q),(p,q)), (n,d)),
+    ensures k >= 0, k*k == n*d,
+{
+    let a = p*d;
+    assert(a*a == n*d*q*q) by (nonlinear_arith)
+        requires a == p*d, (p*p)*d == n*(q*q);
+    let (g,u,v,x,y) = lemma_primitive_integer_pair(a,q);
+    assert(u*u == n*d*v*v && v > 0) by (nonlinear_arith)
+        requires g > 0, a == g*u, q == g*v, a*a == n*d*q*q, q > 0;
+    let n_times_d = n*d;
+    let x_sq = x*x;
+    let rest = 2*x*y*u+y*y*v;
+    let w = x*u+y*v;
+    lemma_square_expansion(x,y,u,v);
+    assert(u*u == n_times_d*(v*v)) by (nonlinear_arith)
+        requires u*u == n*d*v*v, n_times_d == n*d;
+    let factor = x_sq*n_times_d*v+rest;
+    assert(1 == x_sq*(u*u)+v*rest);
+    vstd::arithmetic::mul::lemma_mul_is_distributive_add(v,x_sq*n_times_d*v,rest);
+    vstd::arithmetic::mul::lemma_mul_is_commutative(v,x_sq*n_times_d*v);
+    vstd::arithmetic::mul::lemma_mul_is_associative(x_sq*n_times_d,v,v);
+    vstd::arithmetic::mul::lemma_mul_is_associative(x_sq,n_times_d,v*v);
+    assert(v*factor == 1);
+    assert(factor >= 1 && v == 1) by (nonlinear_arith)
+        requires v > 0, v*factor == 1;
+    let k = if u >= 0 {u} else {-u};
+    assert(k*k == n*d) by (nonlinear_arith)
+        requires k == u || k == -u, u*u == n*d*v*v, v == 1;
+    k
+}
+
 impl ExactRat {
+    /// Exact nonnegative square root, when the rational value is a square.
+    #[verifier::spinoff_prover]
+    pub(crate) fn exact_sqrt(&self) -> (root: Option<Self>)
+        requires self.wf(),
+        ensures
+            root.is_some() <==> (exists|p: int, q: int| q > 0 &&
+                #[trigger] rat_eq(rat_mul((p, q), (p, q)), self.view_rat())),
+            root.is_some() ==> root.unwrap().wf() &&
+                rat_eq(rat_mul(root.unwrap().view_rat(), root.unwrap().view_rat()), self.view_rat()),
+    {
+        proof {
+            assert forall|p: int, q: int| q > 0 &&
+                #[trigger] rat_eq(rat_mul((p,q),(p,q)), self.view_rat()) implies
+                exists|k: int| k >= 0 && #[trigger] (k*k) == self.view_rat().0*self.view_rat().1 by {
+                let (n,d) = self.view_rat();
+                let k = lemma_rational_square_int(n,d,p,q);
+                assert(k*k == n*d);
+            }
+        }
+        let (numerator, denominator) = self.exact_parts();
+        let product = numerator.mul(&denominator);
+        if product.is_negative() {
+            assert forall|k: int| k >= 0 implies #[trigger] (k*k) != product.view_int() by {
+                assert(k*k >= 0) by (nonlinear_arith);
+            }
+            return None;
+        }
+        let k = integer_sqrt_floor(&product);
+        if !k.mul(&k).eq_int(&product) {
+            proof {
+                assert forall|j: int| j >= 0 implies #[trigger] (j*j) != product.view_int() by {
+                    let s = k.view_int();
+                    let p = product.view_int();
+                    if j <= s {
+                        assert(j*j < p) by (nonlinear_arith)
+                            requires 0 <= j <= s, s*s < p;
+                    } else {
+                        assert(j*j > p) by (nonlinear_arith)
+                            requires 0 <= s && s+1 <= j && p < (s+1)*(s+1);
+                    }
+                }
+            }
+            return None;
+        }
+        let root = Self::from_pair_verified(k.clone_int(),denominator);
+        proof {
+            let (n,d) = self.view_rat();
+            let (a,b) = root.view_rat();
+            let s = k.view_int();
+            assert(s >= 0 && s*s == n*d);
+            assert((a*a)*d == n*(b*b)) by (nonlinear_arith)
+                requires d > 0, a*d == s*b, s*s == n*d;
+            assert(b > 0 && rat_eq(rat_mul((a,b),(a,b)),self.view_rat()));
+        }
+        Some(root)
+    }
+
     fn exact_parts(&self) -> (p: (ExactInt, ExactInt))
         ensures
             p.0.view_int() == self.view_rat().0,

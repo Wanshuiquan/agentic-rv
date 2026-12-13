@@ -26,7 +26,7 @@ use crate::ast_macros::{verified_future_window_range, verified_past_window_range
 use crate::formula::{ArithAtom, CoreFormula, Poly, VarId, var_req_at_depth};
 use crate::interval::Interval;
 use crate::nra_rqc::{
-    BoolNRA, Sign3, UniPolyRat, cmp_holds_sign, nra_decide_1, split_insert_table,
+    BoolNRA, Sign3, cmp_holds_sign, nra_decide_1, split_insert_table,
 };
 use crate::num::ExactRat;
 use crate::rqc::CmpOp;
@@ -65,6 +65,21 @@ pub(crate) open spec fn nra_qf_eval_model(f: QFPolyFormula, env: Seq<ExactRat>) 
     }
 }
 
+spec fn nra_qf_total(f:QFPolyFormula,env:Seq<ExactRat>) -> bool
+    decreases f,
+{
+    match f {
+        QFPolyFormula::Atom(_) => nra_qf_eval_model(f,env)==Some(true),
+        QFPolyFormula::Neg(p) => !nra_qf_total(*p,env),
+        QFPolyFormula::Conj(p,r) => nra_qf_total(*p,env) && nra_qf_total(*r,env),
+        QFPolyFormula::Disj(p,r) => nra_qf_total(*p,env) || nra_qf_total(*r,env),
+    }
+}
+
+spec fn nra_qf_eval_mode(f:QFPolyFormula,env:Seq<ExactRat>,closed:bool) -> Option<bool> {
+    if closed { Some(nra_qf_total(f,env)) } else { nra_qf_eval_model(f,env) }
+}
+
 enum NraQfEvalOp<'a> {
     Enter(&'a QFPolyFormula),
     Neg,
@@ -72,7 +87,7 @@ enum NraQfEvalOp<'a> {
 }
 
 spec fn nra_qf_eval_finish(
-    ops: Seq<NraQfEvalOp<'_>>, vals: Seq<bool>, env: Seq<ExactRat>,
+    ops: Seq<NraQfEvalOp<'_>>, vals: Seq<bool>, env: Seq<ExactRat>, closed: bool,
 ) -> Option<Option<Seq<bool>>>
     decreases ops.len(),
 {
@@ -80,18 +95,18 @@ spec fn nra_qf_eval_finish(
     else {
         let rest = ops.drop_last();
         match ops.last() {
-            NraQfEvalOp::Enter(f) => match nra_qf_eval_model(*f, env) {
-                Some(b) => nra_qf_eval_finish(rest, vals.push(b), env),
+            NraQfEvalOp::Enter(f) => match nra_qf_eval_mode(*f, env, closed) {
+                Some(b) => nra_qf_eval_finish(rest, vals.push(b), env, closed),
                 None => Some(None),
             },
             NraQfEvalOp::Neg => if vals.len() == 0 { None } else {
-                nra_qf_eval_finish(rest, vals.drop_last().push(!vals.last()), env)
+                nra_qf_eval_finish(rest, vals.drop_last().push(!vals.last()), env, closed)
             },
             NraQfEvalOp::AfterLeft(f, done) => if vals.len() == 0 { None } else {
-                if vals.last() == done { nra_qf_eval_finish(rest, vals, env) }
+                if vals.last() == done { nra_qf_eval_finish(rest, vals, env, closed) }
                 else {
-                    match nra_qf_eval_model(*f, env) {
-                        Some(b) => nra_qf_eval_finish(rest, vals.drop_last().push(b), env),
+                    match nra_qf_eval_mode(*f, env, closed) {
+                        Some(b) => nra_qf_eval_finish(rest, vals.drop_last().push(b), env, closed),
                         None => Some(None),
                     }
                 }
@@ -120,7 +135,7 @@ spec fn nra_qf_eval_cost(ops: Seq<NraQfEvalOp<'_>>) -> nat
     }
 }
 
-proof fn lemma_nra_qf_eval_push(ops: Seq<NraQfEvalOp<'_>>, op: NraQfEvalOp<'_>, vals: Seq<bool>, env: Seq<ExactRat>)
+proof fn lemma_nra_qf_eval_push(ops: Seq<NraQfEvalOp<'_>>, op: NraQfEvalOp<'_>, vals: Seq<bool>, env: Seq<ExactRat>, closed: bool)
     ensures
         nra_qf_eval_cost(ops.push(op)) == nra_qf_eval_cost(ops) + match op {
             NraQfEvalOp::Enter(f) => 2 * nra_qf_wf_size(*f),
@@ -131,19 +146,19 @@ proof fn lemma_nra_qf_eval_push(ops: Seq<NraQfEvalOp<'_>>, op: NraQfEvalOp<'_>, 
             NraQfEvalOp::Enter(f) | NraQfEvalOp::AfterLeft(f, _) => nra_qf_wf(*f),
             _ => true,
         }),
-        nra_qf_eval_finish(ops.push(op), vals, env) == match op {
-            NraQfEvalOp::Enter(f) => match nra_qf_eval_model(*f, env) {
-                Some(b) => nra_qf_eval_finish(ops, vals.push(b), env),
+        nra_qf_eval_finish(ops.push(op), vals, env, closed) == match op {
+            NraQfEvalOp::Enter(f) => match nra_qf_eval_mode(*f, env, closed) {
+                Some(b) => nra_qf_eval_finish(ops, vals.push(b), env, closed),
                 None => Some(None),
             },
             NraQfEvalOp::Neg => if vals.len() == 0 { None } else {
-                nra_qf_eval_finish(ops, vals.drop_last().push(!vals.last()), env)
+                nra_qf_eval_finish(ops, vals.drop_last().push(!vals.last()), env, closed)
             },
             NraQfEvalOp::AfterLeft(f, done) => if vals.len() == 0 { None } else {
-                if vals.last() == done { nra_qf_eval_finish(ops, vals, env) }
+                if vals.last() == done { nra_qf_eval_finish(ops, vals, env, closed) }
                 else {
-                    match nra_qf_eval_model(*f, env) {
-                        Some(b) => nra_qf_eval_finish(ops, vals.drop_last().push(b), env),
+                    match nra_qf_eval_mode(*f, env, closed) {
+                        Some(b) => nra_qf_eval_finish(ops, vals.drop_last().push(b), env, closed),
                         None => Some(None),
                     }
                 }
@@ -170,22 +185,32 @@ impl QFPolyFormula {
                 env_rat_wf(env@),
             ensures out == nra_qf_eval_model(*self, env@),
     {
-        let ghost expected = match nra_qf_eval_model(*self, env@) {
+        self.eval_rat_mode(env, false)
+    }
+
+    #[verifier::spinoff_prover]
+    fn eval_rat_mode(&self, env: &[ExactRat], closed: bool) -> (out: Option<bool>)
+            requires
+                crate::lra_rqc_philly::lra_formula_wf(lra_formula_view(nra_qf_formula_spec(*self))),
+                env_rat_wf(env@),
+            ensures out == nra_qf_eval_mode(*self, env@, closed),
+    {
+        let ghost expected = match nra_qf_eval_mode(*self, env@, closed) {
             Some(b) => Some(seq![b]), None => None,
         };
         let mut ops = Vec::new();
         let mut vals = Vec::new();
         let enter = NraQfEvalOp::Enter(self);
         proof {
-            lemma_nra_qf_eval_push(ops@, enter, vals@, env@);
-            if let Some(b) = nra_qf_eval_model(*self, env@) { assert(vals@.push(b) =~= seq![b]); }
+            lemma_nra_qf_eval_push(ops@, enter, vals@, env@, closed);
+            if let Some(b) = nra_qf_eval_mode(*self, env@, closed) { assert(vals@.push(b) =~= seq![b]); }
         }
         ops.push(enter);
         while ops.len() > 0
             invariant
                 nra_qf_eval_ops_wf(ops@), env_rat_wf(env@),
-                nra_qf_eval_finish(ops@, vals@, env@) == Some(expected),
-                expected == match nra_qf_eval_model(*self, env@) {
+                nra_qf_eval_finish(ops@, vals@, env@, closed) == Some(expected),
+                expected == match nra_qf_eval_mode(*self, env@, closed) {
                     Some(b) => Some(seq![b]), None => None,
                 },
             decreases nra_qf_eval_cost(ops@),
@@ -196,23 +221,24 @@ impl QFPolyFormula {
             let ghost rest = ops@;
             proof {
                 assert(prior =~= rest.push(next));
-                lemma_nra_qf_eval_push(rest, next, vals@, env@);
+                lemma_nra_qf_eval_push(rest, next, vals@, env@, closed);
             }
             match next {
                 NraQfEvalOp::Enter(f) => match f {
                     QFPolyFormula::Atom(a) => {
-                        let outcome = a.eval_rat_wf(env);
-                        assert(outcome == nra_qf_eval_model(*f, env@));
+                        let value = a.eval_rat_wf(env);
+                        let outcome = if closed && value.is_none() { Some(false) } else { value };
+                        assert(outcome == nra_qf_eval_mode(*f, env@, closed));
                         vals.push(outcome?);
                     },
                     QFPolyFormula::Neg(p) => {
                         let after = NraQfEvalOp::Neg;
                         let child = NraQfEvalOp::Enter(&**p);
                         proof {
-                            lemma_nra_qf_eval_push(rest, after, vals@, env@);
-                            lemma_nra_qf_eval_push(rest.push(after), child, vals@, env@);
-                            if let Some(b) = nra_qf_eval_model(**p, env@) {
-                                lemma_nra_qf_eval_push(rest, after, vals@.push(b), env@);
+                            lemma_nra_qf_eval_push(rest, after, vals@, env@, closed);
+                            lemma_nra_qf_eval_push(rest.push(after), child, vals@, env@, closed);
+                            if let Some(b) = nra_qf_eval_mode(**p, env@, closed) {
+                                lemma_nra_qf_eval_push(rest, after, vals@.push(b), env@, closed);
                                 assert(vals@.push(b).drop_last() =~= vals@);
                             }
                         }
@@ -224,10 +250,10 @@ impl QFPolyFormula {
                         let after = NraQfEvalOp::AfterLeft(&**q, short);
                         let child = NraQfEvalOp::Enter(&**p);
                         proof {
-                            lemma_nra_qf_eval_push(rest, after, vals@, env@);
-                            lemma_nra_qf_eval_push(rest.push(after), child, vals@, env@);
-                            if let Some(b) = nra_qf_eval_model(**p, env@) {
-                                lemma_nra_qf_eval_push(rest, after, vals@.push(b), env@);
+                            lemma_nra_qf_eval_push(rest, after, vals@, env@, closed);
+                            lemma_nra_qf_eval_push(rest.push(after), child, vals@, env@, closed);
+                            if let Some(b) = nra_qf_eval_mode(**p, env@, closed) {
+                                lemma_nra_qf_eval_push(rest, after, vals@.push(b), env@, closed);
                                 assert(vals@.push(b).drop_last() =~= vals@);
                             }
                         }
@@ -245,7 +271,7 @@ impl QFPolyFormula {
                         let child = NraQfEvalOp::Enter(q);
                         proof {
                             assert(vals@ =~= vals_before.drop_last());
-                            lemma_nra_qf_eval_push(rest, child, vals@, env@);
+                            lemma_nra_qf_eval_push(rest, child, vals@, env@, closed);
                         }
                         ops.push(child);
                     }
@@ -598,6 +624,46 @@ fn nra_qf_wf_check(root: &QFPolyFormula) -> (b: bool)
     true
 }
 
+pub(crate) open spec fn nra_no_real_projection(q: NraExecutableQuery) -> bool
+    decreases q,
+{
+    match q {
+        NraExecutableQuery::PureQF(_) => true,
+        NraExecutableQuery::Rel { .. } => true,
+        NraExecutableQuery::Tp(_) => true,
+        NraExecutableQuery::ExR(_) => false,
+        NraExecutableQuery::Neg(p) => nra_no_real_projection(*p),
+        NraExecutableQuery::ExAdom(p) => nra_no_real_projection(*p),
+        NraExecutableQuery::Prev(_, p) => nra_no_real_projection(*p),
+        NraExecutableQuery::Once(_, p) => nra_no_real_projection(*p),
+        NraExecutableQuery::Next(_, p) => nra_no_real_projection(*p),
+        NraExecutableQuery::Eventually(_, p) => nra_no_real_projection(*p),
+        NraExecutableQuery::Conj(p, q) => nra_no_real_projection(*p) && nra_no_real_projection(*q),
+        NraExecutableQuery::Disj(p, q) => nra_no_real_projection(*p) && nra_no_real_projection(*q),
+        NraExecutableQuery::Since(_, p, q) => nra_no_real_projection(*p) && nra_no_real_projection(*q),
+        NraExecutableQuery::Until(_, p, q) => nra_no_real_projection(*p) && nra_no_real_projection(*q),
+    }
+}
+
+spec fn nra_projection_free_pending(work: Seq<&NraExecutableQuery>) -> bool
+    decreases work.len(),
+{
+    work.len() == 0 || (nra_projection_free_pending(work.drop_last())
+        && nra_no_real_projection(*work.last()))
+}
+
+proof fn lemma_nra_validate_push(work: Seq<&NraExecutableQuery>, node: &NraExecutableQuery)
+    ensures
+        nra_query_wf_pending(work.push(node)) == (nra_query_wf_pending(work) && nra_query_wf_spec(*node)),
+        nra_query_wf_work_size(work.push(node)) == nra_query_wf_work_size(work) + nra_query_wf_size(*node),
+        nra_projection_free_pending(work.push(node)) ==
+            (nra_projection_free_pending(work) && nra_no_real_projection(*node)),
+{
+    lemma_nra_query_wf_push(work,node);
+    assert(work.push(node).drop_last() =~= work);
+    assert(work.push(node).last()==node);
+}
+
 spec fn nra_query_wf_size(node: NraExecutableQuery) -> nat
     decreases node,
 {
@@ -643,11 +709,21 @@ pub fn nra_query_is_wf(q: &NraExecutableQuery) -> (b: bool)
     ensures
         b == nra_query_wf_spec(*q),
 {
+    nra_query_validate(q).is_some()
+}
+
+fn nra_query_validate(q: &NraExecutableQuery) -> (no_projection: Option<bool>)
+    ensures
+        no_projection.is_some() == nra_query_wf_spec(*q),
+        no_projection.is_some() ==> no_projection.unwrap() == nra_no_real_projection(*q),
+{
     let mut work: Vec<&NraExecutableQuery> = Vec::new();
     work.push(q);
-    proof { lemma_nra_query_wf_push(Seq::empty(), q); }
+    let mut closed=true;
+    proof { lemma_nra_validate_push(Seq::empty(), q); }
     while work.len() > 0
         invariant nra_query_wf_pending(work@) == nra_query_wf_spec(*q),
+            (closed && nra_projection_free_pending(work@)) == nra_no_real_projection(*q),
         decreases nra_query_wf_work_size(work@),
     {
         let ghost before = work@;
@@ -655,11 +731,12 @@ pub fn nra_query_is_wf(q: &NraExecutableQuery) -> (b: bool)
         let ghost remaining = work@;
         proof {
             assert(before =~= remaining.push(node));
-            lemma_nra_query_wf_push(remaining, node);
+            lemma_nra_validate_push(remaining, node);
         }
+        closed = closed && !matches!(node, NraExecutableQuery::ExR(_));
         match node {
             NraExecutableQuery::PureQF(p) => {
-                if !nra_qf_wf_check(p) { return false; }
+                if !nra_qf_wf_check(p) { return None; }
             }
             NraExecutableQuery::Rel { .. } | NraExecutableQuery::Tp(_) => {}
             NraExecutableQuery::Neg(p)
@@ -667,7 +744,7 @@ pub fn nra_query_is_wf(q: &NraExecutableQuery) -> (b: bool)
             | NraExecutableQuery::ExR(p) => {
                 let p = &**p;
                 work.push(p);
-                proof { lemma_nra_query_wf_push(remaining, p); }
+                proof { lemma_nra_validate_push(remaining, p); }
             }
             NraExecutableQuery::Conj(p, q)
             | NraExecutableQuery::Disj(p, q) => {
@@ -676,34 +753,34 @@ pub fn nra_query_is_wf(q: &NraExecutableQuery) -> (b: bool)
                 work.push(q);
                 work.push(p);
                 proof {
-                    lemma_nra_query_wf_push(remaining, q);
-                    lemma_nra_query_wf_push(remaining.push(q), p);
+                    lemma_nra_validate_push(remaining, q);
+                    lemma_nra_validate_push(remaining.push(q), p);
                 }
             }
             NraExecutableQuery::Prev(iv, p)
             | NraExecutableQuery::Once(iv, p)
             | NraExecutableQuery::Next(iv, p)
             | NraExecutableQuery::Eventually(iv, p) => {
-                if !iv.is_well_formed() { return false; }
+                if !iv.is_well_formed() { return None; }
                 let p = &**p;
                 work.push(p);
-                proof { lemma_nra_query_wf_push(remaining, p); }
+                proof { lemma_nra_validate_push(remaining, p); }
             }
             NraExecutableQuery::Since(iv, p, q)
             | NraExecutableQuery::Until(iv, p, q) => {
-                if !iv.is_well_formed() { return false; }
+                if !iv.is_well_formed() { return None; }
                 let p = &**p;
                 let q = &**q;
                 work.push(q);
                 work.push(p);
                 proof {
-                    lemma_nra_query_wf_push(remaining, q);
-                    lemma_nra_query_wf_push(remaining.push(q), p);
+                    lemma_nra_validate_push(remaining, q);
+                    lemma_nra_validate_push(remaining.push(q), p);
                 }
             }
         }
     }
-    true
+    Some(closed)
 }
 
 /// Trace-independent NRA CTRA plan paired with certified past and future horizon bounds
@@ -1433,7 +1510,6 @@ pub fn compile_nra(f: &CoreFormula) -> (res: Result<NraCTRAPlan, CompileError>)
 /// (`CRV.evalNraPlan`, `CRV.compileNRA_sound`, `CRV.horizon_locality`), checking `trace.is_wf()`,
 /// `anchor < trace.ts().len()`, `env` rational well-formedness and length, and `plan` body/horizon
 /// well-formedness without panicking.
-#[verifier::external_body]
 pub fn eval_nra_plan(
     plan: &NraCTRAPlan,
     trace: &IndexedTrace,
@@ -1454,19 +1530,36 @@ pub fn eval_nra_plan(
             && (env@.len() as nat) < nra_query_min_env_spec(plan.body_spec()))
             ==> res == Err(NraEvalError::MalformedEnv),
 {
-    eval_nra_plan_impl(plan, trace, anchor, env)
+    let (window, local, adom, closed) = prepare_nra_run(plan, trace, anchor, env)?;
+    proof {
+        assert(eval_nra_spec(nra_query_formula_spec(plan.body_spec()), window, local, env@)
+            == nra_full_eval(plan.body_spec(), window, local as int, env@));
+    }
+    if closed {
+        eval_nra_closed(&plan.body, &window, &adom, local, env)
+    } else if let Some(answer)=nra_single_try_root(&plan.body,&window,&adom,local,env) {
+        Ok(answer)
+    } else {
+        eval_nra_real_projection(plan, &window, &adom, local, env, Ghost(*trace), Ghost(anchor))
+    }
 }
 
-fn nra_plan_wf_check(plan: &NraCTRAPlan) -> (valid: bool)
+fn nra_plan_wf_check(plan: &NraCTRAPlan) -> (valid: Option<bool>)
     ensures
-        valid == plan.wf(),
+        valid.is_some() == plan.wf(),
+        valid.is_some() ==> valid.unwrap() == nra_no_real_projection(plan.body_spec()),
 {
     let zero = ExactRat::zero();
-    nra_query_is_wf(&plan.body)
-        && exact_rat_is_wf(&plan.past)
+    let closed = nra_query_validate(&plan.body)?;
+    if exact_rat_is_wf(&plan.past)
         && exact_rat_is_wf(&plan.future)
         && !plan.past.lt_rat(&zero)
         && !plan.future.lt_rat(&zero)
+    {
+        Some(closed)
+    } else {
+        None
+    }
 }
 
 fn nra_eval_env_wf(env: &[ExactRat]) -> (valid: bool)
@@ -1935,6 +2028,7 @@ fn nra_enter_band<'a>(b:NraTemporalBand<'a>, first:usize, _trace:&IndexedTrace, 
     requires nra_band_valid(b,*_trace), !b.past ==> b.anchor<=first,
     ensures
         nra_temporal_action_valid(a,*_trace),
+        nra_band_closed(b) ==> nra_temporal_action_closed(a),
         nra_temporal_action_cost(a,_trace.ts_spec().len(),m) <=
             ((b.end-first) as nat)*nra_trial_cost(b,_trace.ts_spec().len(),m),
         forall|e:Seq<ExactRat>| #[trigger] nra_temporal_action_value(a,*_trace,e)==nra_band_unexplored(b,*_trace,e,first as int),
@@ -1963,6 +2057,7 @@ fn nra_resume_temporal<'a>(f:NraTemporalFrame<'a>, value:bool, trace:&IndexedTra
     requires nra_temporal_frame_valid(f,*trace),
     ensures
         nra_temporal_action_valid(a,*trace),
+        nra_temporal_closed(f) ==> nra_temporal_action_closed(a),
         nra_temporal_action_cost(a,trace.ts_spec().len(),m) < nra_temporal_frame_cost(f,trace.ts_spec().len(),m),
         forall|e:Seq<ExactRat>| #[trigger] nra_temporal_action_value(a,*trace,e)==nra_temporal_frame_value(f,*trace,e,value),
 {
@@ -2012,6 +2107,7 @@ fn nra_begin_temporal<'a>(node:&'a NraExecutableQuery, trace:&IndexedTrace, i:us
         *node is Once || *node is Eventually || *node is Since || *node is Until,
     ensures
         nra_temporal_action_valid(a,*trace),
+        nra_no_real_projection(*node) ==> nra_temporal_action_closed(a),
         nra_temporal_action_cost(a,trace.ts_spec().len(),m) < nra_eval_cost(*node,trace.ts_spec().len(),m),
         forall|e:Seq<ExactRat>| #[trigger] nra_temporal_action_value(a,*trace,e)==nra_full_eval(*node,*trace,i as int,e),
 {
@@ -2027,6 +2123,7 @@ fn nra_begin_temporal<'a>(node:&'a NraExecutableQuery, trace:&IndexedTrace, i:us
         else {verified_future_window_range(ts,interval,i)};
     let band=NraTemporalBand{guard,witness,anchor:i,end:range.end,past};
     proof {
+        assert(nra_no_real_projection(*node) ==> nra_band_closed(band));
         assert(nra_band_compatible(*node,band,*interval));
         assert(nra_band_contains(band,*interval,ts@,range.start as int));
         assert(nra_band_valid(band,*trace));
@@ -2206,7 +2303,8 @@ impl<'a> NraSchedule<'a> {
     }
 
     fn from_temporal(a:NraTemporalAction<'a>) -> (s:Self)
-        ensures forall|t:IndexedTrace,e:Seq<ExactRat>,aDom:Seq<ExactRat>| #[trigger] schedule_truth(s,t,e,aDom)==nra_temporal_action_value(a,t,e),
+        ensures nra_temporal_action_closed(a) ==> nra_schedule_closed(s),
+            forall|t:IndexedTrace,e:Seq<ExactRat>,aDom:Seq<ExactRat>| #[trigger] schedule_truth(s,t,e,aDom)==nra_temporal_action_value(a,t,e),
             forall|t:IndexedTrace,e:Seq<ExactRat>,aDom:Seq<ExactRat>| nra_temporal_action_valid(a,t) ==>
                 #[trigger] schedule_ready(s,t,e,aDom),
             forall|e:Seq<ExactRat>| #[trigger] schedule_env(s,e)==e,
@@ -2257,6 +2355,7 @@ fn nra_open_neighbors<'a>(
         nra_query_wf_spec(*p),
     ensures
         nra_eval_step_ready(s,*trace),
+        nra_no_real_projection(*p) ==> nra_step_closed(s),
         forall|n:nat,m:nat| #[trigger] nra_eval_step_cost(s,n,m)<=nra_eval_cost(*p,n,m),
         forall|e:Seq<ExactRat>| #[trigger] nra_eval_step_truth(s,*trace,e) ==
             nra_full_eval(if past {NraExecutableQuery::Prev(*iv,Box::new(*p))}
@@ -2290,12 +2389,115 @@ fn nra_open_neighbors<'a>(
     if contains {NraEvalStep::Evaluate(p,j)} else {NraEvalStep::Value(false)}
 }
 
+spec fn nra_band_closed(b:NraTemporalBand) -> bool {
+    nra_no_real_projection(*b.witness)
+        && match b.guard { Some(p)=>nra_no_real_projection(*p), None=>true }
+}
+
+spec fn nra_temporal_closed(f:NraTemporalFrame) -> bool {
+    match f { NraTemporalFrame::Witness(b,_) | NraTemporalFrame::Guard(b,_,_)=>nra_band_closed(b) }
+}
+
+spec fn nra_temporal_action_closed(a:NraTemporalAction) -> bool {
+    match a {
+        NraTemporalAction::Evaluate(q,_,f)=>nra_no_real_projection(*q) && nra_temporal_closed(f),
+        NraTemporalAction::Done(_)=>true,
+    }
+}
+
+spec fn nra_step_closed(s:NraEvalStep) -> bool {
+    match s { NraEvalStep::Evaluate(q,_)=>nra_no_real_projection(*q), NraEvalStep::Value(_)=>true }
+}
+
+spec fn nra_cont_closed(f:NraContinuation) -> bool {
+    match f {
+        NraContinuation::Boolean{right,..}=>nra_no_real_projection(*right),
+        NraContinuation::Domain{body,..}=>nra_no_real_projection(*body),
+        NraContinuation::Temporal(f)=>nra_temporal_closed(f),
+        NraContinuation::Neg=>true,
+    }
+}
+
+spec fn nra_stack_closed(stack:Seq<NraContinuation>) -> bool
+    decreases stack.len(),
+{
+    stack.len()==0 || (nra_cont_closed(stack.last()) && nra_stack_closed(stack.drop_last()))
+}
+
+proof fn lemma_nra_stack_closed_push(stack:Seq<NraContinuation>,f:NraContinuation)
+    ensures nra_stack_closed(stack.push(f)) == (nra_cont_closed(f) && nra_stack_closed(stack)),
+{
+    assert(stack.push(f).drop_last() =~= stack);
+}
+
+spec fn nra_schedule_closed(s:NraSchedule) -> bool {
+    nra_step_closed(s.step) && match s.cont { Some(f)=>nra_cont_closed(f),None=>true }
+}
+
+proof fn lemma_nra_qf_mode_sem(
+    q:QFPolyFormula,t:IndexedTrace,i:int,e:Seq<ExactRat>,closed:bool,
+)
+    ensures
+        closed ==> nra_qf_eval_mode(q,e,closed).is_some(),
+        nra_qf_eval_mode(q,e,closed).is_some() ==> nra_full_eval(NraExecutableQuery::PureQF(q),t,i,e)
+            == nra_qf_eval_mode(q,e,closed).unwrap(),
+    decreases q,
+{
+    if !closed {
+        if nra_qf_eval_model(q,e).is_some() { lemma_nra_qf_present(q,t,i,e); }
+    } else {
+        match q {
+            QFPolyFormula::Atom(_) => {},
+            QFPolyFormula::Neg(p) => lemma_nra_qf_mode_sem(*p,t,i,e,closed),
+            QFPolyFormula::Conj(p,r) | QFPolyFormula::Disj(p,r) => {
+                lemma_nra_qf_mode_sem(*p,t,i,e,closed);
+                lemma_nra_qf_mode_sem(*r,t,i,e,closed);
+            },
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_nra_rel_missing(rel:String,args:Vec<usize>,t:IndexedTrace,i:int,e:Seq<ExactRat>)
+    requires !nra_eval_rel_bindings(args@,e),
+    ensures !nra_full_eval(NraExecutableQuery::Rel{rel,args},t,i,e),
+{
+    let j=choose|j:int| 0<=j<args@.len() && (#[trigger] args@[j])>=e.len();
+    let env=core_lra_real_env(e);
+    let params=Seq::new(args@.len(),|k:int| LraPoly::Var(args@[k] as int));
+    let cast=Seq::new(args@.len(),|k:int| args@[k] as int);
+    assert(params =~= Seq::new(cast.len(),|k:int| LraPoly::Var(cast[k])));
+    assert(nra_eval_tree(NraExecutableQuery::Rel{rel,args}) == crate::compiler::LraEvalTree::Rel(rel@,params));
+    assert(params[j]==LraPoly::Var(args@[j] as int));
+    if nra_full_eval(NraExecutableQuery::Rel{rel,args},t,i,e) {
+        assert forall|k:int| 0<=k<params.len() implies #[trigger] crate::compiler::lra_real_poly_eval(params[k],env).is_some() by {};
+        let value=crate::compiler::lra_real_poly_eval(params[j],env);
+        assert(0<=j<params.len());
+        assert(value.is_some());
+        assert(value.is_none());
+        assert(false);
+    }
+}
+
+fn nra_leaf_outcome(choice:Option<bool>,closed:bool) -> (out:Result<bool,NraEvalError>)
+    ensures out == match choice {
+        Some(b)=>Ok(b),
+        None=>if closed {Ok(false)} else {Err(NraEvalError::MalformedEnv)},
+    },
+{
+    match choice {
+        Some(b)=>Ok(b),
+        None=>if closed {Ok(false)} else {Err(NraEvalError::MalformedEnv)},
+    }
+}
+
 #[verifier::spinoff_prover]
 fn nra_begin_domain<'a>(body:&'a NraExecutableQuery, _trace:&IndexedTrace, adom:&[ExactRat],
     i:usize,env:&mut Vec<ExactRat>) -> (out:NraSchedule<'a>)
     requires _trace.wf_spec(), i<_trace.ts_spec().len(), nra_query_wf_spec(*body),
         nra_domain_covers(adom@,*_trace), env_rat_wf(old(env)@),
-    ensures schedule_ready(out,*_trace,final(env)@,adom@), env_rat_wf(final(env)@),
+    ensures nra_no_real_projection(*body) ==> nra_schedule_closed(out),
+        schedule_ready(out,*_trace,final(env)@,adom@), env_rat_wf(final(env)@),
         schedule_env(out,final(env)@) =~= old(env)@,
         schedule_truth(out,*_trace,final(env)@,adom@)==
             nra_full_eval(NraExecutableQuery::ExAdom(Box::new(*body)),*_trace,i as int,old(env)@),
@@ -2321,7 +2523,8 @@ fn nra_resume_step<'a>(f:NraContinuation<'a>, value:bool, trace:&IndexedTrace, a
     env:&mut Vec<ExactRat>) -> (out:NraSchedule<'a>)
     requires nra_cont_ready(f,*trace,old(env)@,adom@), env_rat_wf(old(env)@),
         nra_domain_covers(adom@,*trace),
-    ensures schedule_ready(out,*trace,final(env)@,adom@), env_rat_wf(final(env)@),
+    ensures nra_cont_closed(f) ==> nra_schedule_closed(out),
+        schedule_ready(out,*trace,final(env)@,adom@), env_rat_wf(final(env)@),
         schedule_env(out,final(env)@) =~= nra_cont_input(f,old(env)@),
         schedule_truth(out,*trace,final(env)@,adom@)==nra_cont_truth(f,value,*trace,old(env)@,adom@),
         schedule_cost(out,trace.ts_spec().len(),adom@.len())
@@ -2358,12 +2561,14 @@ fn nra_resume_step<'a>(f:NraContinuation<'a>, value:bool, trace:&IndexedTrace, a
 #[verifier::spinoff_prover]
 fn nra_enter_step<'a,F:Fn(&'a NraExecutableQuery,usize,&[ExactRat])->Result<bool,NraEvalError>>(
     q:&'a NraExecutableQuery,i:usize,trace:&IndexedTrace,adom:&[ExactRat],
-    env:&mut Vec<ExactRat>,solve:&F,
+    env:&mut Vec<ExactRat>,solve:&F,closed:bool,
 ) -> (out:Result<NraSchedule<'a>,NraEvalError>)
     requires nra_query_wf_spec(*q), trace.wf_spec(), i<trace.ts_spec().len(),
         nra_domain_covers(adom@,*trace), env_rat_wf(old(env)@),
-        nra_quantified_impl_valid(solve,*trace),
-    ensures out.is_ok() ==> {
+        nra_quantified_impl_valid(solve,*trace), closed ==> nra_no_real_projection(*q),
+    ensures closed ==> out.is_ok(),
+        out.is_ok() ==> {
+        &&& (closed ==> nra_schedule_closed(out.unwrap()))
         &&& schedule_ready(out.unwrap(),*trace,final(env)@,adom@)
         &&& env_rat_wf(final(env)@)
         &&& schedule_env(out.unwrap(),final(env)@) =~= old(env)@
@@ -2374,18 +2579,23 @@ fn nra_enter_step<'a,F:Fn(&'a NraExecutableQuery,usize,&[ExactRat])->Result<bool
 {
     let s=match q {
         NraExecutableQuery::PureQF(qf)=>{
-            let value=qf.eval_rat_wf(env.as_slice()).ok_or(NraEvalError::MalformedEnv)?;
-            proof { lemma_nra_qf_present(*qf,*trace,i as int,env@); }
+            let result=qf.eval_rat_mode(env.as_slice(),closed);
+            proof { lemma_nra_qf_mode_sem(*qf,*trace,i as int,env@,closed); }
+            let value=result.ok_or(NraEvalError::MalformedEnv)?;
             NraSchedule::value(value)
         },
         NraExecutableQuery::Rel{rel,args}=>{
-            let value=nra_eval_relation_at(trace,i,rel.as_str(),args.as_slice(),env.as_slice())
-                .ok_or(NraEvalError::MalformedEnv)?;
-            proof { lemma_nra_rel_value(*rel,*args,*trace,i as int,env@); }
+            let result=nra_eval_relation_at(trace,i,rel.as_str(),args.as_slice(),env.as_slice());
+            let value=nra_leaf_outcome(result,closed)?;
+            proof {
+                if result.is_some() { lemma_nra_rel_value(*rel,*args,*trace,i as int,env@); }
+                else { lemma_nra_rel_missing(*rel,*args,*trace,i as int,env@); }
+            }
             NraSchedule::value(value)
         },
         NraExecutableQuery::Tp(v)=>{
-            let value=nra_eval_tp_at(trace,i,*v,env.as_slice()).ok_or(NraEvalError::MalformedEnv)?;
+            let result=nra_eval_tp_at(trace,i,*v,env.as_slice());
+            let value=nra_leaf_outcome(result,closed)?;
             NraSchedule::value(value)
         },
         NraExecutableQuery::Neg(p)=>NraSchedule{step:NraEvalStep::Evaluate(p,i),cont:Some(NraContinuation::Neg)},
@@ -2423,11 +2633,13 @@ fn nra_enter_step<'a,F:Fn(&'a NraExecutableQuery,usize,&[ExactRat])->Result<bool
 #[verifier::spinoff_prover]
 fn nra_evaluate_from<'a,F:Fn(&'a NraExecutableQuery,usize,&[ExactRat])->Result<bool,NraEvalError>>(
     q:&'a NraExecutableQuery,trace:&IndexedTrace,adom:&[ExactRat],i:usize,
-    initial:Vec<ExactRat>,solve:F, Ghost(start):Ghost<Seq<ExactRat>>,
+    initial:Vec<ExactRat>,solve:F, closed:bool,Ghost(start):Ghost<Seq<ExactRat>>,
 ) -> (out:Result<bool,NraEvalError>)
     requires nra_query_wf_spec(*q), trace.wf_spec(), i<trace.ts_spec().len(),
         nra_domain_covers(adom@,*trace), env_rat_wf(initial@), initial@ =~= start, nra_quantified_impl_valid(&solve,*trace),
-    ensures out.is_ok() ==> out.unwrap()==nra_full_eval(*q,*trace,i as int,start),
+        closed ==> nra_no_real_projection(*q),
+    ensures closed ==> out.is_ok(),
+        out.is_ok() ==> out.unwrap()==nra_full_eval(*q,*trace,i as int,start),
 {
     let mut env=initial;
     let mut stack:Vec<NraContinuation>=Vec::new();
@@ -2443,6 +2655,7 @@ fn nra_evaluate_from<'a,F:Fn(&'a NraExecutableQuery,usize,&[ExactRat])->Result<b
             answer==nra_full_eval(*q,*trace,i as int,start),
             t.wf_spec(), nra_domain_covers(a,t), env_rat_wf(env@), nra_quantified_impl_valid(&solve,t),
             nra_eval_step_ready(step,t),
+            closed ==> nra_step_closed(step) && nra_stack_closed(stack@),
             nra_stack_ready(stack@,t,env@,a),
             nra_stack_env(stack@,env@) =~= start,
             nra_stack_truth(stack@,nra_eval_step_truth(step,t,env@),t,env@,a)==answer,
@@ -2452,7 +2665,7 @@ fn nra_evaluate_from<'a,F:Fn(&'a NraExecutableQuery,usize,&[ExactRat])->Result<b
         let ghost prior_env=env@;
         let ghost prior_step=step;
         let schedule=match step {
-            NraEvalStep::Evaluate(q,i)=>nra_enter_step(q,i,trace,adom,&mut env,&solve)?,
+            NraEvalStep::Evaluate(q,i)=>nra_enter_step(q,i,trace,adom,&mut env,&solve,closed)?,
             NraEvalStep::Value(v)=>{
                 if stack.len()==0 {
                     assert(stack@ =~= Seq::<NraContinuation>::empty());
@@ -2470,6 +2683,7 @@ fn nra_evaluate_from<'a,F:Fn(&'a NraExecutableQuery,usize,&[ExactRat])->Result<b
                 proof {
                     assert(prior_stack =~= stack@.push(f));
                     lemma_nra_resume_push(stack@,f,t,prior_env,a,v);
+                    lemma_nra_stack_closed_push(stack@,f);
                 }
                 nra_resume_step(f,v,trace,adom,&mut env)
             }
@@ -2485,7 +2699,10 @@ fn nra_evaluate_from<'a,F:Fn(&'a NraExecutableQuery,usize,&[ExactRat])->Result<b
         }
         step=schedule.step;
         if let Some(frame)=schedule.cont {
-            proof { lemma_nra_resume_push(stack@,frame,t,env@,a,nra_eval_step_truth(step,t,env@)); }
+            proof {
+                lemma_nra_resume_push(stack@,frame,t,env@,a,nra_eval_step_truth(step,t,env@));
+                lemma_nra_stack_closed_push(stack@,frame);
+            }
             stack.push(frame);
         }
     }
@@ -2500,7 +2717,45 @@ fn nra_evaluate_with<'a,F:Fn(&'a NraExecutableQuery,usize,&[ExactRat])->Result<b
     ensures out.is_ok() ==> out.unwrap()==nra_full_eval(*q,*trace,i as int,initial@),
 {
     let ghost start=initial@;
-    nra_evaluate_from(q,trace,adom,i,initial,solve,Ghost(start))
+    nra_evaluate_from(q,trace,adom,i,initial,solve,false,Ghost(start))
+}
+
+fn nra_without_projection(
+    _q:&NraExecutableQuery,_i:usize,_env:&[ExactRat],
+) -> (out:Result<bool,NraEvalError>)
+    ensures out.is_err(),
+{
+    Err(NraEvalError::InvalidPlan)
+}
+
+#[verifier::spinoff_prover]
+fn eval_nra_closed(
+    q:&NraExecutableQuery,trace:&IndexedTrace,adom:&[ExactRat],i:usize,env:&[ExactRat],
+) -> (out:Result<bool,NraEvalError>)
+    requires
+        nra_query_wf_spec(*q),trace.wf_spec(),i<trace.ts_spec().len(),nra_domain_covers(adom@,*trace),
+        env_rat_wf(env@),nra_no_real_projection(*q),
+    ensures out==Ok(nra_full_eval(*q,*trace,i as int,env@)),
+{
+    let mut initial=Vec::with_capacity(env.len());
+    let mut k=0;
+    while k<env.len()
+        invariant k<=env@.len(),initial@ =~= env@.take(k as int),env_rat_wf(env@),
+        decreases env@.len()-k,
+    {
+        initial.push(env[k].clone_rat());
+        k+=1;
+        assert(initial@ =~= env@.take(k as int));
+    }
+    assert(initial@ =~= env@);
+    proof {
+        assert forall|q:&NraExecutableQuery,i:usize,e:&[ExactRat]|
+            #[trigger] call_requires(nra_without_projection,(q,i,e)) by {}
+        assert forall|q:&NraExecutableQuery,i:usize,e:&[ExactRat],r:Result<bool,NraEvalError>|
+            #[trigger] call_ensures(nra_without_projection,(q,i,e),r) implies r.is_err() by {}
+        assert(nra_quantified_impl_valid(&nra_without_projection,*trace));
+    }
+    nra_evaluate_from(q,trace,adom,i,initial,nra_without_projection,true,Ghost(env@))
 }
 
 spec fn symbolic_count(e: Seq<Option<ExactRat>>) -> nat
@@ -4036,18 +4291,494 @@ fn checked_qf_to_onevar<F:Fn(&ArithAtom)->Poly>(q:&QFPolyFormula,difference:F) -
     Some(out)
 }
 
+proof fn lemma_qf_poly_symbols_cover(p:Poly,s:Seq<real>)
+    requires
+        lra_poly_wf(lra_poly_view(p)),
+        s.len()<usize::MAX,
+        lra_poly_need(lra_poly_view(p),0,usize::MAX as nat)<=s.len(),
+    ensures crate::compiler::lra_real_poly_eval(lra_poly_view(p),s).is_some(),
+    decreases p,
+{
+    match p {
+        Poly::Add(a,b) | Poly::Sub(a,b) | Poly::Mul(a,b)=>{
+            lemma_qf_poly_symbols_cover(*a,s);
+            lemma_qf_poly_symbols_cover(*b,s);
+        },
+        _=>{},
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_qf_symbols_cover(q:QFPolyFormula,s:Seq<real>)
+    requires nra_qf_wf(q),s.len()<usize::MAX,nra_qf_need_at(q,0)<=s.len(),
+    ensures qf_symbols_cover(q,s),
+    decreases q,
+{
+    match q {
+        QFPolyFormula::Atom(a)=>{
+            lemma_qf_poly_symbols_cover(a.lhs,s);
+            lemma_qf_poly_symbols_cover(a.rhs,s);
+        },
+        QFPolyFormula::Neg(p)=>lemma_qf_symbols_cover(*p,s),
+        QFPolyFormula::Conj(p,r)|QFPolyFormula::Disj(p,r)=>{
+            lemma_qf_symbols_cover(*p,s);
+            lemma_qf_symbols_cover(*r,s);
+        },
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_qf_symbolic_tree(q:QFPolyFormula,s:Seq<real>,t:IndexedTrace,i:int,lo:int,hi:int)
+    ensures qf_symbolic_eval(q,s)==crate::compiler::lra_eval_tree(nra_eval_tree(NraExecutableQuery::PureQF(q)),t,i,s,lo,hi),
+    decreases q,
+{
+    match q {
+        QFPolyFormula::Atom(_)=>{},
+        QFPolyFormula::Neg(p)=>lemma_qf_symbolic_tree(*p,s,t,i,lo,hi),
+        QFPolyFormula::Conj(p,r)|QFPolyFormula::Disj(p,r)=>{
+            lemma_qf_symbolic_tree(*p,s,t,i,lo,hi);
+            lemma_qf_symbolic_tree(*r,s,t,i,lo,hi);
+        },
+    }
+}
+
+/// Run the univariate decision procedure on the lowered comparison formula.
+#[verifier::spinoff_prover]
+fn checked_decide_qf_onevar<F:Fn(&ArithAtom)->Poly>(q:&QFPolyFormula,difference:F)
+    -> (out: Result<Option<bool>,NraEvalError>)
+    requires nra_qf_wf(*q),nra_diff_is_valid(&difference),
+    ensures out.is_ok(),
+        out.is_ok() && out.unwrap().is_some() && nra_qf_need_at(*q,0)<=1 ==>
+            out.unwrap().unwrap()==(exists|z:real| #![trigger Seq::<real>::empty().push(z)]
+                qf_symbolic_eval(*q,Seq::empty().push(z))),
+{
+    let Some(poly)=checked_qf_to_onevar(q,difference) else {return Ok(None);};
+    let answer=nra_decide_1(&poly)?;
+    proof {
+        use crate::nra_rqc::{nra_decide_1_spec,bool_nra_eval_spec};
+        assert(answer==nra_decide_1_spec(poly));
+        if nra_qf_need_at(*q,0)<=1 {
+            assert forall|z:real| #![trigger Seq::<real>::empty().push(z)] bool_nra_eval_spec(poly,z)==
+                qf_symbolic_eval(*q,Seq::empty().push(z)) by {
+                let s=Seq::empty().push(z);
+                lemma_qf_symbols_cover(*q,s);
+                assert(bool_nra_eval_spec(poly,z)==qf_symbolic_eval(*q,s));
+            }
+            if answer {
+                let z=choose|z:real| bool_nra_eval_spec(poly,z);
+                assert(qf_symbolic_eval(*q,Seq::empty().push(z)));
+            }
+            if exists|z:real| #![trigger Seq::<real>::empty().push(z)] qf_symbolic_eval(*q,Seq::empty().push(z)) {
+                let z=choose|z:real| #![trigger Seq::<real>::empty().push(z)] qf_symbolic_eval(*q,Seq::empty().push(z));
+                assert(bool_nra_eval_spec(poly,z));
+                assert(answer);
+            }
+        }
+    }
+    Ok(Some(answer))
+}
+
+
+spec fn nra_monomial_pow(x:real,n:nat) -> real
+    decreases n,
+{
+    if n==0 {1real} else {x*nra_monomial_pow(x,(n-1) as nat)}
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(2)]
+proof fn lemma_nra_monomial_pow_sum(x:real,a:nat,b:nat)
+    ensures nra_monomial_pow(x,a+b)==nra_monomial_pow(x,a)*nra_monomial_pow(x,b),
+    decreases a,
+{
+    if a>0 {
+        let c=(a-1) as nat;
+        lemma_nra_monomial_pow_sum(x,c,b);
+        let y=nra_monomial_pow(x,c);
+        let z=nra_monomial_pow(x,b);
+        assert(x*(y*z)==(x*y)*z) by (nonlinear_arith);
+    }
+}
+
+spec fn nra_monomial_factor(t:(VarId,u32),env:Seq<real>) -> real {
+    let v=t.0 as int;
+    nra_monomial_pow(if v<env.len() {env[v]} else {0real},t.1 as nat)
+}
+
+spec fn nra_monomial_value(parts:Seq<(VarId,u32)>,env:Seq<real>) -> real
+    decreases parts.len(),
+{
+    if parts.len()==0 {1real}
+    else {nra_monomial_factor(parts[0],env)*nra_monomial_value(parts.drop_first(),env)}
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(2)]
+proof fn lemma_nra_monomial_append(m:Seq<(VarId,u32)>,factor:(VarId,u32),e:Seq<real>)
+    ensures nra_monomial_value(m.push(factor),e)==nra_monomial_value(m,e)*nra_monomial_factor(factor,e),
+    decreases m.len(),
+{
+    reveal_with_fuel(nra_monomial_value,2);
+    let next=m.push(factor);
+    if m.len()==0 {
+        assert(next.len()==1 && next[0]==factor && next.drop_first().len()==0);
+        assert(nra_monomial_value(next.drop_first(),e)==1real);
+        assert(nra_monomial_value(m,e)==1real);
+        let f=nra_monomial_factor(factor,e);
+        assert(f*1real==f && 1real*f==f) by (nonlinear_arith);
+    } else {
+        let tail=m.drop_first();
+        assert(next[0]==m[0]);
+        assert(next.drop_first() =~= tail.push(factor));
+        lemma_nra_monomial_append(tail,factor,e);
+        let a=nra_monomial_factor(m[0],e);
+        let b=nra_monomial_value(tail,e);
+        let c=nra_monomial_factor(factor,e);
+        assert(nra_monomial_value(next.drop_first(),e)==b*c);
+        assert(nra_monomial_value(next,e)==a*(b*c));
+        assert(nra_monomial_value(m,e)==a*b);
+        assert(a*(b*c)==(a*b)*c) by (nonlinear_arith);
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(2)]
+proof fn lemma_nra_monomial_suffix(parts:Seq<(VarId,u32)>,i:int,e:Seq<real>)
+    requires 0<=i<parts.len(),
+    ensures nra_monomial_value(parts.skip(i),e)==nra_monomial_factor(parts[i],e)*nra_monomial_value(parts.skip(i+1),e),
+{
+    assert(parts.skip(i)[0]==parts[i]);
+    assert(parts.skip(i).drop_first() =~= parts.skip(i+1));
+}
+
+spec fn canonical_monomial(parts:Seq<(VarId,u32)>) -> bool {
+    &&& forall|i:int| 0<=i<parts.len() ==> (#[trigger] parts[i]).1>0
+    &&& forall|i:int,j:int| 0<=i<j<parts.len() ==> (#[trigger] parts[i]).0 < (#[trigger] parts[j]).0
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(2)]
+proof fn lemma_monomial_merge_real_value(
+    left: Seq<(VarId,u32)>, right: Seq<(VarId,u32)>,
+    i: int, j: int, ii: int, jj: int,
+    prefix: Seq<(VarId,u32)>, factor: (VarId,u32), env: Seq<real>,
+)
+    requires
+        0 <= i <= left.len(), 0 <= j <= right.len(),
+        i <= ii <= left.len(), j <= jj <= right.len(),
+        (ii == i+1 && jj == j && factor == left[i])
+        || (ii == i && jj == j+1 && factor == right[j])
+        || (ii == i+1 && jj == j+1 && factor.0 == left[i].0
+            && factor.0 == right[j].0 && factor.1 == left[i].1 as int + right[j].1 as int),
+    ensures
+        nra_monomial_value(prefix.push(factor),env)
+            * nra_monomial_value(left.skip(ii),env) * nra_monomial_value(right.skip(jj),env)
+          == nra_monomial_value(prefix,env)
+            * nra_monomial_value(left.skip(i),env) * nra_monomial_value(right.skip(j),env),
+{
+    lemma_nra_monomial_append(prefix,factor,env);
+    let p=nra_monomial_value(prefix,env);
+    let a=nra_monomial_value(left.skip(ii),env);
+    let b=nra_monomial_value(right.skip(jj),env);
+    let f=nra_monomial_factor(factor,env);
+    if i<ii {
+        lemma_nra_monomial_suffix(left,i,env);
+        if j<jj {
+            lemma_nra_monomial_suffix(right,j,env);
+            let x=if (factor.0 as int)<env.len() { env[factor.0 as int] } else { 0real };
+            let fa=nra_monomial_factor(left[i],env);
+            let fb=nra_monomial_factor(right[j],env);
+            lemma_nra_monomial_pow_sum(x,left[i].1 as nat,right[j].1 as nat);
+            assert(f==fa*fb);
+            assert(p*f*a*b==p*(fa*a)*(fb*b)) by (nonlinear_arith) requires f==fa*fb;
+        } else {
+            assert(p*f*a*b==p*(f*a)*b) by (nonlinear_arith);
+        }
+    } else {
+        lemma_nra_monomial_suffix(right,j,env);
+        assert(p*f*a*b==p*a*(f*b)) by (nonlinear_arith);
+    }
+}
+
+/// Merge monomial keys without wrapping a stored exponent.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(3)]
+fn checked_mul_monomials(a:&Monomial,b:&Monomial) -> (out:Option<Monomial>)
+    ensures
+        out.is_some() && canonical_monomial(a@) && canonical_monomial(b@)
+            ==> canonical_monomial(out.unwrap()@),
+        out.is_some() ==> forall|e:Seq<real>| #[trigger] nra_monomial_value(out.unwrap()@,e) ==
+            nra_monomial_value(a@,e)*nra_monomial_value(b@,e),
+{
+    let mut result=Vec::with_capacity(a.len().checked_add(b.len())?);
+    let mut i=0;
+    let mut j=0;
+    assert(a@.skip(0) =~= a@);
+    assert(b@.skip(0) =~= b@);
+    while i<a.len() || j<b.len()
+        invariant
+            i<=a@.len(),j<=b@.len(),
+            canonical_monomial(a@) && canonical_monomial(b@) ==> canonical_monomial(result@)
+                && (result@.len()>0 && i<a@.len() ==> result@.last().0<a@[i as int].0)
+                && (result@.len()>0 && j<b@.len() ==> result@.last().0<b@[j as int].0),
+            forall|e:Seq<real>| #[trigger] nra_monomial_value(result@,e)
+                * nra_monomial_value(a@.skip(i as int),e)
+                * nra_monomial_value(b@.skip(j as int),e)
+                    == nra_monomial_value(a@,e)*nra_monomial_value(b@,e),
+        decreases a@.len()-i+b@.len()-j,
+    {
+        let ghost prior=result@;
+        let ghost u=i;
+        let ghost v=j;
+        let factor=if i<a.len() && (j==b.len() || a[i].0<b[j].0) {
+            let item=a[i];
+            i+=1;
+            item
+        } else if j<b.len() && (i==a.len() || b[j].0<a[i].0) {
+            let item=b[j];
+            j+=1;
+            item
+        } else {
+            assert(i<a@.len() && j<b@.len() && a@[i as int].0==b@[j as int].0);
+            let item=(a[i].0,a[i].1.checked_add(b[j].1)?);
+            i+=1;
+            j+=1;
+            item
+        };
+        result.push(factor);
+        proof {
+            assert(result@ =~= prior.push(factor));
+            if canonical_monomial(a@) && canonical_monomial(b@) {
+                assert forall|k:int| 0<=k<prior.len() implies #[trigger] prior[k].0<factor.0 by {
+                    if k<prior.len()-1 { assert(prior[k].0<prior.last().0); }
+                }
+                assert forall|k:int| 0<=k<result@.len() implies (#[trigger] result@[k]).1>0 by {
+                    if k<prior.len() {assert(result@[k]==prior[k]);}
+                }
+                assert forall|k:int,t:int| 0<=k<t<result@.len() implies
+                    (#[trigger] result@[k]).0<(#[trigger] result@[t]).0 by {
+                    if t<prior.len() {assert(result@[k]==prior[k] && result@[t]==prior[t]);}
+                }
+            }
+            assert forall|e:Seq<real>| #[trigger] nra_monomial_value(result@,e)
+                * nra_monomial_value(a@.skip(i as int),e)
+                * nra_monomial_value(b@.skip(j as int),e)
+                    == nra_monomial_value(a@,e)*nra_monomial_value(b@,e) by {
+                lemma_monomial_merge_real_value(a@,b@,u as int,v as int,i as int,j as int,prior,factor,e);
+                assert(nra_monomial_value(prior,e)*nra_monomial_value(a@.skip(u as int),e)*nra_monomial_value(b@.skip(v as int),e)
+                    ==nra_monomial_value(a@,e)*nra_monomial_value(b@,e));
+            }
+        }
+    }
+    proof {
+        assert(a@.skip(i as int).len()==0 && b@.skip(j as int).len()==0);
+        assert forall|e:Seq<real>| #[trigger] nra_monomial_value(result@,e)==nra_monomial_value(a@,e)*nra_monomial_value(b@,e) by {
+            assert(nra_monomial_value(result@,e)*nra_monomial_value(a@.skip(i as int),e)*nra_monomial_value(b@.skip(j as int),e)
+                ==nra_monomial_value(a@,e)*nra_monomial_value(b@,e));
+        }
+    }
+    Some(result)
+}
+
+
+spec fn nra_monomial_bounded(parts:Seq<(VarId,u32)>,e:Seq<real>) -> bool {
+    forall|k:int| 0<=k<parts.len() && (#[trigger] parts[k]).1>0 ==> parts[k].0<e.len()
+}
+
+spec fn nra_monomial_expr_value(term:Option<Poly>,e:Seq<real>) -> Option<real> {
+    match term {
+        Some(p)=>crate::compiler::lra_real_poly_eval(lra_poly_view(p),e),
+        None=>Some(1real),
+    }
+}
+
+spec fn nra_optional_monomial_wf(term:Option<Poly>) -> bool {
+    match term {Some(p)=>lra_poly_wf(lra_poly_view(p)),None=>true}
+}
+
+#[verifier::spinoff_prover]
+fn append_monomial_var(term:Option<Poly>,v:VarId) -> (p:Poly)
+    requires nra_optional_monomial_wf(term),
+    ensures lra_poly_wf(lra_poly_view(p)),
+        forall|e:Seq<real>| v<e.len() && nra_monomial_expr_value(term,e).is_some() ==>
+            #[trigger] crate::compiler::lra_real_poly_eval(lra_poly_view(p),e)==
+                Some(nra_monomial_expr_value(term,e).unwrap()*e[v as int]),
+{
+    match term {
+        Some(q)=>{
+            let ghost lhs=q;
+            let out=Poly::Mul(Box::new(q),Box::new(Poly::Var(v)));
+            proof {
+                reveal_with_fuel(lra_poly_view,2);
+                reveal_with_fuel(lra_poly_wf,2);
+                assert(lra_poly_view(out)==LraPoly::Mul(Box::new(lra_poly_view(lhs)),Box::new(LraPoly::Var(v as int))));
+                assert(lra_poly_wf(lra_poly_view(lhs)));
+                assert(lra_poly_wf(LraPoly::Var(v as int)));
+                assert(lra_poly_wf(lra_poly_view(out)));
+                assert forall|e:Seq<real>| v<e.len() && nra_monomial_expr_value(term,e).is_some() implies
+                    #[trigger] crate::compiler::lra_real_poly_eval(lra_poly_view(out),e)==Some(nra_monomial_expr_value(term,e).unwrap()*e[v as int]) by {
+                    reveal_with_fuel(crate::compiler::lra_real_poly_eval,2);
+                    assert(nra_monomial_expr_value(term,e)==crate::compiler::lra_real_poly_eval(lra_poly_view(lhs),e));
+                    assert(crate::compiler::lra_real_poly_eval(LraPoly::Var(v as int),e)==Some(e[v as int]));
+                }
+            }
+            out
+        },
+        None=>{
+            let out=Poly::Var(v);
+            proof {
+                assert forall|e:Seq<real>| v<e.len() && nra_monomial_expr_value(term,e).is_some() implies
+                    #[trigger] crate::compiler::lra_real_poly_eval(lra_poly_view(out),e)==Some(nra_monomial_expr_value(term,e).unwrap()*e[v as int]) by {
+                    let x=e[v as int];
+                    assert(1real*x==x) by (nonlinear_arith);
+                }
+            }
+            out
+        },
+    }
+}
+
+#[verifier::spinoff_prover]
+fn scale_monomial_expr(term:Option<Poly>,c:&ExactRat) -> (p:Poly)
+    requires nra_optional_monomial_wf(term),c.wf(),
+    ensures lra_poly_wf(lra_poly_view(p)),
+        forall|e:Seq<real>| nra_monomial_expr_value(term,e).is_some() ==>
+            #[trigger] crate::compiler::lra_real_poly_eval(lra_poly_view(p),e)==
+                Some(nra_monomial_expr_value(term,e).unwrap()*lra_rat_value(c.view_rat())),
+{
+    let one=ExactRat::one();
+    proof {
+        crate::locality::lemma_real_fraction_order(c.view_rat(),one.view_rat());
+        assert(lra_rat_value(one.view_rat())==1real) by (nonlinear_arith)
+            requires one.view_rat()==(1int,1int);
+    }
+    match term {
+        None=>{
+            let out=Poly::Const(c.clone_rat());
+            proof {
+                assert forall|e:Seq<real>| nra_monomial_expr_value(term,e).is_some() implies #[trigger]
+                    crate::compiler::lra_real_poly_eval(lra_poly_view(out),e)==Some(nra_monomial_expr_value(term,e).unwrap()*lra_rat_value(c.view_rat())) by {
+                    let y=lra_rat_value(c.view_rat());
+                    assert(1real*y==y) by (nonlinear_arith);
+                }
+            }
+            out
+        },
+        Some(p)=>{
+            let ghost inner=p;
+            let equal=c.eq_rat(&one);
+            let out=if equal {p}
+                else {Poly::Mul(Box::new(Poly::Const(c.clone_rat())),Box::new(p))};
+            proof {
+                reveal_with_fuel(lra_poly_view,2);
+                reveal_with_fuel(lra_poly_wf,2);
+                if equal {assert(out==inner);}
+                else {assert(lra_poly_view(out)==LraPoly::Mul(
+                    Box::new(LraPoly::Const(lra_rat_value(c.view_rat()))),Box::new(lra_poly_view(inner))));}
+                assert(lra_poly_wf(lra_poly_view(inner)));
+                assert(lra_poly_wf(lra_poly_view(out)));
+                assert forall|e:Seq<real>| nra_monomial_expr_value(term,e).is_some() implies #[trigger]
+                    crate::compiler::lra_real_poly_eval(lra_poly_view(out),e)==Some(nra_monomial_expr_value(term,e).unwrap()*lra_rat_value(c.view_rat())) by {
+                    reveal_with_fuel(crate::compiler::lra_real_poly_eval,2);
+                    assert(crate::compiler::lra_real_poly_eval(lra_poly_view(inner),e)==nra_monomial_expr_value(term,e));
+                    let x=nra_monomial_expr_value(term,e).unwrap();
+                    let y=lra_rat_value(c.view_rat());
+                    assert(x*y==y*x && x*1real==x) by (nonlinear_arith);
+                }
+            }
+            out
+        },
+    }
+}
+
+#[verifier::spinoff_prover]
+fn checked_monomial_to_poly(m:&Monomial,c:&ExactRat) -> (p:Poly)
+    requires c.wf(),
+    ensures
+        lra_poly_wf(lra_poly_view(p)),
+        forall|e:Seq<real>| nra_monomial_bounded(m@,e) ==> #[trigger]
+            crate::compiler::lra_real_poly_eval(lra_poly_view(p),e)==
+                Some(nra_monomial_value(m@,e)*lra_rat_value(c.view_rat())),
+{
+    let mut term:Option<Poly> = None;
+    let mut i=0;
+    while i<m.len()
+        invariant i<=m@.len(),nra_optional_monomial_wf(term),
+            forall|e:Seq<real>| nra_monomial_bounded(m@,e) ==> #[trigger]
+                nra_monomial_expr_value(term,e)==Some(nra_monomial_value(m@.take(i as int),e)),
+        decreases m@.len()-i,
+    {
+        let factor=m[i];
+        let ghost prior=term;
+        let mut j=0u32;
+        while j<factor.1
+            invariant i<m@.len(),factor==m@[i as int],j<=factor.1,
+                nra_optional_monomial_wf(term),
+                forall|e:Seq<real>| nra_monomial_bounded(m@,e) ==> #[trigger]
+                    nra_monomial_expr_value(prior,e)==Some(nra_monomial_value(m@.take(i as int),e)),
+                forall|e:Seq<real>| nra_monomial_bounded(m@,e) ==> #[trigger]
+                    nra_monomial_expr_value(term,e)==Some(nra_monomial_value(m@.take(i as int),e)
+                        * nra_monomial_factor((factor.0,j),e)),
+            decreases factor.1-j,
+        {
+            let ghost old=term;
+            let q=append_monomial_var(term,factor.0);
+            term=Some(q);
+            proof {
+                assert forall|e:Seq<real>| nra_monomial_bounded(m@,e) implies #[trigger]
+                    nra_monomial_expr_value(term,e)==Some(nra_monomial_value(m@.take(i as int),e)
+                        * nra_monomial_factor((factor.0,(j+1) as u32),e)) by {
+                    assert(factor.0<e.len());
+                    let x=e[factor.0 as int];
+                    let y=nra_monomial_value(m@.take(i as int),e);
+                    let z=nra_monomial_factor((factor.0,j),e);
+                    assert(nra_monomial_expr_value(old,e)==Some(y*z));
+                    assert(nra_monomial_factor((factor.0,(j+1) as u32),e)==x*z);
+                    assert(y*(x*z)==(y*z)*x && 1real*x==x) by (nonlinear_arith);
+                }
+            }
+            j+=1;
+        }
+        proof {
+            assert(m@.take(i as int+1) =~= m@.take(i as int).push(factor));
+            assert forall|e:Seq<real>| nra_monomial_bounded(m@,e) implies #[trigger]
+                nra_monomial_expr_value(term,e)==Some(nra_monomial_value(m@.take(i as int+1),e)) by {
+                lemma_nra_monomial_append(m@.take(i as int),factor,e);
+                assert(nra_monomial_expr_value(term,e)==
+                    Some(nra_monomial_value(m@.take(i as int),e)*nra_monomial_factor(factor,e)));
+            }
+        }
+        i+=1;
+    }
+    assert(m@.take(i as int) =~= m@);
+    let ghost plain=term;
+    let p=scale_monomial_expr(term,c);
+    proof {
+        assert forall|e:Seq<real>| nra_monomial_bounded(m@,e) implies #[trigger]
+            crate::compiler::lra_real_poly_eval(lra_poly_view(p),e)==
+                Some(nra_monomial_value(m@,e)*lra_rat_value(c.view_rat())) by {
+            assert(nra_monomial_expr_value(plain,e)==Some(nra_monomial_value(m@,e)));
+            let x=nra_monomial_value(m@,e);
+            let y=lra_rat_value(c.view_rat());
+            assert(x*y==y*x && 1real*y==y && x*1real==x) by (nonlinear_arith);
+        }
+    }
+    p
+}
+
 fn prepare_nra_plan_eval(
     plan: &NraCTRAPlan,
     trace: &IndexedTrace,
     anchor: usize,
     env: &[ExactRat],
-) -> (prepared: Result<(IndexedTrace, usize), NraEvalError>)
+) -> (prepared: Result<(IndexedTrace, usize, bool), NraEvalError>)
     ensures
         match prepared {
-            Ok((window, local)) => {
+            Ok((window, local, closed)) => {
                 let lo = anchor as int - local as int;
                 let hi = lo + window.ts_spec().len() as int;
                 plan.wf()
+                    && closed == nra_no_real_projection(plan.body_spec())
                     && trace.wf_spec()
                     && anchor < trace.ts_spec().len()
                     && env_rat_wf(env@)
@@ -4076,13 +4807,14 @@ fn prepare_nra_plan_eval(
     if !nra_eval_env_wf(env) {
         return Err(NraEvalError::MalformedEnv);
     }
-    if !nra_plan_wf_check(plan) {
+    let Some(closed) = nra_plan_wf_check(plan) else {
         return Err(NraEvalError::InvalidPlan);
-    }
+    };
     if env.len() < plan.body.min_env_len() {
         return Err(NraEvalError::MalformedEnv);
     }
-    Ok(trace.slice_trace(anchor, &plan.past, &plan.future))
+    let (window, local) = trace.slice_trace(anchor, &plan.past, &plan.future);
+    Ok((window, local, closed))
 }
 
 proof fn lemma_nra_window_unique(
@@ -4151,11 +4883,12 @@ proof fn lemma_nra_plan_window_semantics(
 #[verifier::spinoff_prover]
 fn prepare_nra_run(
     plan: &NraCTRAPlan, trace: &IndexedTrace, anchor: usize, env: &[ExactRat],
-) -> (prepared: Result<(IndexedTrace, usize, Vec<ExactRat>), NraEvalError>)
+) -> (prepared: Result<(IndexedTrace, usize, Vec<ExactRat>, bool), NraEvalError>)
     ensures
         match prepared {
-            Ok((window, local, adom)) => {
+            Ok((window, local, adom, closed)) => {
                 &&& plan.wf()
+                &&& closed == nra_no_real_projection(plan.body_spec())
                 &&& trace.wf_spec()
                 &&& anchor < trace.ts_spec().len()
                 &&& window.wf_spec()
@@ -4163,6 +4896,11 @@ fn prepare_nra_run(
                 &&& env_rat_wf(env@)
                 &&& env@.len() >= nra_query_min_env_spec(plan.body_spec())
                 &&& nra_domain_covers(adom@, window)
+                &&& env_rat_wf(adom@)
+                &&& (forall|k:int| 0<=k<adom@.len() ==>
+                    crate::trace::trace_active_domain_contains(window,(#[trigger] adom@[k]).view_rat()))
+                &&& (forall|r:(int,int)| crate::num::rat_wf(r) && #[trigger] crate::trace::trace_active_domain_contains(window,r) ==>
+                    exists|k:int| 0<=k<adom@.len() && crate::num::rat_eq((#[trigger] adom@[k]).view_rat(),r))
                 &&& nra_full_eval(plan.body_spec(), window, local as int, env@)
                     == eval_nra_plan_spec(*plan, *trace, anchor, env@)
             },
@@ -4177,7 +4915,7 @@ fn prepare_nra_run(
             Err(NraEvalError::Compile(_)) => false,
         },
 {
-    let (window, local) = prepare_nra_plan_eval(plan, trace, anchor, env)?;
+    let (window, local, closed) = prepare_nra_plan_eval(plan, trace, anchor, env)?;
     let adom = window.active_domain_values();
     proof {
         let lo = anchor as int - local as int;
@@ -4185,7 +4923,7 @@ fn prepare_nra_run(
         lemma_nra_plan_window_semantics(*plan, *trace, anchor, window, local, env@, lo, hi);
         lemma_nra_domain_covers(adom@, window);
     }
-    Ok((window, local, adom))
+    Ok((window, local, adom, closed))
 }
 
 
@@ -4222,7 +4960,7 @@ impl Eq for NraCTRAPlan {}
 
 impl NraCTRAPlan {
     pub fn is_wf(&self) -> bool {
-        nra_plan_wf_check(self)
+        nra_plan_wf_check(self).is_some()
     }
 }
 
@@ -4237,32 +4975,6 @@ pub type Monomial = Vec<(VarId, u32)>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SparsePoly {
     terms: BTreeMap<Monomial, ExactRat>,
-}
-
-fn mul_monomials(a: &Monomial, b: &Monomial) -> Monomial {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let mut i = 0;
-    let mut j = 0;
-    while i < a.len() && j < b.len() {
-        match a[i].0.cmp(&b[j].0) {
-            std::cmp::Ordering::Less => {
-                out.push(a[i]);
-                i += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                out.push(b[j]);
-                j += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                out.push((a[i].0, a[i].1 + b[j].1));
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    out.extend_from_slice(&a[i..]);
-    out.extend_from_slice(&b[j..]);
-    out
 }
 
 impl SparsePoly {
@@ -4333,7 +5045,7 @@ impl SparsePoly {
         let mut out: BTreeMap<Monomial, ExactRat> = BTreeMap::new();
         for (m1, c1) in &self.terms {
             for (m2, c2) in &rhs.terms {
-                let m = mul_monomials(m1, m2);
+                let m = checked_mul_monomials(m1, m2)?;
                 let prod = c1.mul(c2);
                 if let Some(prev) = out.get(&m).cloned() {
                     let sum = prev.add(&prod);
@@ -4417,27 +5129,7 @@ impl SparsePoly {
         let items: Vec<Poly> = self
             .terms
             .iter()
-            .map(|(m, c)| {
-                let mut term: Option<Poly> = None;
-                for &(v, exp) in m {
-                    for _ in 0..exp {
-                        term = Some(match term {
-                            None => Poly::Var(v),
-                            Some(t) => Poly::Mul(Box::new(t), Box::new(Poly::Var(v))),
-                        });
-                    }
-                }
-                match term {
-                    None => Poly::Const(c.clone()),
-                    Some(t) => {
-                        if c.eq_rat(&ExactRat::one()) {
-                            t
-                        } else {
-                            Poly::Mul(Box::new(Poly::Const(c.clone())), Box::new(t))
-                        }
-                    }
-                }
-            })
+            .map(|(m, c)| checked_monomial_to_poly(m, c))
             .collect();
         reduce_balanced(items, |a, b| Poly::Add(Box::new(a), Box::new(b)))
     }
@@ -4915,14 +5607,34 @@ fn const_affine_to_poly(e: &ConstAffineExpr) -> Poly {
     vals.pop().unwrap()
 }
 
+verus! {
+
+spec fn symbolic_node_ready(x: QfPolyNodeVal) -> bool {
+    x.is_wf == nra_qf_wf(x.node)
+    && (x.const_val.is_some() ==> x.is_wf && forall|s: Seq<real>|
+        #[trigger] qf_symbolic_eval(x.node,s) == x.const_val.unwrap())
+}
+
+fn symbolic_neg_placeholder() -> (out: QFPolyFormula)
+    ensures out == QFPolyFormula::Atom(ArithAtom { op: CmpOp::Eq, lhs: Poly::Var(0), rhs: Poly::Var(0) }),
+{
+    QFPolyFormula::Atom(ArithAtom { op: CmpOp::Eq, lhs: Poly::Var(0), rhs: Poly::Var(0) })
+}
+
 #[derive(Clone)]
+#[verifier::allow(autoderive_clone_without_spec)]
 struct QfPolyNodeVal {
     node: QFPolyFormula,
     is_wf: bool,
     const_val: Option<bool>,
 }
 
-fn qf_poly_combine_neg(mut inner: QfPolyNodeVal) -> QfPolyNodeVal {
+#[verifier::spinoff_prover]
+fn qf_poly_combine_neg(mut inner: QfPolyNodeVal) -> (out: QfPolyNodeVal)
+    requires symbolic_node_ready(inner),
+    ensures symbolic_node_ready(out),
+        forall|s: Seq<real>| #[trigger] qf_symbolic_eval(out.node,s) == !qf_symbolic_eval(inner.node,s),
+{
     if !inner.is_wf {
         return QfPolyNodeVal {
             node: QFPolyFormula::Neg(Box::new(inner.node)),
@@ -4932,13 +5644,17 @@ fn qf_poly_combine_neg(mut inner: QfPolyNodeVal) -> QfPolyNodeVal {
     }
     if let Some(b) = inner.const_val {
         return QfPolyNodeVal {
-            node: QFPolyFormula::from_bool(!b),
+            node: symbolic_constant_formula(!b),
             is_wf: true,
             const_val: Some(!b),
         };
     }
     let node = match &mut inner.node {
-        QFPolyFormula::Neg(sub) => std::mem::replace(sub.as_mut(), trivial_qf_poly_leaf()),
+        QFPolyFormula::Neg(sub) => {
+            let mut placeholder = symbolic_neg_placeholder();
+            std::mem::swap(&mut **sub, &mut placeholder);
+            placeholder
+        },
         _ => QFPolyFormula::Neg(Box::new(inner.node)),
     };
     QfPolyNodeVal {
@@ -4948,7 +5664,13 @@ fn qf_poly_combine_neg(mut inner: QfPolyNodeVal) -> QfPolyNodeVal {
     }
 }
 
-fn qf_poly_combine_conj(left: QfPolyNodeVal, right: QfPolyNodeVal) -> QfPolyNodeVal {
+#[verifier::spinoff_prover]
+fn qf_poly_combine_conj(left: QfPolyNodeVal, right: QfPolyNodeVal) -> (out: QfPolyNodeVal)
+    requires symbolic_node_ready(left), symbolic_node_ready(right),
+    ensures symbolic_node_ready(out),
+        forall|s: Seq<real>| #[trigger] qf_symbolic_eval(out.node,s) ==
+            (qf_symbolic_eval(left.node,s) && qf_symbolic_eval(right.node,s)),
+{
     if !left.is_wf || !right.is_wf {
         return QfPolyNodeVal {
             node: QFPolyFormula::Conj(Box::new(left.node), Box::new(right.node)),
@@ -4958,14 +5680,14 @@ fn qf_poly_combine_conj(left: QfPolyNodeVal, right: QfPolyNodeVal) -> QfPolyNode
     }
     match left.const_val {
         Some(false) => QfPolyNodeVal {
-            node: QFPolyFormula::falsum(),
+            node: symbolic_constant_formula(false),
             is_wf: true,
             const_val: Some(false),
         },
         Some(true) => right,
         None => match right.const_val {
             Some(false) => QfPolyNodeVal {
-                node: QFPolyFormula::falsum(),
+                node: symbolic_constant_formula(false),
                 is_wf: true,
                 const_val: Some(false),
             },
@@ -4979,7 +5701,13 @@ fn qf_poly_combine_conj(left: QfPolyNodeVal, right: QfPolyNodeVal) -> QfPolyNode
     }
 }
 
-fn qf_poly_combine_disj(left: QfPolyNodeVal, right: QfPolyNodeVal) -> QfPolyNodeVal {
+#[verifier::spinoff_prover]
+fn qf_poly_combine_disj(left: QfPolyNodeVal, right: QfPolyNodeVal) -> (out: QfPolyNodeVal)
+    requires symbolic_node_ready(left), symbolic_node_ready(right),
+    ensures symbolic_node_ready(out),
+        forall|s: Seq<real>| #[trigger] qf_symbolic_eval(out.node,s) ==
+            (qf_symbolic_eval(left.node,s) || qf_symbolic_eval(right.node,s)),
+{
     if !left.is_wf || !right.is_wf {
         return QfPolyNodeVal {
             node: QFPolyFormula::Disj(Box::new(left.node), Box::new(right.node)),
@@ -4989,14 +5717,14 @@ fn qf_poly_combine_disj(left: QfPolyNodeVal, right: QfPolyNodeVal) -> QfPolyNode
     }
     match left.const_val {
         Some(true) => QfPolyNodeVal {
-            node: QFPolyFormula::verum(),
+            node: symbolic_constant_formula(true),
             is_wf: true,
             const_val: Some(true),
         },
         Some(false) => right,
         None => match right.const_val {
             Some(true) => QfPolyNodeVal {
-                node: QFPolyFormula::verum(),
+                node: symbolic_constant_formula(true),
                 is_wf: true,
                 const_val: Some(true),
             },
@@ -5009,6 +5737,8 @@ fn qf_poly_combine_disj(left: QfPolyNodeVal, right: QfPolyNodeVal) -> QfPolyNode
         },
     }
 }
+
+} // verus!
 
 impl QFPolyFormula {
     pub fn verum() -> Self {
@@ -10070,13 +10800,15 @@ fn eval_nra_quantifier_at(
     symbolic_env.extend(env.iter().cloned().map(Some));
     let qf = instantiate_nra_query(body, trace, adom, i, &mut symbolic_env, 1)?;
     if let Some(value) = qf.try_eval_const() {
-        Ok(value)
-    } else if let Some(one_var_formula) = qf.to_bool_nra_1d() {
-        nra_decide_1(&one_var_formula)
-    } else {
-        let eliminated = qf.try_symbolic_elim_nra_1()?;
-        eliminated.try_eval_rat(&[]).ok_or(NraEvalError::InvalidPlan)
+        return Ok(value);
     }
+    if qf.all_rats_wf() {
+        if let Some(value) = checked_decide_qf_onevar(&qf, arith_atom_diff)? {
+            return Ok(value);
+        }
+    }
+    let eliminated = qf.try_symbolic_elim_nra_1()?;
+    eliminated.try_eval_rat(&[]).ok_or(NraEvalError::InvalidPlan)
 }
 
 fn instantiate_nra_query(
@@ -10378,7 +11110,7 @@ pub fn try_eval_nra_plan(
     anchor: usize,
     env: &[ExactRat],
 ) -> Result<bool, NraEvalError> {
-    eval_nra_plan_impl(plan, trace, anchor, env)
+    eval_nra_plan(plan, trace, anchor, env)
 }
 
 fn project_query_once(body: &NraExecutableQuery) -> Option<Box<NraExecutableQuery>> {
@@ -10502,24 +11234,965 @@ fn try_cached_projection(source: &QFPolyFormula) -> Option<QFPolyFormula> {
     Some(qf.symbolic_elim_nra_1_checked())
 }
 
-fn eval_nra_plan_impl(
-    plan: &NraCTRAPlan,
-    trace: &IndexedTrace,
+verus! {
+
+spec fn nra_symbolic_query(q:NraExecutableQuery,t:IndexedTrace,i:int,e:Seq<real>) -> bool {
+    crate::compiler::lra_eval_tree(nra_eval_tree(q),t,i,e,0,t.ts_spec().len() as int)
+}
+
+spec fn nra_single_refines(
+    out:QFPolyFormula,q:NraExecutableQuery,t:IndexedTrace,i:int,layout:Seq<Option<ExactRat>>,
+) -> bool {
+    &&& nra_qf_wf(out)
+    &&& forall|s:Seq<real>| symbolic_count(layout)<=s.len() ==> #[trigger]
+        qf_symbolic_eval(out,s)==nra_symbolic_query(q,t,i,symbolic_assignment(layout,s))
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_nra_single_atom(
+    a:ArithAtom,b:ArithAtom,t:IndexedTrace,i:int,layout:Seq<Option<ExactRat>>,
+)
+    requires a.op==b.op,symbolic_poly_refines(b.lhs,a.lhs,layout),symbolic_poly_refines(b.rhs,a.rhs,layout),
+    ensures nra_single_refines(QFPolyFormula::Atom(b),NraExecutableQuery::PureQF(QFPolyFormula::Atom(a)),t,i,layout),
+{
+    assert(nra_qf_wf(QFPolyFormula::Atom(b)));
+    assert forall|s:Seq<real>| symbolic_count(layout)<=s.len() implies #[trigger]
+        qf_symbolic_eval(QFPolyFormula::Atom(b),s)==nra_symbolic_query(
+            NraExecutableQuery::PureQF(QFPolyFormula::Atom(a)),t,i,symbolic_assignment(layout,s)) by {
+        use crate::compiler::lra_real_poly_eval;
+        let e=symbolic_assignment(layout,s);
+        assert(lra_real_poly_eval(lra_poly_view(a.lhs),e).is_some());
+        assert(lra_real_poly_eval(lra_poly_view(a.rhs),e).is_some());
+        assert(lra_real_poly_eval(lra_poly_view(b.lhs),s)==lra_real_poly_eval(lra_poly_view(a.lhs),e));
+        assert(lra_real_poly_eval(lra_poly_view(b.rhs),s)==lra_real_poly_eval(lra_poly_view(a.rhs),e));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_nra_single_rel(
+    args:Vec<usize>,rel:String,t:IndexedTrace,i:int,layout:Seq<Option<ExactRat>>,s:Seq<real>,
+)
+    requires all_symbolic_args_bound(args@,layout),
+    ensures snapshot_symbolic_rel(t.snapshots_spec()[i],rel@,args@,layout,s)==
+        nra_symbolic_query(NraExecutableQuery::Rel{rel,args},t,i,symbolic_assignment(layout,s)),
+{
+    let e=symbolic_assignment(layout,s);
+    let params=Seq::new(args@.len(),|j:int| LraPoly::Var(args@[j] as int));
+    let cast=Seq::new(args@.len(),|j:int| args@[j] as int);
+    assert(params =~= Seq::new(cast.len(),|j:int| LraPoly::Var(cast[j])));
+    assert forall|k:int| 0<=k<params.len() implies #[trigger] crate::compiler::lra_real_poly_eval(params[k],e)
+        == Some(e[args@[k] as int]) by {
+        assert(params[k]==LraPoly::Var(args@[k] as int));
+        assert(args@[k]<layout.len());
+    }
+    assert forall|k:int| 0<=k<params.len() implies #[trigger] crate::compiler::lra_real_poly_eval(params[k],e).is_some() by {};
+    assert(Seq::new(params.len(),|j:int| crate::compiler::lra_real_poly_eval(params[j],e).unwrap())
+        =~= Seq::new(args@.len(),|j:int| e[args@[j] as int]));
+}
+
+spec fn nra_single_time_window(
+    iv:Interval,t:IndexedTrace,i:int,j:int,past:bool,
+) -> bool {
+    let ts=t.ts_spec();
+    let a=lra_rat_value(ts[i].view_rat());
+    let b=lra_rat_value(ts[j].view_rat());
+    if past { j<=i && crate::compiler::lra_real_interval(iv,a-b) }
+    else { i<=j && crate::compiler::lra_real_interval(iv,b-a) }
+}
+
+#[verifier::spinoff_prover]
+fn nra_single_adjacent(
+    t:&IndexedTrace,i:usize,iv:&Interval,past:bool,
+) -> (out:Option<usize>)
+    requires t.wf_spec(),i<t.ts_spec().len(),iv.wf(),
+    ensures
+        out.is_some() ==> out.unwrap()<t.ts_spec().len() && (if past {out.unwrap()+1==i} else {out.unwrap()==i+1}),
+        forall|j:int| 0<=j<t.ts_spec().len() && (if past {j+1==i} else {j==i+1}) ==>
+            (out==Some(j as usize)) == #[trigger] nra_single_time_window(*iv,*t,i as int,j,past),
+{
+    let ts=t.ts();
+    let j=if past {
+        if i==0 {return None;}
+        i-1
+    } else {
+        if i+1>=ts.len() {return None;}
+        i+1
+    };
+    let span=if past {ts[i].sub(&ts[j])} else {ts[j].sub(&ts[i])};
+    let contains=iv.contains(&span);
+    proof {
+        let a=if past {ts@[i as int].view_rat()} else {ts@[j as int].view_rat()};
+        let b=if past {ts@[j as int].view_rat()} else {ts@[i as int].view_rat()};
+        let diff=crate::num::rat_sub(a,b);
+        crate::locality::lemma_time_shift(a,b);
+        crate::locality::lemma_real_fraction_order(span.view_rat(),diff);
+        crate::ast_macros::lemma_time_window_member_rat(ts@,*iv,i as int,j as int,past);
+        crate::locality::lemma_real_fraction_order(iv.left.view_rat(),span.view_rat());
+        crate::locality::lemma_real_fraction_order(iv.left.view_rat(),diff);
+        if let crate::interval::RightBound::Finite(ref q)=iv.right {
+            crate::locality::lemma_real_fraction_order(span.view_rat(),q.view_rat());
+            crate::locality::lemma_real_fraction_order(diff,q.view_rat());
+        }
+        assert(contains==nra_single_time_window(*iv,*t,i as int,j as int,past));
+    }
+    if contains {Some(j)} else {None}
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_nra_single_window(
+    q:NraExecutableQuery,p:NraExecutableQuery,iv:Interval,t:IndexedTrace,
+    i:int,lo:int,hi:int,past:bool,e:Seq<real>,
+)
+    requires t.wf_spec(),iv.wf(),0<=i<t.ts_spec().len(),
+        q==(if past {NraExecutableQuery::Once(iv,Box::new(p))} else {NraExecutableQuery::Eventually(iv,Box::new(p))}),
+        0<=lo<=hi<=t.ts_spec().len(),
+        forall|j:int| 0<=j<t.ts_spec().len() ==> (lo<=j<hi)==
+            #[trigger] crate::ast_macros::time_window_member(t.ts_spec(),iv,i,j,past),
+    ensures nra_symbolic_query(q,t,i,e)==(exists|j:int| lo<=j<hi && #[trigger] nra_symbolic_query(p,t,j,e)),
+{
+    let ts=t.ts_spec();
+    assert forall|j:int| 0<=j<ts.len() implies
+        nra_single_time_window(iv,t,i,j,past)==#[trigger] crate::ast_macros::time_window_member(ts,iv,i,j,past) by {};
+    if nra_symbolic_query(q,t,i,e) {
+        let j=choose|j:int| #![trigger ts[j]] 0<=j<ts.len() && nra_single_time_window(iv,t,i,j,past)
+            && nra_symbolic_query(p,t,j,e);
+        assert(crate::ast_macros::time_window_member(ts,iv,i,j,past));
+        assert(lo<=j<hi);
+    }
+    if exists|j:int| lo<=j<hi && #[trigger] nra_symbolic_query(p,t,j,e) {
+        let j=choose|j:int| lo<=j<hi && #[trigger] nra_symbolic_query(p,t,j,e);
+        assert(crate::ast_macros::time_window_member(ts,iv,i,j,past));
+        assert(nra_single_time_window(iv,t,i,j,past));
+        assert(nra_symbolic_query(q,t,i,e));
+    }
+}
+
+spec fn nra_single_point(
+    p:NraExecutableQuery,t:IndexedTrace,lo:int,layout:Seq<Option<ExactRat>>,forms:Seq<QFPolyFormula>,k:int,
+) -> bool {
+    nra_single_refines(forms[k],p,t,k+lo,layout)
+}
+
+spec fn nra_single_points(
+    p:NraExecutableQuery,t:IndexedTrace,lo:int,hi:int,layout:Seq<Option<ExactRat>>,forms:Seq<QFPolyFormula>,
+) -> bool {
+    &&& forms.len()==hi-lo
+    &&& forall|k:int| 0<=k<forms.len() ==> #[trigger] nra_single_point(p,t,lo,layout,forms,k)
+}
+
+proof fn lemma_nra_single_batch(forms:Seq<QFPolyFormula>,s:Seq<real>)
+    ensures symbolic_qf_batch(forms,false,s)==(exists|j:int| 0<=j<forms.len() && #[trigger] qf_symbolic_eval(forms[j],s)),
+    decreases forms.len(),
+{
+    if forms.len()>0 {
+        let prefix=forms.drop_last();
+        lemma_nra_single_batch(prefix,s);
+        if qf_symbolic_eval(forms.last(),s) {
+            assert(forms[forms.len() as int-1]==forms.last());
+        }
+        if symbolic_qf_batch(prefix,false,s) {
+            let j=choose|j:int| 0<=j<prefix.len() && #[trigger] qf_symbolic_eval(prefix[j],s);
+            assert(forms[j]==prefix[j]);
+        }
+        if exists|j:int| 0<=j<forms.len() && #[trigger] qf_symbolic_eval(forms[j],s) {
+            let j=choose|j:int| 0<=j<forms.len() && #[trigger] qf_symbolic_eval(forms[j],s);
+            if j<prefix.len() {assert(forms[j]==prefix[j]);}
+            else {assert(forms[j]==forms.last());}
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_nra_single_points(
+    p:NraExecutableQuery,t:IndexedTrace,lo:int,hi:int,layout:Seq<Option<ExactRat>>,forms:Seq<QFPolyFormula>,s:Seq<real>,
+)
+    requires nra_single_points(p,t,lo,hi,layout,forms),symbolic_count(layout)<=s.len(),
+    ensures symbolic_qf_batch(forms,false,s)==(exists|j:int| lo<=j<hi &&
+        #[trigger] nra_symbolic_query(p,t,j,symbolic_assignment(layout,s))),
+{
+    let e=symbolic_assignment(layout,s);
+    lemma_nra_single_batch(forms,s);
+    if symbolic_qf_batch(forms,false,s) {
+        let k=choose|k:int| 0<=k<forms.len() && #[trigger] qf_symbolic_eval(forms[k],s);
+        assert(nra_single_point(p,t,lo,layout,forms,k));
+        assert(nra_single_refines(forms[k],p,t,k+lo,layout));
+        assert(nra_symbolic_query(p,t,k+lo,e));
+    }
+    if exists|j:int| lo<=j<hi && #[trigger] nra_symbolic_query(p,t,j,e) {
+        let j=choose|j:int| lo<=j<hi && #[trigger] nra_symbolic_query(p,t,j,e);
+        assert(nra_single_point(p,t,lo,layout,forms,j-lo));
+        assert(nra_single_refines(forms[j-lo],p,t,j,layout));
+        assert(qf_symbolic_eval(forms[j-lo],s));
+    }
+}
+
+fn nra_single_prepend(value:&ExactRat,layout:&[Option<ExactRat>]) -> (out:Vec<Option<ExactRat>>)
+    requires value.wf(),symbolic_layout_wf(layout@),
+    ensures out@ =~= seq![Some(*value)]+layout@,symbolic_layout_wf(out@),
+{
+    let mut out=Vec::new();
+    out.push(Some(value.clone_rat()));
+    let mut k=0;
+    while k<layout.len()
+        invariant k<=layout@.len(),out@ =~= seq![Some(*value)]+layout@.take(k as int),value.wf(),symbolic_layout_wf(layout@),
+        decreases layout@.len()-k,
+    {
+        let v=match &layout[k] {Some(x)=>Some(x.clone_rat()),None=>None};
+        out.push(v);
+        k+=1;
+        assert(out@ =~= seq![Some(*value)]+layout@.take(k as int));
+    }
+    proof {
+        assert(out@ =~= seq![Some(*value)]+layout@);
+        assert forall|j:int| 0<=j<out@.len() && (#[trigger] out@[j]).is_some()
+            implies out@[j].unwrap().wf() by {
+            if j>0 {assert(out@[j]==layout@[j-1]);}
+        }
+    }
+    out
+}
+
+spec fn nra_single_adom_point(
+    p:NraExecutableQuery,t:IndexedTrace,i:int,layout:Seq<Option<ExactRat>>,adom:Seq<ExactRat>,
+    forms:Seq<QFPolyFormula>,k:int,
+) -> bool {
+    nra_single_refines(forms[k],p,t,i,seq![Some(adom[k])]+layout)
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_nra_single_adom(
+    p:NraExecutableQuery,t:IndexedTrace,i:int,layout:Seq<Option<ExactRat>>,adom:Seq<ExactRat>,
+    forms:Seq<QFPolyFormula>,s:Seq<real>,
+)
+    requires nra_domain_covers(adom,t),forms.len()==adom.len(),symbolic_count(layout)<=s.len(),
+        forall|k:int| 0<=k<forms.len() ==> #[trigger] nra_single_adom_point(p,t,i,layout,adom,forms,k),
+    ensures symbolic_qf_batch(forms,false,s)==
+        nra_symbolic_query(NraExecutableQuery::ExAdom(Box::new(p)),t,i,symbolic_assignment(layout,s)),
+{
+    let e=symbolic_assignment(layout,s);
+    let hi=t.ts_spec().len() as int;
+    lemma_nra_single_batch(forms,s);
+    if symbolic_qf_batch(forms,false,s) {
+        let k=choose|k:int| 0<=k<forms.len() && #[trigger] qf_symbolic_eval(forms[k],s);
+        let x=adom[k];
+        let z=lra_rat_value(x.view_rat());
+        assert(nra_single_adom_point(p,t,i,layout,adom,forms,k));
+        lemma_symbolic_assignment_adom(layout,s,x);
+        assert(nra_symbolic_query(p,t,i,seq![z]+e));
+        assert(crate::compiler::lra_eval_active_domain(t,z,0,hi));
+    }
+    if nra_symbolic_query(NraExecutableQuery::ExAdom(Box::new(p)),t,i,e) {
+        let z=choose|z:real| #[trigger] crate::compiler::lra_eval_active_domain(t,z,0,hi)
+            && nra_symbolic_query(p,t,i,seq![z]+e);
+        let k=choose|k:int| 0<=k<adom.len() && #[trigger] lra_rat_value(adom[k].view_rat())==z;
+        assert(nra_single_adom_point(p,t,i,layout,adom,forms,k));
+        lemma_symbolic_assignment_adom(layout,s,adom[k]);
+        assert(qf_symbolic_eval(forms[k],s));
+    }
+}
+
+#[allow(dead_code)] // Used only by the symbolic range proofs.
+ghost struct NraSingleBand {
+    guard: NraExecutableQuery,
+    witness: NraExecutableQuery,
     anchor: usize,
+    past: bool,
+}
+
+spec fn nra_single_guard_range(b:NraSingleBand,j:int) -> (int,int) {
+    if b.past { (j+1,b.anchor as int+1) } else { (b.anchor as int,j) }
+}
+
+spec fn nra_single_guarded_branch(b:NraSingleBand,t:IndexedTrace,j:int,e:Seq<real>) -> bool {
+    let (lo,hi)=nra_single_guard_range(b,j);
+    nra_symbolic_query(b.witness,t,j,e)
+        && (forall|k:int| lo<=k<hi ==> #[trigger] nra_symbolic_query(b.guard,t,k,e))
+}
+
+spec fn nra_single_guarded_result(
+    b:NraSingleBand,t:IndexedTrace,j:int,layout:Seq<Option<ExactRat>>,out:QFPolyFormula,
+) -> bool {
+    &&& nra_qf_wf(out)
+    &&& forall|s:Seq<real>| symbolic_count(layout)<=s.len() ==> #[trigger]
+        qf_symbolic_eval(out,s)==nra_single_guarded_branch(b,t,j,symbolic_assignment(layout,s))
+}
+
+spec fn nra_single_guarded_at(
+    b:NraSingleBand,t:IndexedTrace,lo:int,layout:Seq<Option<ExactRat>>,forms:Seq<QFPolyFormula>,k:int,
+) -> bool {
+    nra_single_guarded_result(b,t,lo+k,layout,forms[k])
+}
+
+proof fn lemma_nra_single_all(forms:Seq<QFPolyFormula>,s:Seq<real>)
+    ensures symbolic_qf_batch(forms,true,s)==
+        (forall|k:int| 0<=k<forms.len() ==> #[trigger] qf_symbolic_eval(forms[k],s)),
+    decreases forms.len(),
+{
+    if forms.len()>0 {
+        let prefix=forms.drop_last();
+        lemma_nra_single_all(prefix,s);
+        if symbolic_qf_batch(forms,true,s) {
+            assert forall|k:int| 0<=k<forms.len() implies #[trigger] qf_symbolic_eval(forms[k],s) by {
+                if k<prefix.len() { assert(forms[k]==prefix[k]); }
+                else { assert(forms[k]==forms.last()); }
+            }
+        }
+        if forall|k:int| 0<=k<forms.len() ==> #[trigger] qf_symbolic_eval(forms[k],s) {
+            assert forall|k:int| 0<=k<prefix.len() implies #[trigger] qf_symbolic_eval(prefix[k],s) by {
+                assert(prefix[k]==forms[k]);
+            }
+            assert(forms[forms.len() as int-1]==forms.last());
+            assert(qf_symbolic_eval(forms.last(),s));
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_nra_single_guards(
+    b:NraSingleBand,t:IndexedTrace,j:int,layout:Seq<Option<ExactRat>>,forms:Seq<QFPolyFormula>,s:Seq<real>,
+)
+    requires nra_single_points(b.guard,t,nra_single_guard_range(b,j).0,nra_single_guard_range(b,j).1,layout,forms),
+        symbolic_count(layout)<=s.len(),
+    ensures symbolic_qf_batch(forms,true,s)==(forall|k:int|
+        nra_single_guard_range(b,j).0<=k<nra_single_guard_range(b,j).1 ==>
+            #[trigger] nra_symbolic_query(b.guard,t,k,symbolic_assignment(layout,s))),
+{
+    let (lo,hi)=nra_single_guard_range(b,j);
+    let e=symbolic_assignment(layout,s);
+    lemma_nra_single_all(forms,s);
+    if symbolic_qf_batch(forms,true,s) {
+        assert forall|k:int| lo<=k<hi implies #[trigger] nra_symbolic_query(b.guard,t,k,e) by {
+            assert(nra_single_point(b.guard,t,lo,layout,forms,k-lo));
+            assert(qf_symbolic_eval(forms[k-lo],s));
+        }
+    }
+    if forall|k:int| lo<=k<hi ==> #[trigger] nra_symbolic_query(b.guard,t,k,e) {
+        assert forall|k:int| 0<=k<forms.len() implies #[trigger] qf_symbolic_eval(forms[k],s) by {
+            assert(nra_single_point(b.guard,t,lo,layout,forms,k));
+            assert(nra_symbolic_query(b.guard,t,k+lo,e));
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_nra_single_guarded_window(
+    q:NraExecutableQuery,b:NraSingleBand,iv:Interval,t:IndexedTrace,lo:int,hi:int,e:Seq<real>,
+)
+    requires t.wf_spec(),iv.wf(),b.anchor<t.ts_spec().len(),0<=lo<=hi<=t.ts_spec().len(),
+        q==(if b.past {NraExecutableQuery::Since(iv,Box::new(b.guard),Box::new(b.witness))}
+            else {NraExecutableQuery::Until(iv,Box::new(b.guard),Box::new(b.witness))}),
+        forall|j:int| 0<=j<t.ts_spec().len() ==> (lo<=j<hi)==
+            #[trigger] crate::ast_macros::time_window_member(t.ts_spec(),iv,b.anchor as int,j,b.past),
+    ensures nra_symbolic_query(q,t,b.anchor as int,e)==
+        (exists|j:int|lo<=j<hi && #[trigger] nra_single_guarded_branch(b,t,j,e)),
+{
+    let ts=t.ts_spec();
+    let i=b.anchor as int;
+    assert forall|j:int| 0<=j<ts.len() implies
+        nra_single_time_window(iv,t,i,j,b.past)==#[trigger] crate::ast_macros::time_window_member(ts,iv,i,j,b.past) by {};
+    if nra_symbolic_query(q,t,i,e) {
+        assert(exists|j:int| #![trigger ts[j]] 0<=j<ts.len() && nra_single_time_window(iv,t,i,j,b.past)
+            && nra_symbolic_query(b.witness,t,j,e)
+            && (forall|k:int| #[trigger] crate::compiler::lra_eval_in_range(k,0,ts.len() as int) ==>
+                ((if b.past {j<k<=i} else {i<=k<j}) ==> nra_symbolic_query(b.guard,t,k,e))));
+        let j=choose|j:int| #![trigger ts[j]] 0<=j<ts.len() && nra_single_time_window(iv,t,i,j,b.past)
+            && nra_symbolic_query(b.witness,t,j,e)
+            && (forall|k:int| #[trigger] crate::compiler::lra_eval_in_range(k,0,ts.len() as int) ==>
+                ((if b.past {j<k<=i} else {i<=k<j}) ==> nra_symbolic_query(b.guard,t,k,e)));
+        assert(crate::ast_macros::time_window_member(ts,iv,i,j,b.past));
+        assert(lo<=j<hi);
+        let (start,end)=nra_single_guard_range(b,j);
+        assert forall|k:int| start<=k<end implies #[trigger] nra_symbolic_query(b.guard,t,k,e) by {
+            assert(crate::compiler::lra_eval_in_range(k,0,ts.len() as int));
+        }
+        assert(nra_single_guarded_branch(b,t,j,e));
+    }
+    if exists|j:int|lo<=j<hi && #[trigger] nra_single_guarded_branch(b,t,j,e) {
+        let j=choose|j:int|lo<=j<hi && #[trigger] nra_single_guarded_branch(b,t,j,e);
+        assert(crate::ast_macros::time_window_member(ts,iv,i,j,b.past));
+        assert(nra_single_time_window(iv,t,i,j,b.past));
+        assert forall|k:int| #[trigger] crate::compiler::lra_eval_in_range(k,0,ts.len() as int) &&
+            (if b.past {j<k<=i} else {i<=k<j}) implies nra_symbolic_query(b.guard,t,k,e) by {
+            let (start,end)=nra_single_guard_range(b,j);
+            assert(start<=k<end);
+        }
+        assert(nra_symbolic_query(q,t,i,e));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_nra_single_guarded_parts(
+    b:NraSingleBand,t:IndexedTrace,lo:int,hi:int,layout:Seq<Option<ExactRat>>,
+    forms:Seq<QFPolyFormula>,s:Seq<real>,
+)
+    requires forms.len()==hi-lo,symbolic_count(layout)<=s.len(),
+        forall|k:int| 0<=k<forms.len() ==> #[trigger] nra_single_guarded_at(b,t,lo,layout,forms,k),
+    ensures symbolic_qf_batch(forms,false,s)==
+        (exists|j:int|lo<=j<hi && #[trigger] nra_single_guarded_branch(b,t,j,symbolic_assignment(layout,s))),
+{
+    let e=symbolic_assignment(layout,s);
+    lemma_nra_single_batch(forms,s);
+    if symbolic_qf_batch(forms,false,s) {
+        let k=choose|k:int| 0<=k<forms.len() && #[trigger] qf_symbolic_eval(forms[k],s);
+        assert(nra_single_guarded_at(b,t,lo,layout,forms,k));
+        assert(nra_single_guarded_branch(b,t,k+lo,e));
+    }
+    if exists|j:int|lo<=j<hi && #[trigger] nra_single_guarded_branch(b,t,j,e) {
+        let j=choose|j:int|lo<=j<hi && #[trigger] nra_single_guarded_branch(b,t,j,e);
+        assert(nra_single_guarded_at(b,t,lo,layout,forms,j-lo));
+        assert(qf_symbolic_eval(forms[j-lo],s));
+    }
+}
+
+#[verifier::spinoff_prover]
+fn nra_single_instantiate(
+    q:&NraExecutableQuery,t:&IndexedTrace,adom:&[ExactRat],i:usize,layout:&[Option<ExactRat>],depth:usize,steps:&mut usize,
+) -> (out:Option<QFPolyFormula>)
+    requires nra_query_wf_spec(*q),t.wf_spec(),nra_domain_covers(adom@,*t),i<t.ts_spec().len(),symbolic_layout_wf(layout@),
+    ensures out.is_some() ==> nra_single_refines(out.unwrap(),*q,*t,i as int,layout@),
+    decreases depth,
+{
+    if depth==0 || *steps==0 {return None;}
+    *steps-=1;
+    match q {
+        NraExecutableQuery::PureQF(QFPolyFormula::Atom(a))=>{
+            let b=instantiate_symbolic_atom(a,layout)?;
+            proof {lemma_nra_single_atom(*a,b,*t,i as int,layout@);}
+            Some(QFPolyFormula::Atom(b))
+        },
+        NraExecutableQuery::Rel{rel,args}=>{
+            let (f,_)=instantiate_symbolic_relation(t,i,rel.as_str(),args.as_slice(),layout).ok()?;
+            proof {
+                assert forall|s:Seq<real>| symbolic_count(layout@)<=s.len() implies #[trigger]
+                    qf_symbolic_eval(f,s)==nra_symbolic_query(*q,*t,i as int,symbolic_assignment(layout@,s)) by {
+                    lemma_nra_single_rel(*args,*rel,*t,i as int,layout@,s);
+                }
+            }
+            Some(f)
+        },
+        NraExecutableQuery::Tp(v)=>{
+            let (f,_)=instantiate_symbolic_tp(t,i,*v,layout).ok()?;
+            proof {
+                assert forall|s:Seq<real>| symbolic_count(layout@)<=s.len() implies #[trigger]
+                    qf_symbolic_eval(f,s)==nra_symbolic_query(*q,*t,i as int,symbolic_assignment(layout@,s)) by {
+                    assert(symbolic_assignment(layout@,s).len()==layout@.len());
+                }
+            }
+            Some(f)
+        },
+        NraExecutableQuery::Neg(p)=>{
+            let f=nra_single_instantiate(p,t,adom,i,layout,depth-1,steps)?;
+            let out=QFPolyFormula::Neg(Box::new(f));
+            proof {
+                assert forall|s:Seq<real>| symbolic_count(layout@)<=s.len() implies #[trigger]
+                    qf_symbolic_eval(out,s)==nra_symbolic_query(*q,*t,i as int,symbolic_assignment(layout@,s)) by {
+                    assert(qf_symbolic_eval(f,s)==nra_symbolic_query(**p,*t,i as int,symbolic_assignment(layout@,s)));
+                }
+            }
+            Some(out)
+        },
+        NraExecutableQuery::Conj(p,r)|NraExecutableQuery::Disj(p,r)=>{
+            let left=nra_single_instantiate(p,t,adom,i,layout,depth-1,steps)?;
+            let right=nra_single_instantiate(r,t,adom,i,layout,depth-1,steps)?;
+            let and=matches!(q,NraExecutableQuery::Conj(..));
+            let out=if and {QFPolyFormula::Conj(Box::new(left),Box::new(right))}
+                else {QFPolyFormula::Disj(Box::new(left),Box::new(right))};
+            proof {
+                assert forall|s:Seq<real>| symbolic_count(layout@)<=s.len() implies #[trigger]
+                    qf_symbolic_eval(out,s)==nra_symbolic_query(*q,*t,i as int,symbolic_assignment(layout@,s)) by {
+                    let e=symbolic_assignment(layout@,s);
+                    assert(qf_symbolic_eval(left,s)==nra_symbolic_query(**p,*t,i as int,e));
+                    assert(qf_symbolic_eval(right,s)==nra_symbolic_query(**r,*t,i as int,e));
+                }
+            }
+            Some(out)
+        },
+        NraExecutableQuery::ExAdom(p)=>{
+            if adom.len()>32 {return None;}
+            let mut k=0;
+            let mut parts=Vec::new();
+            while k<adom.len()
+                invariant
+                    depth>0,t.wf_spec(),i<t.ts_spec().len(),nra_query_wf_spec(**p),symbolic_layout_wf(layout@),
+                    nra_domain_covers(adom@,*t),k<=adom@.len(),parts@.len()==k,symbolic_qf_batch_wf(parts@),
+                    forall|j:int| 0<=j<parts@.len() ==>
+                        #[trigger] nra_single_adom_point(**p,*t,i as int,layout@,adom@,parts@,j),
+                decreases adom.len()-k,
+            {
+                let raised=nra_single_prepend(&adom[k],layout);
+                let f=nra_single_instantiate(p,t,adom,i,&raised,depth-1,steps)?;
+                let ghost old=parts@;
+                parts.push(f);
+                proof {
+                    assert forall|j:int| 0<=j<parts@.len() implies
+                        #[trigger] nra_single_adom_point(**p,*t,i as int,layout@,adom@,parts@,j) by {
+                        if j<old.len() {
+                            assert(parts@[j]==old[j]);
+                            assert(nra_single_adom_point(**p,*t,i as int,layout@,adom@,old,j));
+                        }
+                    }
+                    assert forall|j:int| 0<=j<parts@.len() implies #[trigger] nra_qf_wf(parts@[j]) by {
+                        if j<old.len() {assert(parts@[j]==old[j]);}
+                    }
+                }
+                k+=1;
+            }
+            let ghost terms=parts@;
+            let out=assemble_symbolic_qf(parts,false);
+            proof {
+                assert forall|s:Seq<real>| symbolic_count(layout@)<=s.len() implies #[trigger]
+                    qf_symbolic_eval(out,s)==nra_symbolic_query(*q,*t,i as int,symbolic_assignment(layout@,s)) by {
+                    lemma_nra_single_adom(**p,*t,i as int,layout@,adom@,terms,s);
+                }
+            }
+            Some(out)
+        },
+        NraExecutableQuery::Prev(iv,p)|NraExecutableQuery::Next(iv,p)=>{
+            let past=matches!(q,NraExecutableQuery::Prev(..));
+            let x=nra_single_adjacent(t,i,iv,past);
+            let f=match x {
+                Some(j)=>nra_single_instantiate(p,t,adom,j,layout,depth-1,steps)?,
+                None=>symbolic_constant_formula(false),
+            };
+            proof {
+                assert forall|s:Seq<real>| symbolic_count(layout@)<=s.len() implies #[trigger]
+                    qf_symbolic_eval(f,s)==nra_symbolic_query(*q,*t,i as int,symbolic_assignment(layout@,s)) by {
+                    let e=symbolic_assignment(layout@,s);
+                    let j=if past {i as int-1} else {i as int+1};
+                    if 0<=j<t.ts_spec().len() {
+                        assert((x==Some(j as usize))==nra_single_time_window(*iv,*t,i as int,j,past));
+                    }
+                    if x.is_some() {
+                        assert(x.unwrap() as int==j);
+                        assert(qf_symbolic_eval(f,s)==nra_symbolic_query(**p,*t,j,e));
+                    }
+                }
+            }
+            Some(f)
+        },
+        NraExecutableQuery::Once(iv,p)|NraExecutableQuery::Eventually(iv,p)=>{
+            let past=matches!(q,NraExecutableQuery::Once(..));
+            let ts=t.ts();
+            let range=if past {verified_past_window_range(ts,iv,i)}
+                else {verified_future_window_range(ts,iv,i)};
+            if range.end-range.start>32 {return None;}
+            let mut k=range.start;
+            let mut parts=Vec::new();
+            while k<range.end
+                invariant
+                    depth>0,t.wf_spec(),i<t.ts_spec().len(),iv.wf(),nra_query_wf_spec(**p),symbolic_layout_wf(layout@),
+                    range.start<=k<=range.end<=t.ts_spec().len(),nra_domain_covers(adom@,*t),
+                    nra_single_points(**p,*t,range.start as int,k as int,layout@,parts@),
+                    symbolic_qf_batch_wf(parts@),
+                decreases range.end-k,
+            {
+                let piece=nra_single_instantiate(p,t,adom,k,layout,depth-1,steps)?;
+                let ghost old=parts@;
+                parts.push(piece);
+                proof {
+                    assert forall|j:int| 0<=j<parts@.len() implies
+                        #[trigger] nra_single_point(**p,*t,range.start as int,layout@,parts@,j) by {
+                        if j<old.len() {
+                            assert(parts@[j]==old[j]);
+                            assert(nra_single_point(**p,*t,range.start as int,layout@,old,j));
+                        } else { assert(parts@[j]==piece); }
+                    }
+                    assert forall|j:int| 0<=j<parts@.len() implies #[trigger] nra_qf_wf(parts@[j]) by {
+                        if j<old.len() { assert(parts@[j]==old[j]); }
+                    }
+                }
+                k+=1;
+            }
+            let ghost terms=parts@;
+            let out=assemble_symbolic_qf(parts,false);
+            proof {
+                assert forall|s:Seq<real>| symbolic_count(layout@)<=s.len() implies #[trigger]
+                    qf_symbolic_eval(out,s)==nra_symbolic_query(*q,*t,i as int,symbolic_assignment(layout@,s)) by {
+                    let e=symbolic_assignment(layout@,s);
+                    lemma_nra_single_points(**p,*t,range.start as int,range.end as int,layout@,terms,s);
+                    lemma_nra_single_window(*q,**p,*iv,*t,i as int,range.start as int,range.end as int,past,e);
+                }
+            }
+            Some(out)
+        },
+        NraExecutableQuery::Since(iv,p,r)|NraExecutableQuery::Until(iv,p,r)=>{
+            let past=matches!(q,NraExecutableQuery::Since(..));
+            let ghost b=NraSingleBand{guard:**p,witness:**r,anchor:i,past};
+            let ts=t.ts();
+            let range=if past {verified_past_window_range(ts,iv,i)}
+                else {verified_future_window_range(ts,iv,i)};
+            if range.end-range.start>32 {return None;}
+            let mut j=range.start;
+            let mut clauses=Vec::new();
+            while j<range.end
+                invariant
+                    depth>0,t.wf_spec(),i<t.ts_spec().len(),nra_domain_covers(adom@,*t),
+                    b==(NraSingleBand{guard:**p,witness:**r,anchor:i,past}),
+                    symbolic_layout_wf(layout@),nra_query_wf_spec(**p),nra_query_wf_spec(**r),
+                    range.start<=j<=range.end<=t.ts_spec().len(),
+                    past ==> range.end<=i+1,
+                    !past ==> i<=range.start,
+                    clauses@.len()==j-range.start,symbolic_qf_batch_wf(clauses@),
+                    forall|k:int| 0<=k<clauses@.len() ==>
+                        #[trigger] nra_single_guarded_at(b,*t,range.start as int,layout@,clauses@,k),
+                decreases range.end-j,
+            {
+                let w=nra_single_instantiate(r,t,adom,j,layout,depth-1,steps)?;
+                let (lo,hi)=if past {(j+1,i+1)} else {(i,j)};
+                if hi-lo>*steps {return None;}
+                assert((lo as int,hi as int)==nra_single_guard_range(b,j as int));
+                let mut k=lo;
+                let mut guards=Vec::new();
+                while k<hi
+                    invariant
+                        depth>0,t.wf_spec(),nra_domain_covers(adom@,*t),symbolic_layout_wf(layout@),
+                        nra_query_wf_spec(**p),lo<=k<=hi<=t.ts_spec().len(),
+                        nra_single_points(**p,*t,lo as int,k as int,layout@,guards@),
+                        symbolic_qf_batch_wf(guards@),
+                    decreases hi-k,
+                {
+                    let g=nra_single_instantiate(p,t,adom,k,layout,depth-1,steps)?;
+                    let ghost old=guards@;
+                    guards.push(g);
+                    proof {
+                        assert forall|l:int| 0<=l<guards@.len() implies
+                            #[trigger] nra_single_point(**p,*t,lo as int,layout@,guards@,l) by {
+                            if l<old.len() {
+                                assert(guards@[l]==old[l]);
+                                assert(nra_single_point(**p,*t,lo as int,layout@,old,l));
+                            }
+                        }
+                        assert forall|l:int| 0<=l<guards@.len() implies #[trigger] nra_qf_wf(guards@[l]) by {
+                            if l<old.len() {assert(guards@[l]==old[l]);}
+                        }
+                    }
+                    k+=1;
+                }
+                let ghost parts=guards@;
+                let g=assemble_symbolic_qf(guards,true);
+                let f=symbolic_boolean_pair(w,g,true);
+                proof {
+                    assert forall|s:Seq<real>| symbolic_count(layout@)<=s.len() implies #[trigger]
+                        qf_symbolic_eval(f,s)==nra_single_guarded_branch(b,*t,j as int,symbolic_assignment(layout@,s)) by {
+                        lemma_nra_single_guards(b,*t,j as int,layout@,parts,s);
+                        assert(qf_symbolic_eval(w,s)==nra_symbolic_query(**r,*t,j as int,symbolic_assignment(layout@,s)));
+                    }
+                }
+                let ghost old=clauses@;
+                clauses.push(f);
+                proof {
+                    assert forall|k:int| 0<=k<clauses@.len() implies
+                        #[trigger] nra_single_guarded_at(b,*t,range.start as int,layout@,clauses@,k) by {
+                        if k<old.len() {
+                            assert(clauses@[k]==old[k]);
+                            assert(nra_single_guarded_at(b,*t,range.start as int,layout@,old,k));
+                        }
+                    }
+                    assert forall|k:int| 0<=k<clauses@.len() implies #[trigger] nra_qf_wf(clauses@[k]) by {
+                        if k<old.len() {assert(clauses@[k]==old[k]);}
+                    }
+                }
+                j+=1;
+            }
+            let ghost terms=clauses@;
+            let out=assemble_symbolic_qf(clauses,false);
+            proof {
+                assert forall|s:Seq<real>| symbolic_count(layout@)<=s.len() implies #[trigger]
+                    qf_symbolic_eval(out,s)==nra_symbolic_query(*q,*t,i as int,symbolic_assignment(layout@,s)) by {
+                    let e=symbolic_assignment(layout@,s);
+                    lemma_nra_single_guarded_parts(b,*t,range.start as int,range.end as int,layout@,terms,s);
+                    lemma_nra_single_guarded_window(*q,b,*iv,*t,range.start as int,range.end as int,e);
+                }
+            }
+            Some(out)
+        },
+        _=>None,
+    }
+}
+
+#[verifier::spinoff_prover]
+fn nra_single_difference(a:&ArithAtom) -> (out:Poly)
+    requires nra_qf_wf(QFPolyFormula::Atom(*a)),
+    ensures arith_difference_model(*a,out),
+{
+    let l=clone_poly(&a.lhs);
+    let r=clone_poly(&a.rhs);
+    let out=checked_fold_polynomials(PolyCloneOp::Sub,l,r);
+    proof {
+        use crate::compiler::lra_real_poly_eval;
+        assert forall|s:Seq<real>| qf_symbols_cover(QFPolyFormula::Atom(*a),s) implies
+            #[trigger] lra_real_poly_eval(lra_poly_view(out),s)==Some(
+                lra_real_poly_eval(lra_poly_view(a.lhs),s).unwrap()-lra_real_poly_eval(lra_poly_view(a.rhs),s).unwrap()) by {
+            assert(folded_polynomial_source(a.lhs,a.rhs,PolyCloneOp::Sub,s).is_some());
+        }
+    }
+    out
+}
+
+fn nra_single_layout(env:&[ExactRat]) -> (out:Vec<Option<ExactRat>>)
+    requires env_rat_wf(env@),
+    ensures
+        symbolic_layout_wf(out@),symbolic_count(out@)==1,
+        forall|z:real| #![trigger Seq::<real>::empty().push(z)]
+            symbolic_assignment(out@,Seq::empty().push(z)) =~= Seq::empty().push(z)+core_lra_real_env(env@),
+{
+    let mut out:Vec<Option<ExactRat>>=Vec::new();
+    out.push(None);
+    proof {
+        assert(out@ =~= seq![None::<ExactRat>]);
+        assert(out@.drop_last().len()==0);
+        assert(out@.last().is_none());
+        reveal_with_fuel(symbolic_count,2);
+        assert(symbolic_count(out@)==1);
+    }
+    let mut k=0;
+    while k<env.len()
+        invariant k<=env@.len(),env_rat_wf(env@),symbolic_layout_wf(out@),
+            out@.len()==k+1,out@[0].is_none(),symbolic_count(out@)==1,
+            forall|j:int| 1<=j<out@.len() ==> #[trigger] out@[j]==Some(env@[j-1]),
+        decreases env@.len()-k,
+    {
+        let x=env[k].clone_rat();
+        let ghost prior=out@;
+        out.push(Some(x));
+        proof {
+            assert(out@.drop_last() =~= prior);
+            assert forall|j:int| 1<=j<out@.len() implies #[trigger] out@[j]==Some(env@[j-1]) by {
+                if j<prior.len() {assert(out@[j]==prior[j]);}
+            }
+        }
+        k+=1;
+    }
+    proof {
+        assert forall|z:real| #![trigger Seq::<real>::empty().push(z)]
+            symbolic_assignment(out@,Seq::empty().push(z)) =~= Seq::empty().push(z)+core_lra_real_env(env@) by {
+            let one=Seq::<real>::empty().push(z);
+            let e=one+core_lra_real_env(env@);
+            assert forall|j:int| 0<=j<out@.len() implies #[trigger] symbolic_assignment(out@,one)[j]==e[j] by {
+                if j==0 { assert(out@.take(j).len()==0); }
+                else { assert(out@[j]==Some(env@[j-1])); }
+            }
+        }
+    }
+    out
+}
+
+spec fn nra_single_arithmetic_body(q:NraExecutableQuery) -> bool
+    decreases q,
+{
+    match q {
+        NraExecutableQuery::PureQF(_)=>true,
+        NraExecutableQuery::Neg(p)=>nra_single_arithmetic_body(*p),
+        NraExecutableQuery::Conj(p,r)|NraExecutableQuery::Disj(p,r)=>
+            nra_single_arithmetic_body(*p) && nra_single_arithmetic_body(*r),
+        _=>false,
+    }
+}
+
+// A trace-dependent operator prevents the old trace-independent cache from
+// projecting this binder. Only bypass the cache in that case.
+fn nra_single_has_structure(q:&NraExecutableQuery,depth:usize) -> (out:bool)
+    ensures out ==> !nra_single_arithmetic_body(*q),
+    decreases depth,
+{
+    if depth==0 {return false;}
+    match q {
+        NraExecutableQuery::PureQF(_)=>false,
+        NraExecutableQuery::Neg(p)=>nra_single_has_structure(p,depth-1),
+        NraExecutableQuery::Conj(p,r)|NraExecutableQuery::Disj(p,r)=>
+            nra_single_has_structure(p,depth-1) || nra_single_has_structure(r,depth-1),
+        _=>true,
+    }
+}
+
+#[verifier::spinoff_prover]
+fn nra_single_try_root(
+    q:&NraExecutableQuery,t:&IndexedTrace,adom:&[ExactRat],i:usize,env:&[ExactRat],
+) -> (out:Option<bool>)
+    requires nra_query_wf_spec(*q),t.wf_spec(),nra_domain_covers(adom@,*t),i<t.ts_spec().len(),env_rat_wf(env@),
+    ensures out.is_some() ==> out.unwrap()==nra_full_eval(*q,*t,i as int,env@),
+{
+    let NraExecutableQuery::ExR(p)=q else {return None;};
+    if !nra_single_has_structure(p,12) {return None;}
+    if !nra_query_validate(p)? { return None; }
+    let layout=nra_single_layout(env);
+    let mut steps=128;
+    let f=nra_single_instantiate(p,t,adom,i,&layout,12,&mut steps)?;
+    if f.min_env_len_at_u128(0)>1 {return None;}
+    proof {
+        assert forall|a:&ArithAtom| nra_qf_wf(QFPolyFormula::Atom(*a)) implies
+            #[trigger] call_requires(nra_single_difference,(a,)) by {};
+        assert forall|a:&ArithAtom,p:Poly| nra_qf_wf(QFPolyFormula::Atom(*a)) &&
+            #[trigger] call_ensures(nra_single_difference,(a,),p) implies arith_difference_model(*a,p) by {};
+        assert(nra_diff_is_valid(&nra_single_difference));
+    }
+    let answer=checked_decide_qf_onevar(&f,nra_single_difference).ok()??;
+    proof {
+        assert forall|z:real| #![trigger Seq::<real>::empty().push(z)] qf_symbolic_eval(f,Seq::empty().push(z)) ==
+            nra_symbolic_query(**p,*t,i as int,Seq::empty().push(z)+core_lra_real_env(env@)) by {
+            let s=Seq::empty().push(z);
+            assert(symbolic_assignment(layout@,s) =~= s+core_lra_real_env(env@));
+        }
+    }
+    Some(answer)
+}
+
+} // verus!
+verus! {
+
+#[verifier::external_body]
+pub(crate) fn eval_nra_real_projection(
+    plan: &NraCTRAPlan,
+    window: &IndexedTrace,
+    adom: &[ExactRat],
+    local: usize,
     env: &[ExactRat],
-) -> Result<bool, NraEvalError> {
-    let (window, local_idx, adom) = prepare_nra_run(plan, trace, anchor, env)?;
+    Ghost(source): Ghost<IndexedTrace>,
+    Ghost(source_anchor): Ghost<usize>,
+) -> (out: Result<bool, NraEvalError>)
+    requires
+        plan.wf(), window.wf_spec(), local < window.ts_spec().len(),
+        source.wf_spec(), source_anchor < source.ts_spec().len(),
+        eval_nra_spec(nra_query_formula_spec(plan.body_spec()), *window, local, env@)
+            == eval_nra_plan_spec(*plan, source, source_anchor, env@),
+        env_rat_wf(env@), env@.len() >= nra_query_min_env_spec(plan.body_spec()),
+        env_rat_wf(adom@),
+        forall|k:int| 0<=k<adom@.len() ==>
+            crate::trace::trace_active_domain_contains(*window,(#[trigger] adom@[k]).view_rat()),
+        forall|r:(int,int)| crate::num::rat_wf(r) && #[trigger] crate::trace::trace_active_domain_contains(*window,r) ==>
+            exists|k:int| 0<=k<adom@.len() && crate::num::rat_eq((#[trigger] adom@[k]).view_rat(),r),
+        !nra_no_real_projection(plan.body_spec()),
+    ensures out == Ok(eval_nra_spec(nra_query_formula_spec(plan.body_spec()), *window, local, env@)),
+{
     let env_owned = env.to_vec();
     let body = plan.projected.get_or_init(|| project_query_once(&plan.body));
-    eval_bool_nra_query(
-        body.as_deref().unwrap_or(&plan.body), &window, &adom, local_idx, env_owned,
-    )
+    eval_bool_nra_query(body.as_deref().unwrap_or(&plan.body), window, adom, local, env_owned)
 }
+
+} // verus!
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::trace::Snapshot;
+
+    #[test]
+    fn verified_single_variable_relational_past_window() {
+        let q = CoreFormula::ExR(Box::new(CoreFormula::Once(
+            Interval::closed(ExactRat::zero(), ExactRat::one()),
+            Box::new(CoreFormula::Conj(
+                Box::new(CoreFormula::Rel { rel: "P".to_string(), args: vec![0] }),
+                Box::new(CoreFormula::Atom(ArithAtom::new(
+                    CmpOp::Eq, Poly::var(0).mul(Poly::var(0)), Poly::var(1),
+                ))),
+            )),
+        )));
+        let mut old = Snapshot::new();
+        old.insert("P", vec![vec![ExactRat::from_i64(3)]]);
+        let current = Snapshot::new();
+        let trace = IndexedTrace::try_new(
+            vec![ExactRat::zero(), ExactRat::one()], vec![old, current], 0,
+        ).unwrap();
+        let plan = compile_nra(&q).unwrap();
+        let domain = trace.active_domain_values();
+        for (x, expected) in [(9, true), (8, false)] {
+            let outer = [ExactRat::from_i64(x)];
+            assert_eq!(nra_single_try_root(plan.body(), &trace, &domain, 1, &outer), Some(expected));
+            assert_eq!(eval_nra_plan(&plan, &trace, 1, &outer), Ok(expected));
+        }
+        assert!(plan.projected.get().is_none());
+    }
+
+    #[test]
+    fn verified_single_variable_adjacent_timepoint() {
+        let q = CoreFormula::ExR(Box::new(CoreFormula::Next(
+            Interval::closed(ExactRat::one(), ExactRat::one()),
+            Box::new(CoreFormula::Conj(
+                Box::new(CoreFormula::Tp(0)),
+                Box::new(CoreFormula::Atom(ArithAtom::new(CmpOp::Eq, Poly::var(0), Poly::var(1)))),
+            )),
+        )));
+        let trace = IndexedTrace::try_new(
+            vec![ExactRat::zero(), ExactRat::one()],
+            vec![Snapshot::new(), Snapshot::new()],
+            5,
+        ).unwrap();
+        let plan = compile_nra(&q).unwrap();
+        let env = [ExactRat::from_i64(6)];
+        for (anchor, expected) in [(0, true), (1, false)] {
+            assert_eq!(nra_single_try_root(plan.body(), &trace, &[], anchor, &env), Some(expected));
+            assert_eq!(eval_nra_plan(&plan, &trace, anchor, &env), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn verified_single_variable_guarded_windows_at_equal_timestamps() {
+        let relation = |name| Box::new(CoreFormula::Rel { rel: String::from(name), args: vec![0] });
+        let point = |n| {
+            let time = ExactRat::from_i64(n);
+            Interval::closed(time.clone(), time)
+        };
+        let build = |past, duration| {
+            let interval = point(duration);
+            let formula = if past {
+                CoreFormula::Since(interval, relation("G"), relation("W"))
+            } else {
+                CoreFormula::Until(interval, relation("G"), relation("W"))
+            };
+            compile_nra(&CoreFormula::ExR(Box::new(formula))).unwrap()
+        };
+        for (past, times, anchor, witness) in [
+            (true, [0, 0, 1], 2, 0),
+            (false, [0, 1, 1], 0, 2),
+        ] {
+            let plan = build(past, 1);
+            let zero_plan = build(past, 0);
+            let point_anchor = 1;
+            for guarded in [true, false] {
+                let mut snapshots = Vec::new();
+                for k in 0..3 {
+                    let mut snapshot = Snapshot::new();
+                    if k == witness {
+                        snapshot.insert("W", vec![vec![ExactRat::from_i64(3)]]);
+                    } else if k != point_anchor || guarded {
+                        snapshot.insert("G", vec![vec![ExactRat::from_i64(3)]]);
+                    }
+                    snapshots.push(snapshot);
+                }
+                let trace = IndexedTrace::try_new(
+                    times.into_iter().map(ExactRat::from_i64).collect(),
+                    snapshots,
+                    0,
+                ).unwrap();
+                let domain = trace.active_domain_values();
+                for (plan, at) in [(&plan, anchor), (&zero_plan, point_anchor)] {
+                    assert_eq!(nra_single_try_root(plan.body(), &trace, &domain, at, &[]), Some(guarded));
+                    assert_eq!(eval_nra_plan(plan, &trace, at, &[]), Ok(guarded));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verified_single_variable_active_domain_scope() {
+        let q = CoreFormula::ExR(Box::new(CoreFormula::ExAdom(Box::new(CoreFormula::Conj(
+            Box::new(CoreFormula::Rel { rel: "P".to_string(), args: vec![0] }),
+            Box::new(CoreFormula::Atom(ArithAtom::new(
+                CmpOp::Eq, Poly::var(1).mul(Poly::var(1)), Poly::var(0),
+            ))),
+        )))));
+        let plan = compile_nra(&q).unwrap();
+        for (value, expected) in [(Some(2), true), (Some(-1), false), (None, false)] {
+            let mut snapshot = Snapshot::new();
+            if let Some(value) = value {
+                snapshot.insert("P",vec![vec![ExactRat::from_i64(value)]]);
+            }
+            let trace = IndexedTrace::try_new(vec![ExactRat::zero()], vec![snapshot], 0).unwrap();
+            let domain = trace.active_domain_values();
+            assert_eq!(nra_single_try_root(plan.body(), &trace, &domain, 0, &[]), Some(expected));
+            assert_eq!(eval_nra_plan(&plan, &trace, 0, &[]), Ok(expected));
+        }
+    }
 
     #[test]
     fn internal_nra_plan_cache_preserves_identity_and_validation() {

@@ -7538,7 +7538,8 @@ fn lra_inst_assemble<E:Fn(QFLinearFormula)->QFLinearFormula>(
 
 
 struct LraInstFrame<'a> {
-    task: LraInstTask<'a>,
+    #[allow(dead_code)] // Only read by frame invariants.
+    task: Ghost<LraInstTask<'a>>,
     recipe: LraInstExpansion<'a>,
     children: Vec<QFLinearFormula>,
     next: usize,
@@ -7546,8 +7547,8 @@ struct LraInstFrame<'a> {
 }
 
 spec fn lra_inst_frame_ok(f:LraInstFrame,t:IndexedTrace) -> bool {
-    lra_inst_task_wf(f.task,t)
-        && lra_inst_recipe_valid(f.recipe,f.task,t)
+    lra_inst_task_wf(f.task@,t)
+        && lra_inst_recipe_valid(f.recipe,f.task@,t)
         && lra_inst_values_refine(f.recipe,f.children@,t)
         && f.count==lra_inst_recipe_count(f.recipe)
         && f.children@.len()<=f.next<=f.count
@@ -7557,7 +7558,7 @@ spec fn lra_inst_frame_ok(f:LraInstFrame,t:IndexedTrace) -> bool {
 spec fn lra_inst_stack_link_at(stack:Seq<LraInstFrame>,j:int) -> bool {
     let f=stack[j];
     let child=stack[j+1];
-    f.next==f.children@.len()+1 && child.task==lra_inst_recipe_child(f.recipe,f.children@.len())
+    f.next==f.children@.len()+1 && child.task@==lra_inst_recipe_child(f.recipe,f.children@.len())
 }
 
 proof fn lemma_lra_inst_stack_link_at(stack:Seq<LraInstFrame>,root:LraInstTask,completed:Option<QFLinearFormula>,t:IndexedTrace,j:int)
@@ -7568,7 +7569,7 @@ proof fn lemma_lra_inst_stack_link_at(stack:Seq<LraInstFrame>,root:LraInstTask,c
 
 spec fn lra_inst_stack_ok(stack:Seq<LraInstFrame>,root:LraInstTask,completed:Option<QFLinearFormula>,t:IndexedTrace) -> bool {
     &&& stack.len()>0
-    &&& stack[0].task==root
+    &&& stack[0].task@==root
     &&& (forall|i:int| 0<=i<stack.len() ==> #[trigger] lra_inst_frame_ok(stack[i],t))
     &&& (forall|i:int| 0<=i<stack.len()-1 ==> #[trigger] lra_inst_stack_link_at(stack,i))
     &&& (match completed {
@@ -7597,7 +7598,7 @@ proof fn lemma_lra_inst_weight_monotone(a:nat,b:nat,n:nat)
 }
 
 spec fn lra_inst_frame_cost(f:LraInstFrame,n:nat) -> nat {
-    1+((f.count-f.next) as nat)*(1+lra_inst_weight((lra_inst_task_rank(f.task)-1) as nat,n))
+    1+((f.count-f.next) as nat)*(1+lra_inst_weight((lra_inst_task_rank(f.task@)-1) as nat,n))
 }
 
 spec fn lra_inst_stack_cost(stack:Seq<LraInstFrame>,n:nat) -> nat
@@ -7615,12 +7616,12 @@ proof fn lemma_lra_inst_stack_push(stack:Seq<LraInstFrame>,f:LraInstFrame,n:nat)
 
 fn lra_inst_frame<'a>(task:LraInstTask<'a>,t:&IndexedTrace) -> (frame:LraInstFrame<'a>)
     requires t.wf_spec(),lra_inst_task_wf(task,*t),
-    ensures lra_inst_frame_ok(frame,*t),frame.task==task,frame.next==0,frame.children@.len()==0,
+    ensures lra_inst_frame_ok(frame,*t),frame.task@==task,frame.next==0,frame.children@.len()==0,
         lra_inst_frame_cost(frame,t.ts_spec().len())<=lra_inst_weight(lra_inst_task_rank(task),t.ts_spec().len()),
 {
     let recipe=lra_inst_expand(task,t);
     let count=lra_inst_count(recipe);
-    let f=LraInstFrame{task,recipe,count,children:Vec::new(),next:0};
+    let f=LraInstFrame{task:Ghost(task),recipe,count,children:Vec::new(),next:0};
     proof {
         let rank=lra_inst_task_rank(task);
         assert(rank>0);
@@ -7668,7 +7669,7 @@ fn instantiate_lra_checked<E:Fn(QFLinearFormula)->QFLinearFormula>(
             completed=None;
         }
         proof {
-            assert(frame.recipe==before.recipe && frame.task==before.task && frame.count==before.count && frame.next==before.next);
+            assert(frame.recipe==before.recipe && frame.task@==before.task@ && frame.count==before.count && frame.next==before.next);
             assert forall|k:int| 0<=k<frame.children@.len() implies
                 #[trigger] lra_inst_value_at(frame.recipe,frame.children@,*t,k) by {
                 if k<before.children@.len() {
@@ -7690,15 +7691,15 @@ fn instantiate_lra_checked<E:Fn(QFLinearFormula)->QFLinearFormula>(
             let kid=lra_inst_child(frame.recipe,at);
             proof {
                 assert(lra_inst_task_wf(kid,*t));
-                assert(lra_inst_task_rank(kid)<lra_inst_task_rank(frame.task));
+                assert(lra_inst_task_rank(kid)<lra_inst_task_rank(frame.task@));
             }
             let child=lra_inst_frame(kid,t);
             let ghost parent=frame;
             frame.next+=1;
             proof {
                 assert(lra_inst_frame_ok(frame,*t));
-                lemma_lra_inst_weight_monotone(lra_inst_task_rank(kid),(lra_inst_task_rank(frame.task)-1) as nat,n);
-                let w=lra_inst_weight((lra_inst_task_rank(frame.task)-1) as nat,n);
+                lemma_lra_inst_weight_monotone(lra_inst_task_rank(kid),(lra_inst_task_rank(frame.task@)-1) as nat,n);
+                let w=lra_inst_weight((lra_inst_task_rank(frame.task@)-1) as nat,n);
                 assert(lra_inst_frame_cost(frame,n)+lra_inst_frame_cost(child,n)<lra_inst_frame_cost(parent,n)) by (nonlinear_arith)
                     requires lra_inst_frame_cost(child,n)<=w, parent.next<parent.count,
                         lra_inst_frame_cost(frame,n)==1+((parent.count-parent.next-1) as nat)*(1+w),
@@ -7721,17 +7722,17 @@ fn instantiate_lra_checked<E:Fn(QFLinearFormula)->QFLinearFormula>(
                     }
                     else if j+1==rest.len(){
                         lemma_lra_inst_stack_link_at(prior,task,prev_completed,*t,j);
-                        assert(waiting.task==before.task); assert(stack@[j]==prior[j]); assert(stack@[j+1]==waiting);
+                        assert(waiting.task@==before.task@); assert(stack@[j]==prior[j]); assert(stack@[j+1]==waiting);
                     }
                     else { assert(stack@[j]==waiting); assert(stack@[j+1]==child); }
                 }
-                assert(stack@[0].task==task);
+                assert(stack@[0].task@==task);
                 assert(lra_inst_stack_ok(stack@,task,completed,*t));
             }
         } else {
-            let out=lra_inst_assemble(frame.recipe,Ghost(before.task),t,frame.children,eliminate);
+            let out=lra_inst_assemble(frame.recipe,Ghost(before.task@),t,frame.children,eliminate);
             if stack.len()==0 {
-                assert(before.task==task);
+                assert(before.task@==task);
                 assert(lra_inst_result(task,out,*t));
                 proof {
                     assert(lra_qf_wf(out));

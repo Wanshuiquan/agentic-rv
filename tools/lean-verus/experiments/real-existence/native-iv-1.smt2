@@ -1,0 +1,8 @@
+(set-option :timeout 5000)
+(declare-const c0 Real)
+(declare-const c1 Real)
+(assert (< c0 0.0))
+(assert (> (+ c0 c1) 0.0))
+(assert (not (exists ((x Real)) (and (< 0.0 x) (< x 1.0) (= (+ c0 (* x c1)) 0.0)))))
+(check-sat)
+(get-info :reason-unknown)

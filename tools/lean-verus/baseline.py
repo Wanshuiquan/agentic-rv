@@ -149,8 +149,6 @@ EXTERNAL_C3886FD = EXTERNAL_8D7D766 - _ORIGINAL_PRIVATE - {
 # each contract read-only. Shrinking this set does not require updating the
 # historical baselines. Moving a body out of Verus fails the migration gate.
 TRUSTED_EXEC = frozenset({
-    "lia_compiler::lia_query_is_wf",
-    "lia_compiler::try_eval_lia_plan",
-    "nra_compiler::eval_nra_plan",
-    "nra_rqc::nra_decide_1",
+    "nra_compiler::eval_nra_real_projection",
+    "nra_rqc::decide_sturm_residual",
 })

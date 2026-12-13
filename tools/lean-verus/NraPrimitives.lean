@@ -252,6 +252,21 @@ private def emitDecision : MetaM Unit := do
       "    ensures",
       "        bool_nra_wf_spec(*phi) ==> res == Ok(nra_decide_1_spec(*phi)),"])
 
+  -- The residual algorithm receives only validated rational inputs.
+  -- Reuse the exact real existential checked above, including irrational roots.
+  LeanVerus.emit "nra_rqc" "" "decide_sturm_residual" "exec" src.toString
+    (String.intercalate "\n" [
+      "pub(crate) fn decide_sturm_residual(phi: &BoolNRA) -> (res: Result<bool, NraEvalError>)",
+      "    requires",
+      "        bool_nra_wf_spec(*phi),",
+      "        !bool_nra_linear_spec(*phi),",
+      "        !bool_nra_eval_spec(*phi, 0real),",
+      "        !bool_nra_eval_spec(*phi, 1real),",
+      "        !bool_nra_eval_spec(*phi, -1real),",
+      "        !crate::nra_interval_filter::tail_sign_spec(*phi, true),",
+      "        !crate::nra_interval_filter::tail_sign_spec(*phi, false),",
+      "    ensures res == Ok(nra_decide_1_spec(*phi)),"])
+
   LeanVerus.emit "nra_rqc" "" "decide_linear_1" "exec" src.toString
     (String.intercalate "\n" [
       "pub(crate) fn decide_linear_1(phi: &BoolNRA) -> (res: bool)",

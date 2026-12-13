@@ -5967,6 +5967,7 @@ fn abstract_elim_project(
     Ok(out)
 }
 
+#[cfg(test)]
 fn check_exec_abstract(exec: &LiaExecutableQuery) -> Result<(), LiaCompileError> {
     let mut stack = vec![exec];
     while let Some((plan, mut binders)) = lia_next_affine_admission(&mut stack)? {
@@ -5982,6 +5983,60 @@ fn check_exec_abstract(exec: &LiaExecutableQuery) -> Result<(), LiaCompileError>
         check_plan_abstract(plan, &mut binders, 0)?;
     }
     Ok(())
+}
+
+verus! {
+
+// The verified elimination path stores scaled moduli as exact integers.
+enum CooperQf {
+    Atom(ConstIntAtom),
+    Divides { modulus: ExactInt, expr: ConstIntAffineExpr },
+    Neg(Box<CooperQf>),
+    Conj(Box<CooperQf>, Box<CooperQf>),
+    Disj(Box<CooperQf>, Box<CooperQf>),
+}
+
+spec fn lia_qf_eval(f: CooperQf, env: Seq<int>) -> bool
+    decreases f,
+{
+    match f {
+        CooperQf::Atom(a) => presburger_eval_const_atom(a,env),
+        CooperQf::Divides { modulus,expr } => modulus.view_int()>0
+            && presburger_eval_affine(expr,env)%modulus.view_int()==0,
+        CooperQf::Neg(p) => !lia_qf_eval(*p,env),
+        CooperQf::Conj(p,q) => lia_qf_eval(*p,env) && lia_qf_eval(*q,env),
+        CooperQf::Disj(p,q) => lia_qf_eval(*p,env) || lia_qf_eval(*q,env),
+    }
+}
+
+spec fn lia_qf_env_len(f: CooperQf, depth: nat) -> nat
+    decreases f,
+{
+    match f {
+        CooperQf::Atom(a) => presburger_const_atom_env_len(depth,a),
+        CooperQf::Divides { expr,.. } => presburger_affine_env_len(depth,expr),
+        CooperQf::Neg(p) => lia_qf_env_len(*p,depth),
+        CooperQf::Conj(p,q) | CooperQf::Disj(p,q) =>
+            presburger_env_max(lia_qf_env_len(*p,depth),lia_qf_env_len(*q,depth)),
+    }
+}
+
+} // verus!
+
+fn trivial_cooper_qf_leaf() -> CooperQf {
+    CooperQf::Divides { modulus: ExactInt::Small(1), expr: ConstIntAffineExpr::Var(0) }
+}
+
+impl_iter_ast! {
+    ty: CooperQf,
+    eq: false,
+    dummy: trivial_cooper_qf_leaf(),
+    leaves_tuple: [Atom],
+    leaves_struct: [Divides { modulus, expr }],
+    unary: [Neg],
+    unary_scalar: [],
+    binary: [Conj, Disj],
+    binary_scalar: [],
 }
 
 impl LiaQueryPlan {
@@ -7028,7 +7083,7 @@ impl LiaQueryPlan {
 
 impl LiaExecutableQuery {
     pub fn is_wf(&self) -> bool {
-        check_exec_abstract(self).is_ok()
+        lia_query_is_wf(self)
     }
 }
 
@@ -7710,6 +7765,7 @@ proof fn lemma_combine_shape_coeff(a: Shape, b: Shape, ca: int, cb: int, v: int)
         ((a.dom().contains(v) || b.dom().contains(v)) && cv != 0));
 }
 
+#[verifier::spinoff_prover]
 fn homogeneous_coefficients(lhs: &ConstIntAffineExpr, rhs: Option<&ConstIntAffineExpr>)
     -> (coefficients: BTreeMap<usize, ExactInt>)
     ensures
@@ -7727,6 +7783,7 @@ fn homogeneous_coefficients(lhs: &ConstIntAffineExpr, rhs: Option<&ConstIntAffin
         proof { lemma_homogeneous_push(work@, item); }
         work.push(item);
     }
+    let ghost before_lhs = work@;
     let item = (lhs, ExactInt::one());
     proof { lemma_homogeneous_push(work@, item); }
     work.push(item);
@@ -7735,7 +7792,28 @@ fn homogeneous_coefficients(lhs: &ConstIntAffineExpr, rhs: Option<&ConstIntAffin
         == coeff(shape_of(*lhs), v as int) - match rhs {
             Some(r) => coeff(shape_of(*r), v as int),
             None => 0,
-        } by {};
+        } by {
+        assert(initial =~= before_lhs.push(item));
+        assert(pending_homogeneous_coeff(initial, v)
+            == pending_homogeneous_coeff(before_lhs, v) + coeff(shape_of(*lhs), v as int));
+        if let Some(r) = rhs {
+            assert(before_lhs.len() == 1);
+            let right = before_lhs[0];
+            assert(right.0 == r && right.1.view_int() == -1);
+            let empty = Seq::<HomogeneousWork>::empty();
+            assert(before_lhs =~= empty.push(right));
+            lemma_homogeneous_push(empty, right);
+            assert(empty.len() == 0);
+            assert(pending_homogeneous_coeff(empty, v) == 0);
+            assert(pending_homogeneous_coeff(empty.push(right), v)
+                == pending_homogeneous_coeff(empty, v)
+                    + right.1.view_int() * coeff(shape_of(*right.0), v as int));
+            assert(pending_homogeneous_coeff(before_lhs, v) == -coeff(shape_of(*r), v as int));
+        } else {
+            assert(before_lhs.len() == 0);
+            assert(pending_homogeneous_coeff(before_lhs, v) == 0);
+        }
+    };
     let mut out: BTreeMap<usize, ExactInt> = BTreeMap::new();
     while work.len() > 0
         invariant
@@ -8146,22 +8224,15 @@ spec fn scaled_tail(v: Shape, l: int) -> Shape {
 }
 
 spec fn cooper_project(s: Admission, cmps: Set<ScaledShape>, mods: Set<ScaledShape>) -> Admission {
-    let l = cmps.union(mods).fold(1int, |n: int, x: ScaledShape| a_lcm(n, coeff(x.0, 0)));
-    let gcs = cmps.map(|x: ScaledShape| scaled_tail(x.0, l));
-    let gms = mods.map(|x: ScaledShape|
-        (scaled_tail(x.0, l), l / a_abs(coeff(x.0, 0)) * x.1));
-    let period = a_lcm(l, periods(gms));
-    let pass = drop_shape_var(s, true);
+    let l = indexed_cooper_scaling(cmps.union(mods));
+    let gcs = indexed_cooper_comparisons(cmps,l);
+    let gms = indexed_cooper_congruences(mods,l);
+    let period = a_lcm(l,periods(gms));
+    let pass = drop_shape_var(s,true);
     // The empty vector represents the constant samples at negative infinity.
-    let out = gcs.insert(Map::empty()).fold(pass, |acc: Admission, cut: Shape| {
-        let diff = |a: Shape| combine_shape(1, a, -1, cut);
-        let c = gcs.map(|v: Shape| (diff(v), clamped_scale(diff(v), l)));
-        let m = gms.map(|x: ScaledShape| (diff(x.0), x.1));
-        merge_shapes(acc, summary(true, c, if l > 1 { m.insert((diff(Map::empty()), l)) } else { m },
-            Set::empty(), Set::empty()), false)
-    });
+    let out = gcs.insert(Map::empty()).fold(pass,indexed_cooper_fold_op(l,gcs,gms));
     summary(out.ok && period <= MAX_LIA_ENUM_PERIOD && 2 * period + 1 <= usize::MAX,
-        out.cmps, out.mods, out.forced, all_shape_vars(out))
+        out.cmps,out.mods,out.forced,all_shape_vars(out))
 }
 
 // binders[0] denotes the immediately enclosing binder. true denotes Project.
@@ -13749,13 +13820,14 @@ proof fn lemma_dependent_period(
 }
 
 #[verifier::spinoff_prover]
-fn lia_simple_indexed_project(
+fn lia_indexed_project(
     src: &IndexedShapeSummary, scopes:&[BinderKind], nested:bool, Ghost(model): Ghost<Admission>, Ghost(b): Ghost<Seq<bool>>,
-) -> (out: Result<Option<IndexedShapeSummary>,LiaCompileError>)
+) -> (out: Result<IndexedShapeSummary,LiaCompileError>)
     requires src.realizes(model), admitted_shapes_wf(model), nested == b.contains(true),
         affine_binder_view(scopes@)==b,
     ensures
-        out is Ok && out->Ok_0 is Some ==> out->Ok_0->0.realizes(project_shapes(model,b)),
+        out.is_ok() == project_shapes(model,b).ok,
+        out is Ok ==> out.unwrap().realizes(project_shapes(model,b)),
 {
     broadcast use vstd::std_specs::btree::group_btree_axioms;
     broadcast use vstd::set::group_set_lemmas;
@@ -13775,7 +13847,7 @@ fn lia_simple_indexed_project(
     }
     if !vars.contains(&0) {
         let ans = lia_drop_indexed(src,false,Ghost(model));
-        return Ok(Some(ans));
+        return Ok(ans);
     }
     if src.branch.contains(&0) {
         proof {
@@ -13807,9 +13879,12 @@ fn lia_simple_indexed_project(
             lemma_indexed_summary_empty(out);
             assert(project_shapes(model,b) == no_shapes(true));
         }
-        return Ok(Some(out));
+        return Ok(out);
     }
-    if let Some(min) = lia_find_pivot_min(src) {
+    let pivot=lia_find_pivot_min(src);
+    let ghost f=dependent_force(*src,src.forced@);
+    assert(model.forced.filter(|a: Shape| coeff(a,0)!=0)==f);
+    if let Some(min) = pivot {
         proof {
             let forced = model.forced.filter(|a: Shape| coeff(a,0)!=0);
             assert(forced==dependent_force(*src,src.forced@));
@@ -13818,9 +13893,14 @@ fn lia_simple_indexed_project(
                 dependent_comparisons(model.mods),forced));
         }
         let out=lia_project_with_indexed_pivots(src,&min,Ghost(model))?;
-        return Ok(Some(out));
+        return Ok(out);
     }
-    Ok(None)
+    proof {
+        assert(f.len()==0);
+        assert(project_shapes(model,b)==cooper_project(model,
+            dependent_comparisons(model.cmps),dependent_comparisons(model.mods)));
+    }
+    lia_project_with_indexed_cooper(src,Ghost(model))
 }
 #[cfg(verus_keep_ghost)]
 type SummarySource = (LiaQueryPlan,Seq<bool>);
@@ -14003,10 +14083,13 @@ proof fn lemma_indexed_mask_push(active: bool, b: Seq<bool>)
 #[verifier::spinoff_prover]
 fn lia_try_indexed_shapes(root: &LiaQueryPlan, _binders: &[BinderKind]) -> (out: Option<IndexedShapeSummary>)
     requires !affine_binder_view(_binders@).contains(true),
-    ensures out.is_some() ==> out.unwrap().realizes(affine_summary(*root,affine_binder_view(_binders@))),
+    ensures
+        out.is_some() == affine_summary(*root,affine_binder_view(_binders@)).ok,
+        out.is_some() ==> out.unwrap().realizes(affine_summary(*root,affine_binder_view(_binders@))),
 {
     let ghost initial = _binders@;
     let ghost mask = affine_binder_view(initial);
+    let ghost accepted=affine_summary(*root,mask).ok;
     let mut scopes = lia_copy_indexed_binders(_binders);
     let ghost result = seq![(*root,mask)];
     let ghost mut done = Seq::<SummarySource>::empty();
@@ -14015,6 +14098,7 @@ fn lia_try_indexed_shapes(root: &LiaQueryPlan, _binders: &[BinderKind]) -> (out:
     let first = SummaryFrame::Visit(root,false,Ghost(mask));
     proof {
         lemma_indexed_stack_push(work@,done,first);
+        lemma_indexed_admission_push(work@,first,accepted);
         lemma_indexed_scope_frame_push(work@,initial,first);
         assert(initial+indexed_work_binders(work@) =~= initial);
         assert(indexed_work_masks_valid(work@.push(first),initial));
@@ -14028,6 +14112,8 @@ fn lia_try_indexed_shapes(root: &LiaQueryPlan, _binders: &[BinderKind]) -> (out:
             indexed_stack_realizes(values@,done),
             indexed_summary_stack_wf(work@),
             initial == _binders@,
+            accepted == affine_summary(*root,affine_binder_view(_binders@)).ok,
+            indexed_admission_prefix(work@,accepted),
             indexed_work_masks_valid(work@,initial),
             scopes@==initial+indexed_work_binders(work@),
         decreases indexed_stack_cost(work@),
@@ -14040,6 +14126,7 @@ fn lia_try_indexed_shapes(root: &LiaQueryPlan, _binders: &[BinderKind]) -> (out:
         proof {
             assert(prior_work =~= rest.push(frame));
             lemma_indexed_stack_push(rest,done,frame);
+            lemma_indexed_admission_push(rest,frame,accepted);
             lemma_indexed_scope_frame_push(rest,initial,frame);
             assert(indexed_work_masks_valid(rest,initial));
             assert(indexed_frame_mask(frame)==affine_binder_view(initial+indexed_work_binders(rest)));
@@ -14085,10 +14172,18 @@ fn lia_try_indexed_shapes(root: &LiaQueryPlan, _binders: &[BinderKind]) -> (out:
                             }
                             assert(child_nested==bm.contains(true));
                             lemma_indexed_unary_frames(rest,done,node,b,nested,p,bm,child_nested);
+                            assert(indexed_finish_allowed(*node));
+                            if accepted {
+                                assert(affine_summary(*node,b).ok);
+                                lemma_indexed_children_accepted(*node,b);
+                                assert(affine_summary(**p,bm).ok);
+                            }
                             let f=SummaryFrame::Finish(node,nested,Ghost(b));
                             let v=SummaryFrame::Visit(p,child_nested,Ghost(bm));
                             lemma_indexed_scope_frame_push(rest,initial,f);
                             lemma_indexed_scope_frame_push(rest.push(f),initial,v);
+                            lemma_indexed_admission_push(rest,f,accepted);
+                            lemma_indexed_admission_push(rest.push(f),v,accepted);
                             match node {
                                 LiaQueryPlan::Adom(_) => {
                                     lemma_indexed_binder_prepend(scopes@,BinderKind::Adom);
@@ -14115,12 +14210,23 @@ fn lia_try_indexed_shapes(root: &LiaQueryPlan, _binders: &[BinderKind]) -> (out:
                         | LiaQueryPlan::Since(_,p,q) | LiaQueryPlan::Until(_,p,q) => {
                         proof {
                             lemma_indexed_binary_frames(rest,done,node,b,nested,p,q);
+                            assert(indexed_finish_allowed(*node));
+                            if accepted {
+                                assert(affine_summary(*node,b).ok);
+                                lemma_indexed_children_accepted(*node,b);
+                                assert(indexed_child_sources(*node,b)[0]==(**p,b));
+                                assert(indexed_child_sources(*node,b)[1]==(**q,b));
+                                assert(affine_summary(**p,b).ok && affine_summary(**q,b).ok);
+                            }
                             let f=SummaryFrame::Finish(node,nested,Ghost(b));
                             let r=SummaryFrame::Visit(q,nested,Ghost(b));
                             let l=SummaryFrame::Visit(p,nested,Ghost(b));
                             lemma_indexed_scope_frame_push(rest,initial,f);
                             lemma_indexed_scope_frame_push(rest.push(f),initial,r);
                             lemma_indexed_scope_frame_push(rest.push(f).push(r),initial,l);
+                            lemma_indexed_admission_push(rest,f,accepted);
+                            lemma_indexed_admission_push(rest.push(f),r,accepted);
+                            lemma_indexed_admission_push(rest.push(f).push(r),l,accepted);
                         }
                         work.push(SummaryFrame::Finish(node,nested,Ghost(b)));
                         work.push(SummaryFrame::Visit(q,nested,Ghost(b)));
@@ -14134,6 +14240,8 @@ fn lia_try_indexed_shapes(root: &LiaQueryPlan, _binders: &[BinderKind]) -> (out:
             },
             SummaryFrame::Finish(node,nested,_mask)=>{
                 let ghost b=_mask@;
+                assert(indexed_finish_allowed(*node));
+                assert(accepted ==> affine_summary(*node,b).ok);
                 let ghost need=indexed_child_sources(*node,b);
                 assert(need.len()>0 && need.len()<=done.len() &&
                     need =~= done.skip((done.len()-need.len()) as int));
@@ -14175,7 +14283,7 @@ fn lia_try_indexed_shapes(root: &LiaQueryPlan, _binders: &[BinderKind]) -> (out:
                             assert(child==(**_p,seq![true]+b));
                             lemma_affine_shapes_wf(**_p,seq![true]+b);
                         }
-                        lia_simple_indexed_project(&rhs,&scopes,nested,Ghost(r),Ghost(b)).ok()??
+                        lia_indexed_project(&rhs,&scopes,nested,Ghost(r),Ghost(b)).ok()?
                     },
                     LiaQueryPlan::Neg(_p) | LiaQueryPlan::Prev(_,_p) | LiaQueryPlan::Next(_,_p)
                         | LiaQueryPlan::Once(_,_p) | LiaQueryPlan::Eventually(_,_p) => {
@@ -14187,12 +14295,7 @@ fn lia_try_indexed_shapes(root: &LiaQueryPlan, _binders: &[BinderKind]) -> (out:
                             |LiaQueryPlan::Once(iv,_)|LiaQueryPlan::Eventually(iv,_)=node {
                             if !iv.is_well_formed() { return None; }
                         }
-                        // A negated disequality is handled at Visit and keeps its equality.
-                        if let LiaQueryPlan::Neg(p)=node {
-                            if matches!(&**p,LiaQueryPlan::Atom(ConstIntAtom::Cmp{op:CmpOp::Ne,..})) {
-                                return None;
-                            }
-                        }
+
                         let branch = !matches!(node,LiaQueryPlan::Prev(_,_)|LiaQueryPlan::Next(_,_));
                         lia_clear_indexed(rhs,branch,Ghost(r))
                     },
@@ -14215,6 +14318,7 @@ fn lia_try_indexed_shapes(root: &LiaQueryPlan, _binders: &[BinderKind]) -> (out:
     }
     assert(done==result);
     assert(values@.len()==1);
+    assert(values@[0].realizes(affine_summary(*root,affine_binder_view(_binders@))));
     values.pop()
 }
 proof fn lemma_indexed_scaled_divides(w:int,x:int,y:int)
@@ -14602,12 +14706,14 @@ fn lia_indexed_pivot_image(
     Ok((image,factor))
 }
 
+#[verifier::spinoff_prover]
 proof fn lemma_indexed_gcd_commutes(a:int,b:int)
     requires a>0,b>0,
     ensures a_gcd(a,b)==a_gcd(b,a),
 {
     let g=a_gcd(a,b);
     let h=a_gcd(b,a);
+    assert(a>0 && b>0);
     lemma_positive_shape_gcd_divides(a,b,h);
     lemma_positive_shape_gcd_divides(b,a,g);
     lemma_shape_divides_le(g,h);
@@ -15424,11 +15530,11 @@ fn lia_emit_indexed_pivot(
     }
     r?;
     if c>1 {
-        let old=Ghost(dst);
+        let _old=Ghost(dst);
         let rhs=clone_exact_shape(&pivot.rhs);
         dst.add_congruence(rhs,c).unwrap();
         proof {
-            lemma_indexed_add_congruence(old@,dst,cmps);
+            lemma_indexed_add_congruence(_old@,dst,cmps);
             assert(nonempty_shapes(raw_mods) =~= dst.flat.footprint().mods);
         }
     }
@@ -15671,7 +15777,10 @@ fn lia_project_with_indexed_pivots(
 ) -> (out: Result<IndexedShapeSummary,LiaCompileError>)
     requires src.realizes(model), admitted_shapes_wf(model),
         indexed_min_abs_lead(Some(*minimum),dependent_force(*src,src.forced@)),
-    ensures out is Ok ==> out.unwrap().realizes(pivot_project(model,
+    ensures
+        out.is_ok() == pivot_project(model,dependent_comparisons(model.cmps),dependent_comparisons(model.mods),
+            dependent_force(*src,src.forced@)).ok,
+        out is Ok ==> out.unwrap().realizes(pivot_project(model,
         dependent_comparisons(model.cmps),dependent_comparisons(model.mods),
         dependent_force(*src,src.forced@))),
 {
@@ -15804,9 +15913,33 @@ fn lia_project_with_indexed_pivots(
             lemma_shape_set_fold_seed(tail,op,current,e);
             assert(tail.fold(op(current,e),op)==total);
         }
-        let made=lia_emit_indexed_pivot(src,row,scale,Ghost(e),Ghost(model))?;
         let ghost step=under_pivot(e,cmp,mods);
-        dst=lia_merge_indexed(dst,made,false,Ghost(current),Ghost(step))?;
+        let made=match lia_emit_indexed_pivot(src,row,scale,Ghost(e),Ghost(model)) {
+            Ok(made)=>made,
+            Err(error)=>{
+                proof {
+                    assert(!step.ok && !op(current,e).ok);
+                    assert forall|acc: Admission,x: ScaledShape| !acc.ok implies !#[trigger] op(acc,x).ok by {};
+                    lemma_indexed_fold_fails(tail,op(current,e),op);
+                    lemma_pivot_candidate_fold_model(model,cmp,mods,forced);
+                    assert(!total.ok);
+                }
+                return Err(error);
+            },
+        };
+        dst=match lia_merge_indexed(dst,made,false,Ghost(current),Ghost(step)) {
+            Ok(dst)=>dst,
+            Err(error)=>{
+                proof {
+                    assert(!op(current,e).ok);
+                    assert forall|acc: Admission,x: ScaledShape| !acc.ok implies !#[trigger] op(acc,x).ok by {};
+                    lemma_indexed_fold_fails(tail,op(current,e),op);
+                    lemma_pivot_candidate_fold_model(model,cmp,mods,forced);
+                    assert(!total.ok);
+                }
+                return Err(error);
+            },
+        };
         proof { current=op(current,e); }
     }
     proof {
@@ -15840,6 +15973,7 @@ fn lia_project_with_indexed_pivots(
         lemma_indexed_summary_full(dst,current.cmps,current.mods,current.forced,branch);
         assert(pivot_project(model,cmp,mods,forced)==summary(current.ok,
             current.cmps,current.mods,current.forced,branch));
+        assert(pivot_project(model,cmp,mods,forced).ok==shape_footprint_cap(dst.flat.footprint()));
     }
     if dst.flat.within_limits() {
         assert(dst.realizes(pivot_project(model,cmp,mods,forced)));
@@ -16018,6 +16152,1490 @@ fn lia_copy_indexed_binders(src:&[BinderKind]) -> (out:Vec<BinderKind>)
     }
     assert(src@.take(i as int) =~= src@);
     out
+}
+
+spec fn indexed_cooper_row_magnitudes(
+    src: IndexedShapeSummary, ids:Set<usize>,
+) -> Set<int> {
+    ids.filter(|id:usize| coeff(src.flat.model@[id],0)!=0)
+        .map(|id:usize| a_abs(coeff(src.flat.model@[id],0)))
+}
+
+proof fn lemma_indexed_magnitude_insert(
+    src:IndexedShapeSummary, ids:Set<usize>, id:usize,
+)
+    ensures indexed_cooper_row_magnitudes(src,ids.insert(id))==
+        if coeff(src.flat.model@[id],0)!=0 {
+            indexed_cooper_row_magnitudes(src,ids).insert(a_abs(coeff(src.flat.model@[id],0)))
+        } else { indexed_cooper_row_magnitudes(src,ids) },
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let keep=|k:usize| coeff(src.flat.model@[k],0)!=0;
+    let f=|k:usize| a_abs(coeff(src.flat.model@[k],0));
+    if keep(id) {
+        assert(ids.insert(id).filter(keep) =~= ids.filter(keep).insert(id));
+        ids.filter(keep).lemma_set_map_insert_commute(id,f);
+    } else {
+        assert(ids.insert(id).filter(keep) =~= ids.filter(keep));
+    }
+}
+
+#[verifier::spinoff_prover]
+fn lia_collect_cooper_magnitudes(src:&IndexedShapeSummary) -> (out:Option<BTreeSet<usize>>)
+    requires src.wf(),
+    ensures
+        out is Some ==> out.unwrap()@.map(|n:usize| n as int) ==
+            indexed_cooper_row_magnitudes(*src,src.rows@.dom()),
+        out is None ==> exists|c:int| #[trigger] indexed_cooper_row_magnitudes(*src,src.rows@.dom()).contains(c)
+            && c > usize::MAX,
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::group_set_lemmas;
+    let mut keys=src.rows.keys();
+    let mut out=BTreeSet::new();
+    proof {
+        let n=keys.remaining().unref().to_set();
+        assert(src.rows@.dom().difference(n) =~= Set::<usize>::empty());
+        assert(indexed_cooper_row_magnitudes(*src,Set::<usize>::empty()) =~= Set::<int>::empty());
+    }
+    loop
+        invariant src.wf(),
+            keys.decrease() is Some,
+            keys.remaining().no_duplicates(),
+            keys.remaining().unref().to_set().subset_of(src.rows@.dom()),
+            out@.map(|n:usize| n as int)==indexed_cooper_row_magnitudes(*src,
+                src.rows@.dom().difference(keys.remaining().unref().to_set())),
+        decreases keys.decrease().unwrap(),
+    {
+        let ghost prior=keys.remaining();
+        let ghost ids=prior.unref().to_set();
+        let Some(k)=keys.next() else {
+            assert(prior.unref() =~= Seq::<usize>::empty());
+            assert(ids =~= Set::<usize>::empty());
+            assert(src.rows@.dom().difference(ids) =~= src.rows@.dom());
+            return Some(out);
+        };
+        let ghost seen=src.rows@.dom().difference(ids);
+        let ghost rem=keys.remaining();
+        let ghost todo=rem.unref().to_set();
+        let ghost prev=out@;
+        proof {
+            assert(rem =~= prior.drop_first());
+            lemma_index_ids_head(prior,rem,*k);
+            assert(ids.contains(*k));
+            assert(src.rows@.dom().contains(*k));
+            assert(todo.subset_of(ids));
+            assert(src.rows@.dom().difference(todo) =~= seen.insert(*k));
+            lemma_indexed_magnitude_insert(*src,seen,*k);
+        }
+        let row=src.rows.get(k).unwrap();
+        proof { lemma_indexed_zero_coefficient(row@); }
+        let Some(v)=row.get(&0) else { continue; };
+        let abs=v.abs_int();
+        let Some(n)=exact_shape_to_usize(&abs) else {
+            proof {
+                let ready=src.rows@.dom().filter(|id:usize| coeff(src.flat.model@[id],0)!=0);
+                assert(ready.contains(*k));
+                assert(indexed_cooper_row_magnitudes(*src,src.rows@.dom()).contains(abs.view_int()));
+            }
+            return None;
+        };
+        out.insert(n);
+        proof {
+            prev.lemma_set_map_insert_commute(n,|x:usize| x as int);
+        }
+    }
+}
+
+spec fn indexed_cooper_coefficients(dep: Set<ScaledShape>) -> Set<int> {
+    dep.map(|x: ScaledShape| a_abs(coeff(x.0,0)))
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_indexed_cooper_magnitude_model(src:IndexedShapeSummary, model:Admission)
+    requires src.realizes(model),
+    ensures indexed_cooper_row_magnitudes(src,src.rows@.dom()) ==
+        indexed_cooper_coefficients(dependent_comparisons(model.cmps).union(dependent_comparisons(model.mods))),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let ids=src.rows@.dom();
+    let keep=ids.filter(|k:usize| coeff(src.flat.model@[k],0)!=0);
+    let lhs=indexed_cooper_row_magnitudes(src,ids);
+    let d=dependent_comparisons(model.cmps).union(dependent_comparisons(model.mods));
+    let rhs=indexed_cooper_coefficients(d);
+    assert forall|v:int| #[trigger] lhs.contains(v)==#[trigger] rhs.contains(v) by {
+        if lhs.contains(v) {
+            let k=choose|k:usize| #[trigger] keep.contains(k) && a_abs(coeff(src.flat.model@[k],0))==v;
+            let row=src.flat.model@[k];
+            assert(src.flat.model@.dom().contains(k));
+            let a=src.flat.comparisons@;
+            let b=src.flat.congruences@;
+            if a.contains(k) {
+                let support=model.cmps.map(|p: ScaledShape|p.0);
+                assert(src.flat.footprint().cmp.contains(row) && support.contains(row));
+                let x=choose|x:ScaledShape| #[trigger] model.cmps.contains(x) && x.0==row;
+                assert(d.contains(x));
+            } else {
+                assert(b.map(|p:(usize,usize)|p.1).contains(k));
+                let p=choose|p:(usize,usize)| #[trigger] b.contains(p) && p.1==k;
+                let x=(row,p.0 as int);
+                assert(src.flat.footprint().mods.contains(x) && d.contains(x));
+            }
+        }
+        if rhs.contains(v) {
+            let x=choose|x:ScaledShape| #[trigger] d.contains(x) && a_abs(coeff(x.0,0))==v;
+            let a=src.flat.comparisons@;
+            let b=src.flat.congruences@;
+            let k=if model.cmps.contains(x) {
+                assert(model.cmps.map(|p:ScaledShape|p.0).contains(x.0));
+                assert(src.flat.footprint().cmp.contains(x.0));
+                let j=choose|j:usize| #[trigger] a.contains(j) && src.flat.model@[j]==x.0;
+                j
+            } else {
+                assert(src.flat.footprint().mods.contains(x));
+                let p=choose|p:(usize,usize)| #[trigger] b.contains(p) && (src.flat.model@[p.1],p.0 as int)==x;
+                p.1
+            };
+            assert(keep.contains(k));
+        }
+    };
+}
+
+spec fn indexed_cooper_scaling(dep:Set<ScaledShape>) -> int {
+    dep.fold(1int, |n:int,x:ScaledShape| a_lcm(n,coeff(x.0,0)))
+}
+
+proof fn lemma_indexed_cooper_scaling(dep:Set<ScaledShape>)
+    requires forall|x:ScaledShape| #[trigger] dep.contains(x) ==> coeff(x.0,0)!=0,
+    ensures indexed_cooper_scaling(dep)>0,
+        forall|x:ScaledShape| #[trigger] dep.contains(x) ==>
+            shape_divides(a_abs(coeff(x.0,0)),indexed_cooper_scaling(dep)),
+        indexed_cooper_scaling(dep)==shape_lcm_fold(indexed_cooper_coefficients(dep),|v:int| v),
+{
+    let f=|x:ScaledShape| a_abs(coeff(x.0,0));
+    let g=|n:int,x:ScaledShape| a_lcm(n,coeff(x.0,0));
+    let h=|n:int,x:ScaledShape| a_lcm(n,f(x));
+    assert forall|n:int,x:ScaledShape| #[trigger] g(n,x)==h(n,x) by {
+        lemma_shape_lcm_abs(n,coeff(x.0,0));
+    };
+    assert(g =~= h);
+    let result=indexed_cooper_scaling(dep);
+    assert forall|x:ScaledShape| #[trigger] dep.contains(x) implies f(x)>0 by {};
+    lemma_positive_set_lcm(dep,f,result);
+    vstd::arithmetic::div_mod::lemma_mod_self_0(result);
+    lemma_shape_divides(result,result);
+    let id=|v:int|v;
+    let composed=|x:ScaledShape|id(f(x));
+    assert(composed =~= f);
+    lemma_positive_lcm_image(dep,f,id);
+    assert(result==shape_lcm_fold(dep,f));
+}
+proof fn lemma_indexed_seq_push_set<T>(s:Seq<T>, x:T)
+    ensures s.push(x).to_set() == s.to_set().insert(x),
+{
+    broadcast use vstd::seq_lib::group_seq_properties;
+    broadcast use vstd::set::group_set_lemmas;
+    assert(s.push(x) =~= s+seq![x]);
+    vstd::seq_lib::seq_to_set_distributes_over_add(s,seq![x]);
+    assert(seq![x].to_set() =~= set![x]);
+    assert(s.to_set().union(set![x]) =~= s.to_set().insert(x));
+}
+
+spec fn indexed_cooper_cmp_shapes(rows: Seq<HomogVec>) -> Set<Shape> {
+    rows.map_values(|m: HomogVec| exact_homogeneous_shape(m@)).to_set()
+}
+
+spec fn indexed_cooper_mod_shapes(rows: Seq<(usize,HomogVec)>) -> Set<ScaledShape> {
+    rows.map_values(|p:(usize,HomogVec)| (exact_homogeneous_shape(p.1@),p.0 as int)).to_set()
+}
+
+spec fn indexed_cooper_comparisons(cmps:Set<ScaledShape>, scaling:int) -> Set<Shape> {
+    cmps.map(|p: ScaledShape| scaled_tail(p.0,scaling))
+}
+
+spec fn indexed_cooper_congruences(mods:Set<ScaledShape>, scaling:int) -> Set<ScaledShape> {
+    mods.map(|p:ScaledShape| (scaled_tail(p.0,scaling),
+        scaling/a_abs(coeff(p.0,0))*p.1))
+}
+
+spec fn indexed_cooper_cmp_prefix(
+    src: IndexedShapeSummary, cmps:Set<ScaledShape>, todo:Set<usize>, scaling:int,
+) -> Set<Shape> {
+    indexed_cooper_comparisons(summary_cmp_subset(dependent_comparisons(cmps),
+        src.flat.comparisons@.difference(todo).map(|id:usize| src.flat.model@[id])),scaling)
+}
+
+proof fn lemma_indexed_cooper_cmp_prefix(
+    src:IndexedShapeSummary, cmps:Set<ScaledShape>, todo:Set<usize>, id:usize, scaling:int,
+)
+    requires !todo.contains(id),src.flat.comparisons@.contains(id),
+    ensures
+        indexed_cooper_cmp_prefix(src,cmps,todo,scaling)
+            == indexed_cooper_cmp_prefix(src,cmps,todo.insert(id),scaling).union(
+                indexed_cooper_comparisons(scaled_cmp_items(dependent_comparisons(cmps),src.flat.model@[id]),scaling)),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let a=src.flat.comparisons@.difference(todo.insert(id));
+    let b=src.flat.comparisons@.difference(todo);
+    let select=|k:usize| src.flat.model@[k];
+    let row=src.flat.model@[id];
+    let all=dependent_comparisons(cmps);
+    assert(b =~= a.insert(id));
+    a.lemma_set_map_insert_commute(id,select);
+    lemma_summary_cmp_subset_insert(all,a.map(select),row);
+    let u=summary_cmp_subset(all,a.map(select));
+    let v=scaled_cmp_items(all,row);
+    let f=|x:ScaledShape| scaled_tail(x.0,scaling);
+    u.lemma_map_union_commute(v,f);
+}
+
+#[verifier::spinoff_prover]
+fn lia_collect_cooper_comparisons(
+    src:&IndexedShapeSummary, scale:&ExactInt, Ghost(model):Ghost<Admission>,
+) -> (out:Result<Vec<HomogVec>,LiaCompileError>)
+    requires src.realizes(model), scale.view_int()>0,
+        forall|x:ScaledShape| #[trigger] dependent_comparisons(model.cmps).contains(x)
+            ==> shape_divides(a_abs(coeff(x.0,0)),scale.view_int()),
+    ensures
+        out is Ok ==> indexed_cooper_cmp_shapes(out.unwrap()@) ==
+            indexed_cooper_comparisons(dependent_comparisons(model.cmps),scale.view_int()),
+        out is Ok ==> forall|i:int| 0<=i<out.unwrap()@.len()
+            ==> exact_shape_map_nonzero((#[trigger] out.unwrap()@[i])@)
+                && bounded_shape(exact_homogeneous_shape(out.unwrap()@[i]@)) ,
+        out is Err ==> exists|x: ScaledShape| #[trigger] dependent_comparisons(model.cmps).contains(x)
+            && !bounded_shape(scaled_tail(x.0,scale.view_int())),
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::group_set_lemmas;
+    broadcast use vstd::seq_lib::group_seq_properties;
+    let mut keys=src.flat.comparisons.iter();
+    let mut out: Vec<HomogVec> = Vec::new();
+    let ghost l=scale.view_int();
+    proof {
+        let n=keys.remaining().unref().to_set();
+        assert(src.flat.comparisons@.difference(n) =~= Set::<usize>::empty());
+        assert(indexed_cooper_cmp_prefix(*src,model.cmps,n,l) =~= Set::<Shape>::empty());
+        assert(indexed_cooper_cmp_shapes(out@) =~= Set::<Shape>::empty());
+    }
+    loop
+        invariant src.realizes(model), l==scale.view_int(), l>0,
+            forall|x:ScaledShape| #[trigger] dependent_comparisons(model.cmps).contains(x)
+                ==> shape_divides(a_abs(coeff(x.0,0)),l),
+            keys.decrease() is Some,
+            keys.remaining().no_duplicates(),
+            keys.remaining().unref().to_set().subset_of(src.flat.comparisons@),
+            indexed_cooper_cmp_shapes(out@)==indexed_cooper_cmp_prefix(*src,model.cmps,
+                keys.remaining().unref().to_set(),l),
+            forall|i:int| 0<=i<out@.len() ==> exact_shape_map_nonzero((#[trigger] out@[i])@)
+                && bounded_shape(exact_homogeneous_shape(out@[i]@)),
+        decreases keys.decrease().unwrap(),
+    {
+        let ghost prior=keys.remaining();
+        let ghost ids=prior.unref().to_set();
+        let ghost before=out@;
+        let Some(id)=keys.next() else {
+            proof {
+                assert(prior.unref() =~= Seq::<usize>::empty());
+                assert(ids =~= Set::<usize>::empty());
+                assert(src.flat.comparisons@.difference(ids) =~= src.flat.comparisons@);
+                let deps=dependent_comparisons(model.cmps);
+                assert(summary_cmp_subset(deps,src.flat.footprint().cmp) =~= deps) by {
+                    assert forall|x: ScaledShape| #[trigger] deps.contains(x)
+                        implies src.flat.footprint().cmp.contains(x.0) by {
+                        assert(model.cmps.contains(x));
+                        assert(model.cmps.map(|z: ScaledShape|z.0).contains(x.0));
+                    };
+                };
+            }
+            return Ok(out);
+        };
+        let ghost source = src.flat.model@[*id];
+        let ghost deps = dependent_comparisons(model.cmps);
+        let ghost group = scaled_cmp_items(deps,source);
+        let ghost todo = keys.remaining().unref().to_set();
+        proof {
+            let rem=keys.remaining();
+            assert(rem =~= prior.drop_first());
+            lemma_index_ids_head(prior,rem,*id);
+            assert(ids.contains(*id));
+            assert(todo.subset_of(ids));
+            assert(src.flat.comparisons@.contains(*id));
+            lemma_indexed_cooper_cmp_prefix(*src,model.cmps,todo,*id,l);
+            lemma_scale_filter_group(model.cmps,source);
+            lemma_indexed_comparison_group(*src,model.cmps,*id);
+        }
+        let row=src.rows.get(id).unwrap();
+        proof { lemma_indexed_zero_coefficient(row@); }
+        if !row.contains_key(&0) {
+            assert(group =~= Set::<ScaledShape>::empty());
+            assert(indexed_cooper_comparisons(group,l) =~= Set::<Shape>::empty());
+            assert(indexed_cooper_cmp_prefix(*src,model.cmps,ids,l) ==
+                indexed_cooper_cmp_prefix(*src,model.cmps,todo,l));
+            continue;
+        }
+        let ghost chosen=group.choose();
+        proof {
+            assert(group.len()>0 && group.contains(chosen));
+            assert(deps.contains(chosen) && chosen.0==source);
+            assert(shape_divides(a_abs(coeff(source,0)),l));
+        }
+        match lia_indexed_scaled_tail(row,scale) {
+            Ok((row,_))=>{
+                let ghost v=exact_homogeneous_shape(row@);
+                out.push(row);
+                proof {
+                    let mapped=before.map_values(|m:HomogVec| exact_homogeneous_shape(m@));
+                    assert(out@.map_values(|m:HomogVec| exact_homogeneous_shape(m@)) =~= mapped.push(v));
+                    lemma_indexed_seq_push_set(mapped,v);
+                    assert(indexed_cooper_cmp_shapes(out@) =~= indexed_cooper_cmp_shapes(before).insert(v));
+                    assert(indexed_cooper_comparisons(group,l) =~= set![v]);
+                }
+            },
+            Err(e)=>{
+                assert(!bounded_shape(scaled_tail(chosen.0,l)));
+                return Err(e);
+            },
+        }
+    }
+}
+
+spec fn indexed_cooper_mod_prefix(
+    src: IndexedShapeSummary, todo:Set<(usize,usize)>, scaling:int,
+) -> Set<ScaledShape> {
+    indexed_cooper_congruences(dependent_comparisons(src.flat.congruences@.difference(todo).map(
+        |p:(usize,usize)| (src.flat.model@[p.1],p.0 as int))),scaling)
+}
+
+proof fn lemma_indexed_cooper_mod_prefix(
+    src:IndexedShapeSummary, todo:Set<(usize,usize)>, id:(usize,usize), scaling:int,
+)
+    requires !todo.contains(id),src.flat.congruences@.contains(id),
+    ensures
+        indexed_cooper_mod_prefix(src,todo,scaling)
+            == if coeff(src.flat.model@[id.1],0)!=0 {
+                indexed_cooper_mod_prefix(src,todo.insert(id),scaling).insert((
+                    scaled_tail(src.flat.model@[id.1],scaling),
+                    scaling/a_abs(coeff(src.flat.model@[id.1],0))*(id.0 as int)))
+            } else { indexed_cooper_mod_prefix(src,todo.insert(id),scaling) },
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let a=src.flat.congruences@.difference(todo.insert(id));
+    let b=src.flat.congruences@.difference(todo);
+    let select=|k:(usize,usize)| (src.flat.model@[k.1],k.0 as int);
+    let row=select(id);
+    assert(b =~= a.insert(id));
+    a.lemma_set_map_insert_commute(id,select);
+    let dom=a.map(select);
+    let n=dom.insert(row);
+    let dep=|x: ScaledShape| coeff(x.0,0)!=0;
+    let g=|x: ScaledShape| (scaled_tail(x.0,scaling),scaling/a_abs(coeff(x.0,0))*x.1);
+    if dep(row) {
+        assert(n.filter(dep) =~= dom.filter(dep).insert(row));
+        dom.filter(dep).lemma_set_map_insert_commute(row,g);
+    } else {
+        assert(n.filter(dep) =~= dom.filter(dep));
+    }
+}
+
+#[verifier::spinoff_prover]
+fn lia_collect_cooper_congruences(
+    src:&IndexedShapeSummary, scale:&ExactInt, Ghost(model):Ghost<Admission>,
+) -> (out:Result<Vec<(usize,HomogVec)>,LiaCompileError>)
+    requires src.realizes(model), scale.view_int()>0,
+        forall|x:ScaledShape| #[trigger] dependent_comparisons(model.mods).contains(x)
+            ==> shape_divides(a_abs(coeff(x.0,0)),scale.view_int()),
+    ensures
+        out is Ok ==> indexed_cooper_mod_shapes(out.unwrap()@) ==
+            indexed_cooper_congruences(dependent_comparisons(model.mods),scale.view_int()),
+        out is Ok ==> forall|i:int| 0<=i<out.unwrap()@.len()
+            ==> exact_shape_map_nonzero((#[trigger] out.unwrap()@[i]).1@) && out.unwrap()@[i].0>0
+                && out.unwrap()@[i].0<=MAX_LIA_ENUM_PERIOD,
+        out is Err ==> exists|x: ScaledShape| #[trigger] dependent_comparisons(model.mods).contains(x)
+            && (!bounded_shape(scaled_tail(x.0,scale.view_int()))
+                || scale.view_int()/a_abs(coeff(x.0,0))*x.1 > MAX_LIA_ENUM_PERIOD),
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::group_set_lemmas;
+    broadcast use vstd::seq_lib::group_seq_properties;
+    let mut keys=src.flat.congruences.iter();
+    let mut out: Vec<(usize,HomogVec)> = Vec::new();
+    let ghost l=scale.view_int();
+    proof {
+        let n=keys.remaining().unref().to_set();
+        assert(src.flat.congruences@.difference(n) =~= Set::<(usize,usize)>::empty());
+        assert(indexed_cooper_mod_prefix(*src,n,l) =~= Set::<ScaledShape>::empty());
+        assert(indexed_cooper_mod_shapes(out@) =~= Set::<ScaledShape>::empty());
+    }
+    loop
+        invariant src.realizes(model), l==scale.view_int(), l>0,
+            forall|x:ScaledShape| #[trigger] dependent_comparisons(model.mods).contains(x)
+                ==> shape_divides(a_abs(coeff(x.0,0)),l),
+            keys.decrease() is Some,
+            keys.remaining().no_duplicates(),
+            keys.remaining().unref().to_set().subset_of(src.flat.congruences@),
+            indexed_cooper_mod_shapes(out@)==indexed_cooper_mod_prefix(*src,keys.remaining().unref().to_set(),l),
+            forall|i:int| 0<=i<out@.len() ==> exact_shape_map_nonzero((#[trigger] out@[i]).1@)
+                && out@[i].0>0 && out@[i].0<=MAX_LIA_ENUM_PERIOD,
+        decreases keys.decrease().unwrap(),
+    {
+        let ghost prior=keys.remaining();
+        let ghost ids=prior.unref().to_set();
+        let ghost before=out@;
+        let Some(id)=keys.next() else {
+            assert(prior.unref() =~= Seq::<(usize,usize)>::empty());
+            assert(ids =~= Set::<(usize,usize)>::empty());
+            assert(src.flat.congruences@.difference(ids) =~= src.flat.congruences@);
+            return Ok(out);
+        };
+        let ghost row=src.flat.model@[id.1];
+        let ghost source=(row,id.0 as int);
+        let ghost rem=keys.remaining();
+        let ghost todo=rem.unref().to_set();
+        proof {
+            assert(rem =~= prior.drop_first());
+            lemma_index_ids_head(prior,rem,*id);
+            assert(ids.contains(*id));
+            assert(todo.subset_of(ids));
+            assert(src.flat.congruences@.contains(*id));
+            assert(model.mods.contains(source));
+            lemma_indexed_cooper_mod_prefix(*src,todo,*id,l);
+        }
+        let concrete=src.rows.get(&id.1).unwrap();
+        proof { lemma_indexed_zero_coefficient(concrete@); }
+        if !concrete.contains_key(&0) {
+            assert(indexed_cooper_mod_prefix(*src,todo,l)==indexed_cooper_mod_prefix(*src,ids,l));
+            continue;
+        }
+        assert(dependent_comparisons(model.mods).contains(source));
+        match lia_indexed_scaled_tail(concrete,scale) {
+            Ok((row,multiplier))=>{
+                let target=multiplier.mul(&ExactInt::from_i128(id.0 as i128));
+                proof {
+                    assert(id.0>0);
+                    assert(target.view_int()>0) by (nonlinear_arith)
+                        requires target.view_int()==multiplier.view_int()*(id.0 as int),
+                            multiplier.view_int()>0,id.0>0;
+                }
+                if ExactInt::from_i128(MAX_LIA_ENUM_PERIOD as i128).lt_int(&target) {
+                    assert(l/a_abs(coeff(source.0,0))*source.1 > MAX_LIA_ENUM_PERIOD);
+                    return Err(LiaCompileError::ModulusPeriodOverflow);
+                }
+                let modulus=exact_shape_to_usize(&target).unwrap();
+                let ghost v=(exact_homogeneous_shape(row@),modulus as int);
+                out.push((modulus,row));
+                proof {
+                    let gv=|p:(usize,HomogVec)| (exact_homogeneous_shape(p.1@),p.0 as int);
+                    assert(out@.map_values(gv) =~= before.map_values(gv).push(v));
+                    lemma_indexed_seq_push_set(before.map_values(gv),v);
+                    assert(indexed_cooper_mod_shapes(out@) =~= indexed_cooper_mod_shapes(before).insert(v));
+                }
+            },
+            Err(e)=>{
+                assert(!bounded_shape(scaled_tail(row,l)));
+                return Err(e);
+            },
+        }
+    }
+}
+spec fn indexed_cut_cmp(cut:Shape, l:int, data:Set<Shape>) -> Set<ScaledShape> {
+    nonempty_shapes(data.map(|a:Shape| {
+        let v=combine_shape(1,a,-1,cut);
+        (v,clamped_scale(v,l))
+    }))
+}
+
+spec fn indexed_cut_mod(cut:Shape, data:Set<ScaledShape>) -> Set<ScaledShape> {
+    nonempty_shapes(data.map(|x:ScaledShape| (combine_shape(1,x.0,-1,cut),x.1)))
+}
+
+spec fn indexed_cooper_cut(cut:Shape, l:int, cmps:Set<Shape>, mods:Set<ScaledShape>) -> Admission {
+    let a=cmps.map(|v:Shape| {
+        let d=combine_shape(1,v,-1,cut);
+        (d,clamped_scale(d,l))
+    });
+    let b=mods.map(|x:ScaledShape| (combine_shape(1,x.0,-1,cut),x.1));
+    let extra=(combine_shape(1,Map::empty(),-1,cut),l);
+    summary(true,a,if l>1 {b.insert(extra)} else {b},Set::<Shape>::empty(),Set::<int>::empty())
+}
+
+proof fn lemma_indexed_cut_cmp_insert(cut:Shape,l:int,set:Set<Shape>,row:Shape)
+    ensures indexed_cut_cmp(cut,l,set.insert(row)) ==
+        admitted_cmp_insert(indexed_cut_cmp(cut,l,set),combine_shape(1,row,-1,cut),l),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let f=|a:Shape| {
+        let v=combine_shape(1,a,-1,cut);
+        (v,clamped_scale(v,l))
+    };
+    set.lemma_set_map_insert_commute(row,f);
+    let next=f(row);
+    let a=set.map(f);
+    let x=nonempty_shapes(a.insert(next));
+    let y=nonempty_shapes(a);
+    if next.0.len()>0 {
+        assert(x =~= y.insert(next));
+    } else {
+        assert(x =~= y);
+    }
+}
+
+proof fn lemma_indexed_cut_mod_insert(cut:Shape,set:Set<ScaledShape>,row:ScaledShape)
+    ensures indexed_cut_mod(cut,set.insert(row)) ==
+        nonempty_shapes(indexed_cut_mod(cut,set).insert((combine_shape(1,row.0,-1,cut),row.1))),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let f=|x:ScaledShape| (combine_shape(1,x.0,-1,cut),x.1);
+    set.lemma_set_map_insert_commute(row,f);
+    let next=f(row);
+    let a=set.map(f);
+    let x=nonempty_shapes(a.insert(next));
+    let y=nonempty_shapes(nonempty_shapes(a).insert(next));
+    assert(x =~= y);
+}
+
+proof fn lemma_indexed_cut_scales(cut:Shape,l:int,rows:Set<Shape>)
+    requires l>0,
+    ensures cmp_scales_divide_rows(indexed_cut_cmp(cut,l,rows)),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let f=|a:Shape| {
+        let v=combine_shape(1,a,-1,cut);
+        (v,clamped_scale(v,l))
+    };
+    let out=indexed_cut_cmp(cut,l,rows);
+    assert forall|x:ScaledShape| #[trigger] out.contains(x)
+        implies x.1>0 && forall|i:int| #[trigger] x.0.dom().contains(i) ==> shape_divides(x.1,x.0[i]) by {
+        assert(rows.map(f).contains(x));
+        let y=choose|y:Shape| #[trigger] rows.contains(y) && f(y)==x;
+        lemma_clamped_scale_valid(x.0,l);
+    };
+}
+
+#[verifier::spinoff_prover]
+fn lia_collect_cooper_cut(
+    cut:&HomogVec, scale:usize, cmps:&[HomogVec], mods:&[(usize,HomogVec)],
+) -> (out:Result<IndexedShapeSummary,LiaCompileError>)
+    requires scale>0, exact_shape_map_nonzero(cut@), bounded_shape(exact_homogeneous_shape(cut@)),
+        forall|i:int| 0<=i<cmps@.len() ==> exact_shape_map_nonzero((#[trigger] cmps@[i])@),
+        forall|i:int| 0<=i<mods@.len() ==> exact_shape_map_nonzero((#[trigger] mods@[i]).1@)
+            && mods@[i].0>0,
+    ensures
+        out.is_ok() == indexed_cooper_cut(exact_homogeneous_shape(cut@), scale as int,
+            indexed_cooper_cmp_shapes(cmps@),indexed_cooper_mod_shapes(mods@)).ok,
+        out is Ok ==> out.unwrap().realizes(indexed_cooper_cut(exact_homogeneous_shape(cut@),
+        scale as int,indexed_cooper_cmp_shapes(cmps@),indexed_cooper_mod_shapes(mods@))),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    broadcast use vstd::seq_lib::group_seq_properties;
+    let mut dst=IndexedShapeSummary::new();
+    let mut i=0usize;
+    let unit=ExactInt::one();
+    let neg=ExactInt::from_i64(-1);
+    let l=ExactInt::from_i128(scale as i128);
+    let ghost left=exact_homogeneous_shape(cut@);
+    let ghost all_cmp=indexed_cooper_cmp_shapes(cmps@);
+    let ghost all_mod=indexed_cooper_mod_shapes(mods@);
+    let ghost chosen_cmp=indexed_cut_cmp(left,scale as int,all_cmp);
+    proof {
+        lemma_indexed_summary_empty(dst);
+        assert(cmps@.take(0) =~= Seq::<HomogVec>::empty());
+        assert(indexed_cut_cmp(left,scale as int,indexed_cooper_cmp_shapes(cmps@.take(0))) =~=
+            Set::<ScaledShape>::empty());
+    }
+    while i<cmps.len()
+        invariant i<=cmps.len(), l.view_int()==scale as int, scale>0,
+            unit.view_int()==1, neg.view_int()==-1, left==exact_homogeneous_shape(cut@),
+            all_cmp==indexed_cooper_cmp_shapes(cmps@), all_mod==indexed_cooper_mod_shapes(mods@),
+            dst.wf(),
+            dst.flat.footprint().mods==Set::<ScaledShape>::empty(),
+            dst.branch_indices()==Set::<int>::empty(), dst.forced_shapes()==Set::<Shape>::empty(),
+            indexed_comparison_scales(dst,indexed_cut_cmp(left,scale as int,indexed_cooper_cmp_shapes(cmps@.take(i as int)))),
+        decreases cmps.len()-i,
+    {
+        let ghost prior=dst;
+        let ghost before=indexed_cooper_cmp_shapes(cmps@.take(i as int));
+        let ghost shape=exact_homogeneous_shape(cmps@[i as int]@);
+        let ghost cmp_before=indexed_cut_cmp(left,scale as int,before);
+        let row=match exact_shape_combine(&cmps[i],cut,&unit,&neg) {
+            Ok(row)=>row,
+            Err(e)=>{
+                proof {
+                    let mapped=cmps@.map_values(|m:HomogVec| exact_homogeneous_shape(m@));
+                    assert(mapped[i as int]==shape);
+                    vstd::seq_lib::lemma_seq_contains(mapped,shape);
+                    mapped.to_set_ensures();
+                    assert(all_cmp.contains(shape));
+                    lemma_indexed_cooper_cut_cmp_bad(left,scale as int,all_cmp,all_mod,shape);
+                }
+                return Err(e);
+            },
+        };
+        lia_indexed_cmp_insert(&mut dst,row,&l,Ghost(cmp_before)).unwrap();
+        proof {
+            let one=cmps@[i as int];
+            let f=|r:HomogVec| exact_homogeneous_shape(r@);
+            assert(cmps@.take(i as int+1) =~= cmps@.take(i as int).push(one));
+            assert(cmps@.take(i as int+1).map_values(f) =~= cmps@.take(i as int).map_values(f).push(shape));
+            lemma_indexed_seq_push_set(cmps@.take(i as int).map_values(f),shape);
+            assert(indexed_cooper_cmp_shapes(cmps@.take(i as int+1)) =~= before.insert(shape));
+            lemma_indexed_cut_cmp_insert(left,scale as int,before,shape);
+            assert(dst.forced_shapes() =~= Set::<Shape>::empty());
+        }
+        i+=1;
+    }
+    assert(cmps@.take(i as int) =~= cmps@);
+    let mut j=0usize;
+    proof {
+        assert(mods@.take(0) =~= Seq::<(usize,HomogVec)>::empty());
+        assert(indexed_cut_mod(left,indexed_cooper_mod_shapes(mods@.take(0))) =~= Set::<ScaledShape>::empty());
+    }
+    while j<mods.len()
+        invariant j<=mods.len(), l.view_int()==scale as int, scale>0,
+            unit.view_int()==1, neg.view_int()==-1, left==exact_homogeneous_shape(cut@),
+            all_cmp==indexed_cooper_cmp_shapes(cmps@), all_mod==indexed_cooper_mod_shapes(mods@),
+            dst.wf(), indexed_comparison_scales(dst,chosen_cmp),
+            bounded_shape(left),
+            forall|i:int| 0<=i<mods@.len() ==> (#[trigger] mods@[i]).0>0,
+            dst.branch_indices()==Set::<int>::empty(), dst.forced_shapes()==Set::<Shape>::empty(),
+            dst.flat.footprint().mods==indexed_cut_mod(left,indexed_cooper_mod_shapes(mods@.take(j as int))),
+        decreases mods.len()-j,
+    {
+        let (m,row)=&mods[j];
+        let ghost prior=dst;
+        let ghost before=indexed_cooper_mod_shapes(mods@.take(j as int));
+        let ghost index=(exact_homogeneous_shape(row@),*m as int);
+        let shifted=match exact_shape_combine(row,cut,&unit,&neg) {
+            Ok(row)=>row,
+            Err(e)=>{
+                proof {
+                    let mapped=mods@.map_values(|p:(usize,HomogVec)|
+                        (exact_homogeneous_shape(p.1@),p.0 as int));
+                    assert(mapped[j as int]==index);
+                    vstd::seq_lib::lemma_seq_contains(mapped,index);
+                    mapped.to_set_ensures();
+                    assert(all_mod.contains(index));
+                    lemma_indexed_cooper_cut_mod_bad(left,scale as int,all_cmp,all_mod,index);
+                }
+                return Err(e);
+            },
+        };
+        let ghost actual=exact_homogeneous_shape(shifted@);
+        dst.add_congruence(shifted,*m).unwrap();
+        proof {
+            lemma_indexed_add_congruence(prior,dst,chosen_cmp);
+            let one=mods@[j as int];
+            let f=|r:(usize,HomogVec)| (exact_homogeneous_shape(r.1@),r.0 as int);
+            assert(mods@.take(j as int+1) =~= mods@.take(j as int).push(one));
+            assert(mods@.take(j as int+1).map_values(f) =~= mods@.take(j as int).map_values(f).push(index));
+            lemma_indexed_seq_push_set(mods@.take(j as int).map_values(f),index);
+            assert(indexed_cooper_mod_shapes(mods@.take(j as int+1)) =~= before.insert(index));
+            lemma_indexed_cut_mod_insert(left,before,index);
+            assert(nonempty_shapes(prior.flat.footprint().mods.insert((actual,*m as int))) =~= dst.flat.footprint().mods);
+        }
+        j+=1;
+    }
+    assert(mods@.take(j as int) =~= mods@);
+    let ghost g=|x:ScaledShape| (combine_shape(1,x.0,-1,left),x.1);
+    let ghost extra=(combine_shape(1,Map::empty(),-1,left),scale as int);
+    let ghost all=if scale>1 {all_mod.map(g).insert(extra)} else {all_mod.map(g)};
+    if scale>1 {
+        let ghost prior=dst;
+        let empty=BTreeMap::new();
+        assert(exact_homogeneous_shape(empty@) =~= Map::<int,int>::empty());
+        proof { lemma_indexed_negated_cut_bounded(left); }
+        let sign=exact_shape_combine(&empty,cut,&unit,&neg).unwrap();
+        dst.add_congruence(sign,scale).unwrap();
+        proof {
+            lemma_indexed_add_congruence(prior,dst,chosen_cmp);
+            assert(nonempty_shapes(all) =~= dst.flat.footprint().mods);
+        }
+    }
+    proof { lemma_indexed_cut_scales(left,scale as int,all_cmp); }
+    proof {
+            let f=|a:Shape| {
+                let v=combine_shape(1,a,-1,left);
+                (v,clamped_scale(v,scale as int))
+            };
+            let raw=all_cmp.map(f);
+            let modes=nonempty_shapes(all);
+            let empty=Set::<Shape>::empty();
+            let none=Set::<int>::empty();
+            assert(chosen_cmp==nonempty_shapes(raw));
+            lemma_indexed_summary_full(dst,chosen_cmp,modes,empty,none);
+            assert forall|x:ScaledShape| #[trigger] all.contains(x) implies x.1>0 by {
+                if x!=extra {
+                    assert(all_mod.map(g).contains(x));
+                    let p=choose|p:ScaledShape| #[trigger] all_mod.contains(p) && g(p)==x;
+                    let k=choose|k:int| 0<=k<mods@.len() &&
+                        (#[trigger] mods@[k]).0 as int==p.1 && exact_homogeneous_shape(mods@[k].1@)==p.0;
+                    assert(mods@[k].0>0);
+                }
+            };
+            assert forall|x:ScaledShape| #[trigger] all.contains(x) && !modes.contains(x) implies
+                bounded_shape(x.0) by { assert(x.0.len()==0); };
+            lemma_nonempty_shapes_idem(raw);
+            lemma_nonempty_shapes_idem(all);
+            assert(indexed_cooper_cut(left,scale as int,all_cmp,all_mod)
+                == summary(true,chosen_cmp,modes,empty,none));
+    }
+    if dst.flat.within_limits() {
+        Ok(dst)
+    } else {
+        Err(LiaCompileError::ModulusPeriodOverflow)
+    }
+}
+proof fn lemma_spec_cooper_coef_from_native(set:Set<usize>, abstracted:Set<int>)
+    requires set.map(|n:usize| n as int)==abstracted,
+        forall|x:int| #[trigger] abstracted.contains(x) ==> x>0,
+    ensures shape_lcm_fold(abstracted,|x:int|x) ==
+        set.fold(1int,|a:int,b:usize| a_lcm(a,shape_period_factor(b))),
+{
+    let f=|x:usize| x as int;
+    let g=|x:int| x;
+    let op=|x:usize| g(f(x));
+    let native=|x:usize|shape_period_factor(x);
+    assert forall|x:usize| #[trigger] set.contains(x) implies g(f(x))>0 by {
+        assert(abstracted.contains(x as int));
+    };
+    lemma_positive_lcm_image(set,f,g);
+    let lhs=shape_lcm_fold(set,op);
+    let rhs=shape_lcm_fold(set,native);
+    lemma_positive_set_lcm(set,op,lhs);
+    lemma_positive_set_lcm(set,native,rhs);
+    vstd::arithmetic::div_mod::lemma_mod_self_0(lhs);
+    vstd::arithmetic::div_mod::lemma_mod_self_0(rhs);
+    lemma_shape_divides(lhs,lhs);
+    lemma_shape_divides(rhs,rhs);
+    assert forall|x:usize| #[trigger] set.contains(x) implies op(x)==native(x) by {};
+    lemma_positive_set_lcm(set,native,lhs);
+    lemma_positive_set_lcm(set,op,rhs);
+    assert forall|x:usize| #[trigger] set.contains(x) implies shape_divides(native(x),lhs) by {
+        assert(op(x)==native(x));
+        assert(shape_divides(op(x),lhs));
+    };
+    assert forall|x:usize| #[trigger] set.contains(x) implies shape_divides(op(x),rhs) by {
+        assert(op(x)==native(x));
+        assert(shape_divides(native(x),rhs));
+    };
+    lemma_shape_divides_le(lhs,rhs);
+    lemma_shape_divides_le(rhs,lhs);
+    let operation=|a:int,b:usize|a_lcm(a,native(b));
+    let out=|a:int,b:usize|a_lcm(a,shape_period_factor(b));
+    assert(operation =~= out);
+    assert(rhs==set.fold(1int,out));
+}
+
+spec fn indexed_cooper_period_factors(
+    rows:Seq<(usize,HomogVec)>, scale:usize,
+) -> Set<usize> {
+    rows.map_values(|p:(usize,HomogVec)| p.0).to_set().insert(scale)
+}
+
+#[verifier::spinoff_prover]
+fn lia_collect_cooper_period_factors(
+    mods:&[(usize,HomogVec)], scale:usize,
+) -> (out:BTreeSet<usize>)
+    ensures out@ == indexed_cooper_period_factors(mods@,scale),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::seq_lib::group_seq_properties;
+    broadcast use vstd::set::group_set_lemmas;
+    let mut out=BTreeSet::new();
+    let mut i=0;
+    out.insert(scale);
+    proof {
+        assert(mods@.take(0) =~= Seq::<(usize,HomogVec)>::empty());
+        assert(indexed_cooper_period_factors(mods@.take(0),scale) =~= set![scale]);
+    }
+    while i<mods.len()
+        invariant i<=mods@.len(), out@ == indexed_cooper_period_factors(mods@.take(i as int),scale),
+        decreases mods.len()-i,
+    {
+        out.insert(mods[i].0);
+        proof {
+            let prev=mods@.take(i as int);
+            let one=mods@[i as int];
+            let f=|p:(usize,HomogVec)| p.0;
+            assert(mods@.take(i as int+1) =~= prev.push(one));
+            assert(mods@.take(i as int+1).map_values(f) =~= prev.map_values(f).push(one.0));
+            lemma_indexed_seq_push_set(prev.map_values(f),one.0);
+            assert(out@ =~= indexed_cooper_period_factors(mods@.take(i as int+1),scale));
+        }
+        i+=1;
+    }
+    assert(mods@.take(i as int) =~= mods@);
+    out
+}
+
+spec fn indexed_cooper_moduli(rows:Seq<(usize,HomogVec)>, scale:usize) -> Set<int> {
+    indexed_cooper_mod_shapes(rows).map(|p: ScaledShape| p.1).insert(scale as int)
+}
+
+proof fn lemma_indexed_cooper_factors(
+    rows:Seq<(usize,HomogVec)>, scale:usize,
+)
+    requires scale>0, forall|i:int| 0<=i<rows.len() ==> (#[trigger] rows[i]).0>0,
+    ensures indexed_cooper_period_factors(rows,scale).map(|p:usize| p as int)
+        == indexed_cooper_mod_shapes(rows).map(|x:ScaledShape| x.1).insert(scale as int),
+        forall|c:int| #[trigger] indexed_cooper_moduli(rows,scale).contains(c) ==> c>0,
+{
+    broadcast use vstd::set::group_set_lemmas;
+    broadcast use vstd::seq_lib::group_seq_properties;
+    let fs=indexed_cooper_period_factors(rows,scale);
+    let gms=indexed_cooper_mod_shapes(rows);
+    let values=rows.map_values(|p:(usize,HomogVec)| p.0);
+    let items=rows.map_values(|p:(usize,HomogVec)| (exact_homogeneous_shape(p.1@),p.0 as int));
+    let source=values.to_set();
+    values.to_set_ensures();
+    items.to_set_ensures();
+    let x=fs.map(|p:usize| p as int);
+    let y=gms.map(|p:ScaledShape| p.1).insert(scale as int);
+    source.lemma_set_map_insert_commute(scale,|p:usize| p as int);
+    assert forall|c:int| #[trigger] x.contains(c)==#[trigger] y.contains(c) by {
+        if x.contains(c) && c!=scale as int {
+            let n=choose|n:usize| #[trigger] source.contains(n) && n as int==c;
+            let i=choose|i:int| 0<=i<rows.len() && (#[trigger] rows[i]).0==n;
+            let w=(exact_homogeneous_shape(rows[i].1@),rows[i].0 as int);
+            assert(items[i]==w);
+            vstd::seq_lib::lemma_seq_contains(items,w);
+            assert(items.contains(w));
+            assert(gms.contains(w));
+        }
+        if y.contains(c) && c!=scale as int {
+            let w=choose|w:ScaledShape| #[trigger] gms.contains(w) && w.1==c;
+            let i=choose|i:int| 0<=i<rows.len() && (#[trigger] rows[i]).0 as int==w.1
+                && exact_homogeneous_shape(rows[i].1@)==w.0;
+            assert(values[i]==rows[i].0);
+            vstd::seq_lib::lemma_seq_contains(values,rows[i].0);
+            assert(values.contains(rows[i].0));
+            assert(source.contains(rows[i].0));
+        }
+    };
+    assert forall|c:int| #[trigger] y.contains(c) implies c>0 by {
+        if c!=scale as int {
+            let w=choose|w:ScaledShape| #[trigger] gms.contains(w) && w.1==c;
+            let i=choose|i:int| 0<=i<rows.len() && (#[trigger] rows[i]).0 as int==w.1
+                && exact_homogeneous_shape(rows[i].1@)==w.0;
+        }
+    };
+}
+
+proof fn lemma_indexed_cooper_period_form(rows:Seq<(usize,HomogVec)>, scale:usize)
+    requires scale>0, forall|i:int| 0<=i<rows.len() ==> (#[trigger] rows[i]).0>0,
+    ensures a_lcm(scale as int,periods(indexed_cooper_mod_shapes(rows))) ==
+        indexed_cooper_period_factors(rows,scale).fold(1int,
+            |n:int,p:usize| a_lcm(n,shape_period_factor(p))),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let mods=indexed_cooper_mod_shapes(rows);
+    let moduli=mods.map(|p:ScaledShape| p.1);
+    let factors=indexed_cooper_period_factors(rows,scale);
+    let with_scale=moduli.insert(scale as int);
+    lemma_indexed_cooper_factors(rows,scale);
+    lemma_spec_cooper_coef_from_native(factors,with_scale);
+    lemma_periods_shape_lcm_fold(mods);
+    let f=|p:ScaledShape| p.1;
+    assert forall|p:ScaledShape| #[trigger] mods.contains(p) implies f(p)>0 by {
+        assert(moduli.contains(p.1));
+    };
+    let id=|c:int|c;
+    let projected=|p:ScaledShape|id(f(p));
+    assert(projected =~= f);
+    lemma_positive_set_lcm(mods,f,1);
+    lemma_positive_lcm_image(mods,f,id);
+    assert(moduli.union(set![scale as int]) =~= with_scale);
+    lemma_positive_set_lcm_union(moduli,set![scale as int],|x:int|x);
+    lemma_positive_singleton_lcm(scale as int,|x:int|x);
+    lemma_shape_lcm_commute(scale as int,periods(mods));
+}
+proof fn lemma_indexed_merge_duplicate(s:Admission,item:Admission)
+    ensures merge_shapes(merge_shapes(s,item,false),item,false)==merge_shapes(s,item,false),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    lemma_shape_summary_merge_normalize(s,item,item);
+    assert(s.cmps.union(item.cmps).union(item.cmps) =~= s.cmps.union(item.cmps));
+    assert(s.mods.union(item.mods).union(item.mods) =~= s.mods.union(item.mods));
+    assert(s.forced.union(item.forced).union(item.forced) =~= s.forced.union(item.forced));
+    assert(s.branch.union(item.branch).union(item.branch) =~= s.branch.union(item.branch));
+}
+
+spec fn indexed_cooper_fold_op(
+    scale:int, cmps:Set<Shape>, mods:Set<ScaledShape>,
+) -> spec_fn(Admission,Shape)->Admission {
+    |a:Admission,b:Shape| merge_shapes(a,indexed_cooper_cut(b,scale,cmps,mods),false)
+}
+
+proof fn lemma_indexed_cooper_fold_insert(
+    seed:Admission, seen:Set<Shape>, cut:Shape,l:int,cmps:Set<Shape>,mods:Set<ScaledShape>,
+)
+    ensures
+        seen.insert(cut).fold(seed,indexed_cooper_fold_op(l,cmps,mods))
+        == merge_shapes(seen.fold(seed,indexed_cooper_fold_op(l,cmps,mods)),
+            indexed_cooper_cut(cut,l,cmps,mods),false),
+{
+    use vstd::iset::fold::{lemma_fold_insert, is_fun_commutative};
+    broadcast use vstd::set::group_set_lemmas;
+    let op=indexed_cooper_fold_op(l,cmps,mods);
+    assert forall|s:Admission,x:Shape,y:Shape| #[trigger] op(op(s,x),y)==op(op(s,y),x) by {
+        let a=indexed_cooper_cut(x,l,cmps,mods);
+        let b=indexed_cooper_cut(y,l,cmps,mods);
+        lemma_shape_summary_merge_normalize(s,a,b);
+        lemma_shape_summary_merge_normalize(s,b,a);
+        assert(s.cmps.union(a.cmps).union(b.cmps) =~= s.cmps.union(b.cmps).union(a.cmps));
+        assert(s.mods.union(a.mods).union(b.mods) =~= s.mods.union(b.mods).union(a.mods));
+        assert(s.forced.union(a.forced).union(b.forced) =~= s.forced.union(b.forced).union(a.forced));
+        assert(s.branch.union(a.branch).union(b.branch) =~= s.branch.union(b.branch).union(a.branch));
+    };
+    assert(is_fun_commutative(op));
+    if seen.contains(cut) {
+        let prior=seen.remove(cut);
+        assert(prior.insert(cut) =~= seen);
+        assert(!prior.contains(cut));
+        assert(prior.to_iset().insert(cut) =~= seen.to_iset());
+        lemma_fold_insert(prior.to_iset(),seed,op,cut);
+        let stage=prior.fold(seed,op);
+        lemma_indexed_merge_duplicate(stage,indexed_cooper_cut(cut,l,cmps,mods));
+        assert(seen.insert(cut) =~= seen);
+    } else {
+        assert(seen.to_iset().insert(cut) =~= seen.insert(cut).to_iset());
+        lemma_fold_insert(seen.to_iset(),seed,op,cut);
+    }
+}
+
+#[verifier::spinoff_prover]
+fn lia_fold_indexed_cooper(
+    mut dest:IndexedShapeSummary, cmps:&[HomogVec], mods:&[(usize,HomogVec)], scale:usize,
+    Ghost(seed):Ghost<Admission>,
+) -> (out: Result<IndexedShapeSummary,LiaCompileError>)
+    requires dest.realizes(seed), scale>0,
+        forall|i:int| 0<=i<cmps@.len() ==> exact_shape_map_nonzero((#[trigger] cmps@[i])@)
+            && bounded_shape(exact_homogeneous_shape(cmps@[i]@)),
+        forall|i:int| 0<=i<mods@.len() ==> exact_shape_map_nonzero((#[trigger] mods@[i]).1@)
+            && mods@[i].0>0,
+    ensures
+        out.is_ok() == indexed_cooper_cmp_shapes(cmps@).insert(Map::empty()).fold(seed,
+            indexed_cooper_fold_op(scale as int,indexed_cooper_cmp_shapes(cmps@),indexed_cooper_mod_shapes(mods@))).ok,
+        out is Ok ==> out.unwrap().realizes(
+        indexed_cooper_cmp_shapes(cmps@).insert(Map::empty()).fold(seed,
+            indexed_cooper_fold_op(scale as int,indexed_cooper_cmp_shapes(cmps@),indexed_cooper_mod_shapes(mods@)))),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    broadcast use vstd::seq_lib::group_seq_properties;
+    let ghost a=indexed_cooper_cmp_shapes(cmps@);
+    let ghost b=indexed_cooper_mod_shapes(mods@);
+    let ghost l=scale as int;
+    let ghost op=indexed_cooper_fold_op(l,a,b);
+    let ghost zero=Map::<int,int>::empty();
+    let empty=BTreeMap::new();
+    proof {
+        assert(exact_homogeneous_shape(empty@) =~= zero);
+        assert(bounded_shape(zero));
+    }
+    let ghost cuts=a.insert(zero);
+    let ghost final_model=cuts.fold(seed,op);
+    let ghost one=set![zero];
+    proof {
+        let seen=Set::<Shape>::empty();
+        assert(seen.to_iset() =~= vstd::iset::ISet::<Shape>::empty());
+        vstd::iset::fold::lemma_fold_empty(seed,op);
+        lemma_indexed_cooper_fold_insert(seed,seen,zero,l,a,b);
+        assert(seen.insert(zero) =~= one);
+        assert(one.subset_of(cuts));
+    }
+    let ghost step=indexed_cooper_cut(zero,l,a,b);
+    let base=match lia_collect_cooper_cut(&empty,scale,cmps,mods) {
+        Ok(base)=>base,
+        Err(e)=>{
+            proof {
+                assert(!step.ok);
+                assert(!one.fold(seed,op).ok);
+                lemma_indexed_cooper_fold_failed(seed,one,cuts,l,a,b);
+            }
+            return Err(e);
+        },
+    };
+    dest=match lia_merge_indexed(dest,base,false,Ghost(seed),Ghost(step)) {
+        Ok(dest)=>dest,
+        Err(e)=>{
+            proof {
+                assert(!one.fold(seed,op).ok);
+                lemma_indexed_cooper_fold_failed(seed,one,cuts,l,a,b);
+            }
+            return Err(e);
+        },
+    };
+    let ghost mut current=op(seed,zero);
+    let mut i=0;
+    proof {
+        assert(cmps@.take(0) =~= Seq::<HomogVec>::empty());
+        assert(indexed_cooper_cmp_shapes(cmps@.take(0)) =~= Set::<Shape>::empty());
+    }
+    while i<cmps.len()
+        invariant i<=cmps.len(), l==scale as int, scale>0,
+            a==indexed_cooper_cmp_shapes(cmps@), b==indexed_cooper_mod_shapes(mods@),
+            op =~= indexed_cooper_fold_op(l,a,b),
+            zero==Map::<int,int>::empty(), cuts==a.insert(zero), final_model==cuts.fold(seed,op),
+            current==indexed_cooper_cmp_shapes(cmps@.take(i as int)).insert(zero).fold(seed,op),
+            dest.realizes(current),
+            forall|i:int| 0<=i<cmps@.len() ==> exact_shape_map_nonzero((#[trigger] cmps@[i])@)
+                && bounded_shape(exact_homogeneous_shape(cmps@[i]@)),
+            forall|i:int| 0<=i<mods@.len() ==> exact_shape_map_nonzero((#[trigger] mods@[i]).1@)
+                && mods@[i].0>0,
+        decreases cmps.len()-i,
+    {
+        let row=&cmps[i];
+        let ghost cut=exact_homogeneous_shape(row@);
+        let ghost step=indexed_cooper_cut(cut,l,a,b);
+        let ghost seen=indexed_cooper_cmp_shapes(cmps@.take(i as int)).insert(zero);
+        let ghost next=seen.insert(cut);
+        proof {
+            lemma_indexed_cooper_fold_insert(seed,seen,cut,l,a,b);
+            let f=|r:HomogVec| exact_homogeneous_shape(r@);
+            let input=cmps@.take(i as int);
+            let mapped=input.map_values(f);
+            let mapped_all=cmps@.map_values(f);
+            assert(cmps@.take(i as int+1) =~= input.push(*row));
+            assert(cmps@.take(i as int+1).map_values(f) =~= mapped.push(cut));
+            lemma_indexed_seq_push_set(mapped,cut);
+            assert(indexed_cooper_cmp_shapes(cmps@.take(i as int+1)).insert(zero) =~= next);
+            assert(next.subset_of(cuts)) by {
+                assert forall|x:Shape| #[trigger] next.contains(x) implies cuts.contains(x) by {
+                    if x==cut {
+                        assert(mapped_all[i as int]==x);
+                        vstd::seq_lib::lemma_seq_contains(mapped_all,x);
+                        mapped_all.to_set_ensures();
+                        assert(a.contains(x));
+                    } else if x!=zero {
+                        mapped.to_set_ensures();
+                        assert(mapped.contains(x));
+                        let k=choose|k:int|0<=k<mapped.len() && #[trigger] mapped[k]==x;
+                        assert(mapped[k]==mapped_all[k]);
+                        vstd::seq_lib::lemma_seq_contains(mapped_all,x);
+                        mapped_all.to_set_ensures();
+                    }
+                };
+            };
+        }
+        let made=match lia_collect_cooper_cut(row,scale,cmps,mods) {
+            Ok(made)=>made,
+            Err(e)=>{
+                proof {
+                    assert(!step.ok);
+                    assert(!next.fold(seed,op).ok);
+                    lemma_indexed_cooper_fold_failed(seed,next,cuts,l,a,b);
+                }
+                return Err(e);
+            },
+        };
+        dest=match lia_merge_indexed(dest,made,false,Ghost(current),Ghost(step)) {
+            Ok(dest)=>dest,
+            Err(e)=>{
+                proof {
+                    assert(!next.fold(seed,op).ok);
+                    lemma_indexed_cooper_fold_failed(seed,next,cuts,l,a,b);
+                }
+                return Err(e);
+            },
+        };
+        proof { current=op(current,cut); }
+        i+=1;
+    }
+    assert(cmps@.take(i as int) =~= cmps@);
+    Ok(dest)
+}
+
+proof fn lemma_cooper_cut_fold_model(
+    s:Admission, cmps:Set<ScaledShape>, mods:Set<ScaledShape>,
+)
+    ensures cooper_project(s,cmps,mods)=={
+        let l=indexed_cooper_scaling(cmps.union(mods));
+        let gcs=indexed_cooper_comparisons(cmps,l);
+        let gms=indexed_cooper_congruences(mods,l);
+        let period=a_lcm(l,periods(gms));
+        let out=gcs.insert(Map::empty()).fold(drop_shape_var(s,true),indexed_cooper_fold_op(l,gcs,gms));
+        summary(out.ok && period<=MAX_LIA_ENUM_PERIOD && 2*period+1<=usize::MAX,
+            out.cmps,out.mods,out.forced,all_shape_vars(out))
+    },
+{
+}
+
+#[verifier::spinoff_prover]
+fn lia_project_with_indexed_cooper(
+    src:&IndexedShapeSummary, Ghost(model):Ghost<Admission>,
+) -> (out:Result<IndexedShapeSummary,LiaCompileError>)
+    requires src.realizes(model), admitted_shapes_wf(model),
+    ensures
+        out.is_ok() == cooper_project(model,dependent_comparisons(model.cmps),dependent_comparisons(model.mods)).ok,
+        out is Ok ==> out.unwrap().realizes(
+        cooper_project(model,dependent_comparisons(model.cmps),dependent_comparisons(model.mods))),
+{
+    broadcast use vstd::std_specs::btree::group_btree_axioms;
+    broadcast use vstd::set::group_set_lemmas;
+    let ghost c=dependent_comparisons(model.cmps);
+    let ghost m=dependent_comparisons(model.mods);
+    let ghost dep=c.union(m);
+    let ghost l=indexed_cooper_scaling(dep);
+    let ghost gcs=indexed_cooper_comparisons(c,l);
+    let ghost gms=indexed_cooper_congruences(m,l);
+    let ghost factors=indexed_cooper_coefficients(dep);
+    let ghost output=cooper_project(model,c,m);
+    let ghost period_model=a_lcm(l,periods(gms));
+    proof {
+        lemma_cooper_cut_fold_model(model,c,m);
+        lemma_indexed_cooper_magnitude_model(*src,model);
+        lemma_indexed_summary_variant(model,*src);
+        lemma_indexed_cooper_period_bounds(c,m);
+        assert forall|v:int| #[trigger] factors.contains(v) implies v>0 by {
+            let item=choose|item:ScaledShape| #[trigger] dep.contains(item) && a_abs(coeff(item.0,0))==v;
+        };
+        assert forall|item:ScaledShape| #[trigger] dep.contains(item) implies coeff(item.0,0)!=0 by {};
+        lemma_indexed_cooper_scaling(dep);
+    }
+    let Some(mags)=lia_collect_cooper_magnitudes(src) else {
+        proof {
+            let mag=choose|mag:int| #[trigger] factors.contains(mag) && mag>usize::MAX;
+            let x=choose|x:ScaledShape| #[trigger] dep.contains(x) && a_abs(coeff(x.0,0))==mag;
+            lemma_shape_divides_le(mag,l);
+            assert(period_model>=l);
+            assert(!output.ok);
+        }
+        return Err(LiaCompileError::ModulusPeriodOverflow);
+    };
+    proof {
+        assert(mags@.map(|n:usize| n as int) =~= factors);
+        lemma_spec_cooper_coef_from_native(mags@,factors);
+    }
+    let (scale,_exact)=fold_bounded_shape_periods(&mags);
+    let Some(scale)=scale else {
+        assert(l>MAX_LIA_ENUM_PERIOD && period_model>=l);
+        return Err(LiaCompileError::ModulusPeriodOverflow);
+    };
+    assert(scale as int==l && scale>0);
+    let scaling=ExactInt::from_i128(scale as i128);
+    proof {
+        assert forall|x:ScaledShape| #[trigger] c.contains(x)
+            implies shape_divides(a_abs(coeff(x.0,0)),scaling.view_int()) by { assert(dep.contains(x)); };
+        assert forall|x:ScaledShape| #[trigger] m.contains(x)
+            implies shape_divides(a_abs(coeff(x.0,0)),scaling.view_int()) by { assert(dep.contains(x)); };
+    }
+    let cmps=match lia_collect_cooper_comparisons(src,&scaling,Ghost(model)) {
+        Ok(cmps)=>cmps,
+        Err(e)=>{
+            proof {
+                let x=choose|x:ScaledShape| #[trigger] c.contains(x) && !bounded_shape(scaled_tail(x.0,l));
+                let bad=scaled_tail(x.0,l);
+                assert(gcs.contains(bad));
+                lemma_indexed_scaled_tail_nonzero_dom(x.0,l);
+                lemma_indexed_zero_cut_identity(bad);
+                lemma_indexed_cooper_cut_cmp_bad(Map::empty(),l,gcs,gms,bad);
+                lemma_indexed_cooper_bad_cut(model,c,m,Map::empty());
+            }
+            return Err(e);
+        },
+    };
+    let mods=match lia_collect_cooper_congruences(src,&scaling,Ghost(model)) {
+        Ok(mods)=>mods,
+        Err(e)=>{
+            proof {
+                let x=choose|x:ScaledShape| #[trigger] m.contains(x) && (!bounded_shape(scaled_tail(x.0,l))
+                    || l/a_abs(coeff(x.0,0))*x.1>MAX_LIA_ENUM_PERIOD);
+                let bad=(scaled_tail(x.0,l),l/a_abs(coeff(x.0,0))*x.1);
+                assert(gms.contains(bad));
+                if !bounded_shape(bad.0) {
+                    lemma_indexed_scaled_tail_nonzero_dom(x.0,l);
+                    lemma_indexed_zero_cut_identity(bad.0);
+                    lemma_indexed_cooper_cut_mod_bad(Map::empty(),l,gcs,gms,bad);
+                    lemma_indexed_cooper_bad_cut(model,c,m,Map::empty());
+                } else {
+                    assert(period_model>=bad.1);
+                    assert(!output.ok);
+                }
+            }
+            return Err(e);
+        },
+    };
+    proof {
+        assert(indexed_cooper_cmp_shapes(cmps@)==gcs);
+        assert(indexed_cooper_mod_shapes(mods@)==gms);
+        lemma_indexed_cooper_period_form(mods@,scale);
+    }
+    let all_factors=lia_collect_cooper_period_factors(&mods,scale);
+    let (period,_value)=fold_bounded_shape_periods(&all_factors);
+    let Some(p)=period else {
+        assert(period_model>MAX_LIA_ENUM_PERIOD);
+        return Err(LiaCompileError::ModulusPeriodOverflow);
+    };
+    if 2*(p as u128)+1 > usize::MAX as u128 {
+        return Err(LiaCompileError::ModulusPeriodOverflow);
+    }
+    let pass=lia_drop_indexed(src,true,Ghost(model));
+    let ghost initial=drop_shape_var(model,true);
+    let ghost folded=gcs.insert(Map::empty()).fold(initial,indexed_cooper_fold_op(l,gcs,gms));
+    let mut answer=match lia_fold_indexed_cooper(pass,&cmps,&mods,scale,Ghost(initial)) {
+        Ok(answer)=>answer,
+        Err(e)=>{
+            assert(!folded.ok);
+            return Err(e);
+        },
+    };
+    proof { lemma_cooper_cut_fold_model(model,c,m); }
+    lia_collect_all_branch_vars(&mut answer,Ghost(folded.cmps),Ghost(folded.mods));
+    proof {
+        let b=all_shape_vars(folded);
+        let facts=Admission { branch:b, ..folded };
+        assert(answer.realizes(facts));
+        lemma_indexed_summary_variant(facts,answer);
+        lemma_indexed_summary_full(answer,folded.cmps,folded.mods,folded.forced,b);
+        assert(p as int==a_lcm(l,periods(gms)));
+        assert(p<=MAX_LIA_ENUM_PERIOD && 2*p+1<=usize::MAX);
+        assert(output.ok==shape_footprint_cap(answer.flat.footprint()));
+    }
+    if answer.flat.within_limits() {
+        Ok(answer)
+    } else {
+        Err(LiaCompileError::ModulusPeriodOverflow)
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_indexed_fold_fails<T>(work:Set<T>, seed:Admission, op:spec_fn(Admission,T)->Admission)
+    requires vstd::iset::fold::is_fun_commutative(op), !seed.ok,
+        forall|a:Admission,x:T| !a.ok ==> !#[trigger] op(a,x).ok,
+    ensures !work.fold(seed,op).ok,
+    decreases work.len(),
+{
+    use vstd::iset::fold::{lemma_fold_insert, lemma_fold_empty};
+    broadcast use vstd::set::group_set_lemmas;
+    if work.len()==0 {
+        assert(work.to_iset() =~= vstd::iset::ISet::<T>::empty());
+        lemma_fold_empty(seed,op);
+    } else {
+        let v=work.choose();
+        assert(work.contains(v));
+        let next=work.remove(v);
+        assert(next.to_iset().insert(v) =~= work.to_iset());
+        lemma_fold_insert(next.to_iset(),seed,op,v);
+        lemma_indexed_fold_fails(next,seed,op);
+        assert(!op(next.fold(seed,op),v).ok);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_indexed_fold_union<T>(a:Set<T>, b:Set<T>, seed:Admission, op:spec_fn(Admission,T)->Admission)
+    requires vstd::iset::fold::is_fun_commutative(op),
+        a.disjoint(b),
+    ensures a.union(b).fold(seed,op)==b.fold(a.fold(seed,op),op),
+    decreases b.len(),
+{
+    use vstd::iset::fold::{lemma_fold_insert,lemma_fold_empty};
+    broadcast use vstd::set::group_set_lemmas;
+    if b.len()==0 {
+        assert(b.to_iset() =~= vstd::iset::ISet::<T>::empty());
+        assert(a.union(b) =~= a);
+        lemma_fold_empty(a.fold(seed,op),op);
+    } else {
+        let v=b.choose();
+        assert(b.contains(v));
+        let rest=b.remove(v);
+        assert(a.disjoint(rest));
+        assert(!a.union(rest).contains(v));
+        assert(a.union(rest).insert(v) =~= a.union(b));
+        assert(a.union(rest).to_iset().insert(v) =~= a.union(b).to_iset());
+        assert(rest.to_iset().insert(v) =~= b.to_iset());
+        lemma_fold_insert(a.union(rest).to_iset(),seed,op,v);
+        lemma_fold_insert(rest.to_iset(),a.fold(seed,op),op,v);
+        lemma_indexed_fold_union(a,rest,seed,op);
+    }
+}
+
+proof fn lemma_indexed_fold_bad_subset<T>(
+    all:Set<T>, chosen:Set<T>, seed:Admission, op:spec_fn(Admission,T)->Admission,
+)
+    requires vstd::iset::fold::is_fun_commutative(op),
+        forall|a:Admission,x:T| !a.ok ==> !#[trigger] op(a,x).ok,
+        chosen.subset_of(all), !chosen.fold(seed,op).ok,
+    ensures !all.fold(seed,op).ok,
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let rest=all.difference(chosen);
+    assert(chosen.union(rest) =~= all);
+    assert(chosen.disjoint(rest));
+    lemma_indexed_fold_union(chosen,rest,seed,op);
+    lemma_indexed_fold_fails(rest,chosen.fold(seed,op),op);
+}
+
+proof fn lemma_indexed_cooper_commute(l:int,cmps:Set<Shape>,mods:Set<ScaledShape>)
+    ensures vstd::iset::fold::is_fun_commutative(indexed_cooper_fold_op(l,cmps,mods)),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let op=indexed_cooper_fold_op(l,cmps,mods);
+    assert forall|s:Admission,x:Shape,y:Shape| #[trigger] op(op(s,x),y)==op(op(s,y),x) by {
+        let a=indexed_cooper_cut(x,l,cmps,mods);
+        let b=indexed_cooper_cut(y,l,cmps,mods);
+        lemma_shape_summary_merge_normalize(s,a,b);
+        lemma_shape_summary_merge_normalize(s,b,a);
+        assert(s.cmps.union(a.cmps).union(b.cmps) =~= s.cmps.union(b.cmps).union(a.cmps));
+        assert(s.mods.union(a.mods).union(b.mods) =~= s.mods.union(b.mods).union(a.mods));
+        assert(s.forced.union(a.forced).union(b.forced) =~= s.forced.union(b.forced).union(a.forced));
+        assert(s.branch.union(a.branch).union(b.branch) =~= s.branch.union(b.branch).union(a.branch));
+    };
+}
+
+proof fn lemma_indexed_cooper_fold_failed(
+    seed:Admission, seen:Set<Shape>, all:Set<Shape>, l:int, cmps:Set<Shape>, mods:Set<ScaledShape>,
+)
+    requires seen.subset_of(all), !seen.fold(seed,indexed_cooper_fold_op(l,cmps,mods)).ok,
+    ensures !all.fold(seed,indexed_cooper_fold_op(l,cmps,mods)).ok,
+{
+    let op=indexed_cooper_fold_op(l,cmps,mods);
+    lemma_indexed_cooper_commute(l,cmps,mods);
+    assert forall|a:Admission,v:Shape| !a.ok implies !#[trigger] op(a,v).ok by {};
+    lemma_indexed_fold_bad_subset(all,seen,seed,op);
+}
+
+proof fn lemma_indexed_cooper_cut_cmp_bad(cut:Shape,l:int,cmps:Set<Shape>,mods:Set<ScaledShape>,row:Shape)
+    requires cmps.contains(row), !bounded_shape(combine_shape(1,row,-1,cut)),
+    ensures !indexed_cooper_cut(cut,l,cmps,mods).ok,
+{
+    let f=|v:Shape| {
+        let d=combine_shape(1,v,-1,cut);
+        (d,clamped_scale(d,l))
+    };
+    assert(cmps.map(f).contains(f(row)));
+    assert(f(row).0.len()>0);
+    assert(indexed_cooper_cut(cut,l,cmps,mods).cmps.contains(f(row)));
+}
+
+proof fn lemma_indexed_cooper_cut_mod_bad(cut:Shape,l:int,cmps:Set<Shape>,mods:Set<ScaledShape>,row:ScaledShape)
+    requires mods.contains(row), !bounded_shape(combine_shape(1,row.0,-1,cut)),
+    ensures !indexed_cooper_cut(cut,l,cmps,mods).ok,
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let f=|x:ScaledShape| (combine_shape(1,x.0,-1,cut),x.1);
+    let extra=(combine_shape(1,Map::empty(),-1,cut),l);
+    let raw=mods.map(f);
+    let all=if l>1 {raw.insert(extra)} else {raw};
+    assert(raw.contains(f(row)));
+    assert(all.contains(f(row)));
+}
+
+proof fn lemma_indexed_negated_cut_bounded(cut:Shape)
+    requires bounded_shape(cut),
+    ensures bounded_shape(combine_shape(1,Map::empty(),-1,cut)),
+{
+    let out=combine_shape(1,Map::empty(),-1,cut);
+    assert forall|i:int| #[trigger] out.dom().contains(i) implies a_abs(out[i])<=i128::MAX by {
+        assert(cut.dom().contains(i));
+        lemma_combine_shape_coeff(Map::empty(),cut,1,-1,i);
+        assert(a_abs(out[i])==a_abs(cut[i]));
+    };
+}
+
+proof fn lemma_indexed_zero_cut_identity(row:Shape)
+    requires forall|k:int| #[trigger] row.dom().contains(k) ==> row[k]!=0,
+    ensures combine_shape(1,row,-1,Map::empty()) == row,
+{
+    let out=combine_shape(1,row,-1,Map::empty());
+    assert forall|i:int| #[trigger] out.dom().contains(i) || #[trigger] row.dom().contains(i)
+        implies out.dom().contains(i) && row.dom().contains(i) && row[i]==out[i] by {
+        lemma_combine_shape_coeff(row,Map::empty(),1,-1,i);
+    };
+    assert(out =~= row);
+}
+
+proof fn lemma_indexed_scaled_tail_nonzero_dom(row:Shape, l:int)
+    ensures forall|k:int| #[trigger] scaled_tail(row,l).dom().contains(k) ==> scaled_tail(row,l)[k]!=0,
+{
+    let c=coeff(row,0);
+    let q=if c>0 {l/c} else {-(l/(-c))};
+    let out=scaled_tail(row,l);
+    let a=tail_shape(row);
+    let b=Map::<int,int>::empty();
+    assert(out==combine_shape(q,a,0,b));
+    assert forall|k:int| #[trigger] out.dom().contains(k) implies out[k]!=0 by {
+        assert(coeff(out,k)==out[k]);
+        lemma_combine_shape_coeff(a,b,q,0,k);
+    };
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_indexed_cooper_period_bounds(c:Set<ScaledShape>,m:Set<ScaledShape>)
+    requires forall|x:ScaledShape| #[trigger] c.contains(x) ==> coeff(x.0,0)!=0,
+        forall|x:ScaledShape| #[trigger] m.contains(x) ==> coeff(x.0,0)!=0 && x.1>0,
+    ensures ({
+        let l=indexed_cooper_scaling(c.union(m));
+        let mods=indexed_cooper_congruences(m,l);
+        let p=a_lcm(l,periods(mods));
+        &&& p>=l && l>0
+        &&& forall|y:ScaledShape| #[trigger] mods.contains(y) ==> 0<y.1<=p
+    }),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let all=c.union(m);
+    let l=indexed_cooper_scaling(all);
+    let mods=indexed_cooper_congruences(m,l);
+    let f=|x:ScaledShape| (scaled_tail(x.0,l),l/a_abs(coeff(x.0,0))*x.1);
+    let g=|x:ScaledShape| x.1;
+    assert forall|x:ScaledShape| #[trigger] all.contains(x) implies coeff(x.0,0)!=0 by {};
+    lemma_indexed_cooper_scaling(all);
+    assert forall|y:ScaledShape| #[trigger] mods.contains(y) implies y.1>0 by {
+        let x=choose|x:ScaledShape| #[trigger] m.contains(x) && f(x)==y;
+        assert(all.contains(x));
+        let mag=a_abs(coeff(x.0,0));
+        let q=l/mag;
+        lemma_shape_divides(mag,l);
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(l,mag);
+        assert(q>0) by (nonlinear_arith) requires l>0,mag>0,l==mag*q;
+        assert(y.1>0) by (nonlinear_arith) requires y.1==q*x.1,q>0,x.1>0;
+    };
+    lemma_periods_shape_lcm_fold(mods);
+    let t=periods(mods);
+    let p=a_lcm(l,t);
+    lemma_positive_set_lcm(mods,g,t);
+    vstd::arithmetic::div_mod::lemma_mod_self_0(t);
+    lemma_shape_divides(t,t);
+    lemma_positive_shape_lcm_divides(l,t,p);
+    lemma_shape_divides_le(l,p);
+    assert forall|y:ScaledShape| #[trigger] mods.contains(y) implies y.1<=p by {
+        assert(shape_divides(y.1,t));
+        lemma_shape_divides_trans(y.1,t,p);
+        lemma_shape_divides_le(y.1,p);
+    };
+}
+proof fn lemma_indexed_cooper_bad_cut(
+    model:Admission, cmps:Set<ScaledShape>, mods:Set<ScaledShape>, cut:Shape,
+)
+    requires ({
+        let l=indexed_cooper_scaling(cmps.union(mods));
+        let gcs=indexed_cooper_comparisons(cmps,l);
+        let gms=indexed_cooper_congruences(mods,l);
+        &&& gcs.insert(Map::empty()).contains(cut)
+        &&& !indexed_cooper_cut(cut,l,gcs,gms).ok
+    }),
+    ensures !cooper_project(model,cmps,mods).ok,
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let l=indexed_cooper_scaling(cmps.union(mods));
+    let gcs=indexed_cooper_comparisons(cmps,l);
+    let gms=indexed_cooper_congruences(mods,l);
+    let op=indexed_cooper_fold_op(l,gcs,gms);
+    let seed=drop_shape_var(model,true);
+    let empty=Set::<Shape>::empty();
+    let seen=set![cut];
+    let all=gcs.insert(Map::empty());
+    assert(empty.to_iset() =~= vstd::iset::ISet::<Shape>::empty());
+    vstd::iset::fold::lemma_fold_empty(seed,op);
+    lemma_indexed_cooper_fold_insert(seed,empty,cut,l,gcs,gms);
+    assert(seen.subset_of(all));
+    assert(!seen.fold(seed,op).ok);
+    lemma_indexed_cooper_fold_failed(seed,seen,all,l,gcs,gms);
+    lemma_cooper_cut_fold_model(model,cmps,mods);
 }
 
 spec fn relation_footprint(args: Seq<ConstIntAffineExpr>) -> ShapeFootprint {
@@ -16408,7 +18026,9 @@ fn lia_next_affine_admission<'a>(stack: &mut Vec<&'a LiaExecutableQuery>)
     -> (res: Result<Option<(&'a LiaQueryPlan, Vec<BinderKind>)>, LiaCompileError>)
     ensures
         match res {
-            Ok(Some((p, binders))) => (pending_lia_admission(old(stack)@)
+            Ok(Some((p, binders))) =>
+                lia_admission_pending_weight(final(stack)@) < lia_admission_pending_weight(old(stack)@)
+                && (pending_lia_admission(old(stack)@)
                 == (affine_summary(*p, affine_binder_view(binders@)).ok && pending_lia_admission(final(stack)@)))
                 && (forall|i: int| 0 <= i < binders@.len() ==> #[trigger] binders@[i] == BinderKind::Adom),
             Ok(None) => pending_lia_admission(old(stack)@) && final(stack)@.len() == 0,
@@ -16419,6 +18039,7 @@ fn lia_next_affine_admission<'a>(stack: &mut Vec<&'a LiaExecutableQuery>)
     loop
         invariant
             initial == old(stack)@,
+            lia_admission_pending_weight(stack@) <= lia_admission_pending_weight(initial),
             pending_lia_admission(stack@) == pending_lia_admission(initial),
         decreases lia_admission_pending_weight(stack@),
     {
@@ -16448,13 +18069,144 @@ fn lia_next_affine_admission<'a>(stack: &mut Vec<&'a LiaExecutableQuery>)
     }
 }
 
+spec fn indexed_finish_allowed(q: LiaQueryPlan) -> bool {
+    match q {
+        LiaQueryPlan::Atom(_) | LiaQueryPlan::Rel{..} | LiaQueryPlan::Tp(_) => false,
+        LiaQueryPlan::Neg(p) => !matches!(*p,LiaQueryPlan::Atom(ConstIntAtom::Cmp{op:CmpOp::Ne,..})),
+        _ => true,
+    }
+}
+
+spec fn indexed_frame_admitted(frame: SummaryFrame<'_>) -> bool {
+    match frame {
+        SummaryFrame::Visit(q,_,mask) | SummaryFrame::Finish(q,_,mask) =>
+            affine_summary(*q,mask@).ok,
+    }
+}
+
+spec fn indexed_admission_prefix(todo:Seq<SummaryFrame<'_>>, root_accepted:bool) -> bool {
+    (forall|i:int| 0<=i<todo.len() ==> match #[trigger] todo[i] {
+        SummaryFrame::Finish(q,_,_) => indexed_finish_allowed(*q),
+        _ => true,
+    })
+    && (root_accepted ==> forall|i:int| 0<=i<todo.len()
+        ==> indexed_frame_admitted(#[trigger] todo[i]))
+}
+
+proof fn lemma_indexed_admission_push(todo:Seq<SummaryFrame<'_>>, frame:SummaryFrame<'_>, root:bool)
+    ensures indexed_admission_prefix(todo.push(frame),root)
+        == (indexed_admission_prefix(todo,root) &&
+            (match frame { SummaryFrame::Finish(q,_,_) => indexed_finish_allowed(*q), _=>true })
+            && (root ==> indexed_frame_admitted(frame))),
+{
+    let next=todo.push(frame);
+    assert(next[todo.len() as int]==frame);
+    if indexed_admission_prefix(next,root) {
+        assert forall|i:int| 0<=i<todo.len() implies match #[trigger] todo[i] {
+            SummaryFrame::Finish(q,_,_) => indexed_finish_allowed(*q),
+            _=>true,
+        } by { assert(todo[i]==next[i]); };
+        if root {
+            assert forall|i:int| 0<=i<todo.len() implies indexed_frame_admitted(#[trigger] todo[i]) by {
+                assert(todo[i]==next[i]);
+            };
+        }
+    }
+    if indexed_admission_prefix(todo,root) &&
+        (match frame { SummaryFrame::Finish(q,_,_) => indexed_finish_allowed(*q), _=>true })
+        && (root ==> indexed_frame_admitted(frame)) {
+        assert forall|i:int| 0<=i<next.len() implies match #[trigger] next[i] {
+            SummaryFrame::Finish(q,_,_) => indexed_finish_allowed(*q),
+            _=>true,
+        } by { if i<todo.len() { assert(next[i]==todo[i]); } };
+        if root {
+            assert forall|i:int| 0<=i<next.len() implies indexed_frame_admitted(#[trigger] next[i]) by {
+                if i<todo.len() { assert(next[i]==todo[i]); }
+            };
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_indexed_children_accepted(node:LiaQueryPlan,b:Seq<bool>)
+    requires affine_summary(node,b).ok, indexed_finish_allowed(node),
+    ensures forall|i:int| 0<=i<indexed_child_sources(node,b).len()
+        ==> affine_summary((#[trigger] indexed_child_sources(node,b)[i]).0,
+            indexed_child_sources(node,b)[i].1).ok,
+{
+    let src=indexed_child_sources(node,b);
+    let result=affine_summary(node,b);
+    match node {
+        LiaQueryPlan::Project(p)=>{
+            let child=affine_summary(*p,seq![true]+b);
+            if !child.ok {
+                assert(result==no_shapes(false));
+            }
+        },
+        LiaQueryPlan::Adom(p)=>{
+            let child=affine_summary(*p,seq![false]+b);
+            assert(result==clear_equalities(drop_shape_var(child,false),true));
+            assert(child.ok);
+        },
+        LiaQueryPlan::Neg(p)=>{
+            assert(result==clear_equalities(affine_summary(*p,b),true));
+        },
+        _=>{},
+    }
+    assert forall|i:int| 0<=i<src.len() implies affine_summary((#[trigger] src[i]).0,src[i].1).ok by {
+        match node {
+            LiaQueryPlan::Conj(p,q) | LiaQueryPlan::Disj(p,q) | LiaQueryPlan::Since(_,p,q)
+                | LiaQueryPlan::Until(_,p,q)=>{
+                if i==0 { assert(src[i]==(*p,b)); }
+                else { assert(i==1 && src[i]==(*q,b)); }
+            },
+            _ => { assert(i==0); },
+        }
+    };
+}
+
+#[verifier::spinoff_prover]
+fn lia_exec_admission_verified(exec:&LiaExecutableQuery) -> (valid:bool)
+    ensures valid==lia_query_wf_spec(*exec),
+{
+    let mut stack=Vec::new();
+    proof { lemma_pending_lia_push(stack@,exec); }
+    stack.push(exec);
+    loop
+        invariant pending_lia_admission(stack@)==lia_query_wf_spec(*exec),
+        decreases lia_admission_pending_weight(stack@),
+    {
+        let ghost prior=stack@;
+        match lia_next_affine_admission(&mut stack) {
+            Ok(Some((plan,binders)))=>{
+                proof {
+                    let b=affine_binder_view(binders@);
+                    assert(!b.contains(true)) by {
+                        if b.contains(true) {
+                            let j=choose|j:int| 0<=j<b.len() && #[trigger] b[j];
+                            assert(binders@[binders@.len() as int-1-j] == BinderKind::Adom);
+                        }
+                    };
+                }
+                let accepted=match lia_try_flat_shapes(plan,&binders) {
+                    Some(accepted)=>accepted,
+                    None=>lia_try_indexed_shapes(plan,&binders).is_some(),
+                };
+                if !accepted { return false; }
+                assert(pending_lia_admission(stack@)==pending_lia_admission(prior));
+            },
+            Ok(None)=>return true,
+            Err(_)=>return false,
+        }
+    }
+}
+
 /// Runtime well-formedness check verifying all intervals and moduli in `q`.
-#[verifier::external_body]
 pub fn lia_query_is_wf(q: &LiaExecutableQuery) -> (b: bool)
     ensures
         b == lia_query_wf_spec(*q),
 {
-    q.is_wf()
+    lia_exec_admission_verified(q)
 }
 
 /// Trace-independent Presburger CTRA plan with certified finite horizon (`CRV.LiaCTRAPlan`).
@@ -19531,11 +21283,11 @@ fn lia_eval_collect_cuts(formula:&BoolLIA, Ghost(period):Ghost<int>) -> (out:Vec
                     assert(lia_cut_pending_equal(prior,x,y));
                 }
             },
-            BoolLIA::Congr(c)=>{
+            BoolLIA::Congr(_c)=>{
                 assert forall|x:int,y:int| x%period==y%period && #[trigger] lia_same_cut_order(values@,x,y)
                     && lia_cut_pending_equal(rest,x,y)
                     implies lia_eval_bool(*formula,x)==lia_eval_bool(*formula,y) by {
-                    lemma_lia_period_mod_value(*c,period,x,y);
+                    lemma_lia_period_mod_value(*_c,period,x,y);
                     assert(lia_cut_pending_equal(prior,x,y));
                 }
             },
@@ -19849,7 +21601,7 @@ fn lia_eval_linear_congr_solution(a:&ExactInt,rhs:&ExactInt,m:&ExactInt) -> (out
         None=>forall|z:int| (#[trigger] ((a.view_int()*z-rhs.view_int())%m.view_int()))!=0,
     },
 {
-    let (g,u,v)=lia_eval_extended_gcd(a,m);
+    let (g,u,_v)=lia_eval_extended_gcd(a,m);
     let (b,r)=rhs.div_rem_euclid_pos(&g);
     if !r.is_zero() {
         proof {
@@ -19864,11 +21616,11 @@ fn lia_eval_linear_congr_solution(a:&ExactInt,rhs:&ExactInt,m:&ExactInt) -> (out
         }
         return None;
     }
-    let (step,remainder)=m.div_rem_euclid_pos(&g);
+    let (step,_remainder)=m.div_rem_euclid_pos(&g);
     proof {
         lemma_shape_divides(g.view_int(),rhs.view_int());
         lemma_shape_divides(g.view_int(),m.view_int());
-        assert(remainder.view_int()==0);
+        assert(_remainder.view_int()==0);
         assert(step.view_int()>0) by (nonlinear_arith)
             requires m.view_int()>0,g.view_int()>0,m.view_int()==g.view_int()*step.view_int();
     }
@@ -19876,7 +21628,7 @@ fn lia_eval_linear_congr_solution(a:&ExactInt,rhs:&ExactInt,m:&ExactInt) -> (out
     let (_,residue)=raw.div_rem_euclid_pos(&step);
     let p=LiaProgression {residue,step};
     assert forall|z:int| #[trigger] p.contains(z) == ((a.view_int()*z-rhs.view_int())%m.view_int()==0) by {
-        lemma_lia_congr_reduced(a.view_int(),rhs.view_int(),m.view_int(),g.view_int(),u.view_int(),v.view_int(),z);
+        lemma_lia_congr_reduced(a.view_int(),rhs.view_int(),m.view_int(),g.view_int(),u.view_int(),_v.view_int(),z);
         vstd::arithmetic::div_mod::lemma_mod_equivalence(z,raw.view_int(),p.step.view_int());
     }
     Some(p)
@@ -20711,6 +22463,2327 @@ proof fn lemma_lia_period_has_moduli(p:BoolLIA,budget:int)
             lemma_lia_period_has_moduli(*q,budget);
         },
         _=>{},
+    }
+}
+
+spec fn lia_inst_holes(subs:Seq<Option<ExactInt>>) -> nat
+    decreases subs.len(),
+{
+    if subs.len()==0 {0}
+    else { lia_inst_holes(subs.drop_last()) + if subs.last().is_none() {1nat} else {0nat} }
+}
+
+proof fn lemma_lia_inst_holes_push(subs:Seq<Option<ExactInt>>,value:Option<ExactInt>)
+    ensures lia_inst_holes(subs.push(value))==lia_inst_holes(subs)+if value.is_none() {1nat} else {0nat},
+{
+    assert(subs.push(value).drop_last() =~= subs);
+}
+
+proof fn lemma_lia_inst_holes_bound(subs:Seq<Option<ExactInt>>)
+    ensures lia_inst_holes(subs)<=subs.len(),
+    decreases subs.len(),
+{
+    if subs.len()>0 {
+        lemma_lia_inst_holes_bound(subs.drop_last());
+    }
+}
+
+fn lia_inst_suffix_holes(subs:&[Option<ExactInt>],first:usize) -> (holes:usize)
+    requires first<=subs@.len(),
+    ensures holes==lia_inst_holes(subs@.skip(first as int)),holes<=subs@.len()-first,
+{
+    let mut holes=0usize;
+    let mut i=first;
+    assert(subs@.subrange(first as int,first as int) =~= Seq::<Option<ExactInt>>::empty());
+    while i<subs.len()
+        invariant first<=i<=subs@.len(),holes<=i-first,
+            holes==lia_inst_holes(subs@.subrange(first as int,i as int)),
+        decreases subs@.len()-i,
+    {
+        proof {
+            let prev=subs@.subrange(first as int,i as int);
+            let next=subs@.subrange(first as int,i as int+1);
+            assert(next =~= prev.push(subs@[i as int]));
+            lemma_lia_inst_holes_push(prev,subs@[i as int]);
+        }
+        if subs[i].is_none() { holes+=1; }
+        i+=1;
+    }
+    assert(subs@.subrange(first as int,i as int) =~= subs@.skip(first as int));
+    holes
+}
+
+spec fn lia_inst_var(subs:Seq<Option<ExactInt>>,v:usize) -> ConstIntAffineExpr {
+    if v<subs.len() {
+        let i=subs.len() as int-1-v as int;
+        match subs[i] {
+            Some(x)=>ConstIntAffineExpr::Const(x),
+            None=>ConstIntAffineExpr::Var(lia_inst_holes(subs.skip(i+1)) as usize),
+        }
+    } else {
+        ConstIntAffineExpr::Var((lia_inst_holes(subs)+v as nat-subs.len()) as usize)
+    }
+}
+
+fn lia_inst_resolve_var(v:usize,subs:&[Option<ExactInt>]) -> (out:ConstIntAffineExpr)
+    ensures out==lia_inst_var(subs@,v),
+{
+    if v<subs.len() {
+        let i=subs.len()-1-v;
+        match &subs[i] {
+            Some(value)=>ConstIntAffineExpr::Const(value.clone_int()),
+            None=>ConstIntAffineExpr::Var(lia_inst_suffix_holes(subs,i+1)),
+        }
+    } else {
+        let holes=lia_inst_suffix_holes(subs,0);
+        assert(subs@.skip(0) =~= subs@);
+        ConstIntAffineExpr::Var(holes+(v-subs.len()))
+    }
+}
+
+spec fn lia_inst_dense_at(e:Seq<int>,i:int) -> int {
+    if 0<=i<e.len() {e[i]} else {0}
+}
+
+spec fn lia_inst_value(subs:Seq<Option<ExactInt>>,e:Seq<int>,v:int) -> int {
+    if 0<=v<subs.len() {
+        let i=subs.len() as int-1-v;
+        match subs[i] {
+            Some(x)=>x.view_int(),
+            None=>lia_inst_dense_at(e,lia_inst_holes(subs.skip(i+1)) as int),
+        }
+    } else {
+        lia_inst_dense_at(e,lia_inst_holes(subs) as int+v-subs.len() as int)
+    }
+}
+
+spec fn lia_inst_env(subs:Seq<Option<ExactInt>>,e:Seq<int>) -> Seq<int> {
+    Seq::new(subs.len() + (e.len()-lia_inst_holes(subs)) as nat, |v:int| lia_inst_value(subs,e,v))
+}
+
+proof fn lemma_lia_inst_var_eval(subs:Seq<Option<ExactInt>>,e:Seq<int>,v:usize)
+    ensures presburger_eval_affine(lia_inst_var(subs,v),e)==presburger_env_at(lia_inst_env(subs,e),v),
+{
+    if v<subs.len() {
+        let i=subs.len() as int-1-v as int;
+        let suffix=subs.skip(i+1);
+        assert(suffix.len()==v);
+        lemma_lia_inst_holes_bound(suffix);
+        assert(lia_inst_var(subs,v)==match subs[i] {
+            Some(x)=>ConstIntAffineExpr::Const(x),
+            None=>ConstIntAffineExpr::Var(lia_inst_holes(suffix) as usize),
+        });
+    } else {
+        lemma_lia_inst_holes_bound(subs);
+    }
+    assert(presburger_eval_affine(lia_inst_var(subs,v),e)==lia_inst_value(subs,e,v as int));
+    if v<lia_inst_env(subs,e).len() {
+        assert(lia_inst_env(subs,e)[v as int]==lia_inst_value(subs,e,v as int));
+    } else {
+        let target=lia_inst_holes(subs) as int+v as int-subs.len() as int;
+        assert(target>=e.len());
+    }
+}
+
+proof fn lemma_lia_inst_subs_extended(
+    subs:Seq<Option<ExactInt>>,value:Option<ExactInt>,e:Seq<int>,z:int,
+)
+    requires value.is_some() ==> value.unwrap().view_int()==z,
+    ensures lia_inst_env(subs.push(value),if value.is_none() {seq![z]+e} else {e})
+        =~= seq![z]+lia_inst_env(subs,e),
+{
+    let dst=subs.push(value);
+    let dst_e=if value.is_none() {seq![z]+e} else {e};
+    let old=lia_inst_env(subs,e);
+    let target=lia_inst_env(dst,dst_e);
+    lemma_lia_inst_holes_push(subs,value);
+    assert(target.len()==old.len()+1);
+    assert forall|i:int| 0<=i<target.len() implies #[trigger] target[i]==(seq![z]+old)[i] by {
+        if i==0 {
+            if value.is_none() {
+                assert(dst.skip(dst.len() as int) =~= Seq::<Option<ExactInt>>::empty());
+                assert(dst_e[0]==z);
+            }
+            assert(dst.last()==value);
+            assert(lia_inst_value(dst,dst_e,0)==z);
+        } else {
+            let prev=i-1;
+            if prev<subs.len() {
+                let j=subs.len() as int-1-prev;
+                assert(dst[j]==subs[j]);
+                assert(dst.skip(j+1) =~= subs.skip(j+1).push(value));
+                lemma_lia_inst_holes_push(subs.skip(j+1),value);
+                let old_idx=lia_inst_holes(subs.skip(j+1)) as int;
+                if value.is_none() && old_idx<e.len() {
+                    assert(dst_e[old_idx+1]==e[old_idx]);
+                }
+            } else {
+                lemma_lia_inst_holes_bound(subs);
+                let old_idx=lia_inst_holes(subs) as int+prev-subs.len() as int;
+                if value.is_none() && old_idx<e.len() {
+                    assert(dst_e[old_idx+1]==e[old_idx]);
+                }
+            }
+            assert(lia_inst_value(dst,dst_e,i)==lia_inst_value(subs,e,i-1));
+        }
+    }
+}
+
+enum LiaInstAffineOp<'a> {
+    Scale(&'a ExactInt),
+    Left(bool,&'a ConstIntAffineExpr),
+    Right(bool,ConstIntAffineExpr),
+}
+
+spec fn lia_inst_affine_binary(sub:bool,l:int,r:int) -> int {
+    if sub {l-r} else {l+r}
+}
+
+spec fn lia_inst_affine_apply(work:Seq<LiaInstAffineOp>,b:int,old:Seq<int>,new:Seq<int>) -> int
+    decreases work.len(),
+{
+    if work.len()==0 { b } else {
+        let next=match work.last() {
+            LiaInstAffineOp::Scale(v) => v.view_int()*b,
+            LiaInstAffineOp::Left(sub,r) => lia_inst_affine_binary(sub,b,presburger_eval_affine(*r,old)),
+            LiaInstAffineOp::Right(sub,l) => lia_inst_affine_binary(sub,presburger_eval_affine(l,new),b),
+        };
+        lia_inst_affine_apply(work.drop_last(),next,old,new)
+    }
+}
+
+spec fn lia_inst_affine_work(work:Seq<LiaInstAffineOp>) -> nat
+    decreases work.len(),
+{
+    if work.len()==0 {0} else { lia_inst_affine_work(work.drop_last())+match work.last() {
+        LiaInstAffineOp::Left(_,p)=>2+3*lia_arity_expr_weight(*p),
+        _=>1nat,
+    }}
+}
+
+proof fn lemma_lia_inst_affine_push(work:Seq<LiaInstAffineOp>,op:LiaInstAffineOp)
+    ensures
+        lia_inst_affine_work(work.push(op)) == lia_inst_affine_work(work)+match op {
+            LiaInstAffineOp::Left(_,p)=>2+3*lia_arity_expr_weight(*p),
+            _=>1nat,
+        },
+        forall|x:int,o:Seq<int>,e:Seq<int>| #[trigger] lia_inst_affine_apply(work.push(op),x,o,e)
+            == lia_inst_affine_apply(work,match op {
+                LiaInstAffineOp::Scale(v)=>v.view_int()*x,
+                LiaInstAffineOp::Left(sub,r)=>lia_inst_affine_binary(sub,x,presburger_eval_affine(*r,o)),
+                LiaInstAffineOp::Right(sub,l)=>lia_inst_affine_binary(sub,presburger_eval_affine(l,e),x),
+            },o,e),
+{
+    assert(work.push(op).drop_last() =~= work);
+}
+
+fn lia_inst_scale(c:&ExactInt,v:ConstIntAffineExpr) -> (out:ConstIntAffineExpr)
+    ensures forall|e:Seq<int>| #[trigger] presburger_eval_affine(out,e)
+        ==c.view_int()*presburger_eval_affine(v,e),
+{
+    if let ConstIntAffineExpr::Const(value)=&v {
+        ConstIntAffineExpr::Const(c.mul(value))
+    } else {
+        ConstIntAffineExpr::Smul(c.clone_int(),Box::new(v))
+    }
+}
+
+fn lia_inst_arithmetic(sub:bool,l:ConstIntAffineExpr,r:ConstIntAffineExpr) -> (out:ConstIntAffineExpr)
+    ensures forall|e:Seq<int>| #[trigger] presburger_eval_affine(out,e)
+        ==lia_inst_affine_binary(sub,presburger_eval_affine(l,e),presburger_eval_affine(r,e)),
+{
+    if let (ConstIntAffineExpr::Const(a),ConstIntAffineExpr::Const(b))=(&l,&r) {
+        ConstIntAffineExpr::Const(if sub {a.sub(b)} else {a.add(b)})
+    } else if sub {
+        ConstIntAffineExpr::Sub(Box::new(l),Box::new(r))
+    } else {
+        ConstIntAffineExpr::Add(Box::new(l),Box::new(r))
+    }
+}
+
+#[verifier::spinoff_prover]
+fn lia_inst_affine(source:&ConstIntAffineExpr,subs:&[Option<ExactInt>]) -> (out:ConstIntAffineExpr)
+    ensures
+        forall|e:Seq<int>| #[trigger] presburger_eval_affine(out,e)
+            == presburger_eval_affine(*source,lia_inst_env(subs@,e)),
+{
+    let mut work:Vec<LiaInstAffineOp>=Vec::new();
+    let mut next=Some(source);
+    let mut value=ConstIntAffineExpr::Const(ExactInt::zero());
+    loop
+        invariant
+            forall|e:Seq<int>| #![trigger presburger_eval_affine(*source,lia_inst_env(subs@,e))] {
+                let old=lia_inst_env(subs@,e);
+                let v=match next {
+                    Some(p)=>presburger_eval_affine(*p,old),
+                    None=>presburger_eval_affine(value,e),
+                };
+                lia_inst_affine_apply(work@,v,old,e)==presburger_eval_affine(*source,old)
+            },
+        decreases lia_inst_affine_work(work@)+match next { Some(p)=>3*lia_arity_expr_weight(*p),None=>0nat },
+    {
+        let ghost prior=work@;
+        if let Some(node)=next {
+            next=None;
+            match node {
+                ConstIntAffineExpr::Const(c)=>value=ConstIntAffineExpr::Const(c.clone_int()),
+                ConstIntAffineExpr::Var(v)=>{
+                    value=lia_inst_resolve_var(*v,subs);
+                    assert forall|e:Seq<int>| #[trigger] presburger_eval_affine(value,e)
+                        == presburger_eval_affine(*node,lia_inst_env(subs@,e)) by {
+                        lemma_lia_inst_var_eval(subs@,e,*v);
+                    }
+                },
+                ConstIntAffineExpr::Smul(c,p)=>{
+                    let f=LiaInstAffineOp::Scale(c);
+                    proof { lemma_lia_inst_affine_push(prior,f); }
+                    work.push(f);
+                    next=Some(&**p);
+                },
+                ConstIntAffineExpr::Add(l,r) | ConstIntAffineExpr::Sub(l,r)=>{
+                    let f=LiaInstAffineOp::Left(matches!(node,ConstIntAffineExpr::Sub(_, _)),&**r);
+                    proof { lemma_lia_inst_affine_push(prior,f); }
+                    work.push(f);
+                    next=Some(&**l);
+                },
+            }
+        } else if work.len()==0 {
+            assert forall|e:Seq<int>| #[trigger] presburger_eval_affine(value,e)
+                == presburger_eval_affine(*source,lia_inst_env(subs@,e)) by {
+                assert(lia_inst_affine_apply(prior,presburger_eval_affine(value,e),lia_inst_env(subs@,e),e)
+                    == presburger_eval_affine(*source,lia_inst_env(subs@,e)));
+            }
+            return value;
+        } else {
+            let op=work.pop().unwrap();
+            let ghost rest=work@;
+            proof {
+                assert(prior =~= rest.push(op));
+                lemma_lia_inst_affine_push(rest,op);
+            }
+            match op {
+                LiaInstAffineOp::Scale(c)=>value=lia_inst_scale(c,value),
+                LiaInstAffineOp::Left(sub,r)=>{
+                    let inner=LiaInstAffineOp::Right(sub,value);
+                    proof { lemma_lia_inst_affine_push(rest,inner); }
+                    work.push(inner);
+                    next=Some(r);
+                    value=ConstIntAffineExpr::Const(ExactInt::zero());
+                },
+                LiaInstAffineOp::Right(sub,l)=>{
+                    value=lia_inst_arithmetic(sub,l,value);
+                },
+            }
+        }
+    }
+}
+
+fn lia_inst_initial_env(env:&[ExactInt]) -> (out:Vec<Option<ExactInt>>)
+    ensures
+        out@.len()==env@.len(),
+        lia_inst_holes(out@)==0,
+        lia_inst_env(out@,Seq::empty()) =~= axis_values(env@),
+{
+    let mut out:Vec<Option<ExactInt>>=Vec::with_capacity(env.len());
+    let mut i=env.len();
+    while i>0
+        invariant
+            i<=env@.len(),out@.len()==env@.len()-i,
+            lia_inst_holes(out@)==0,
+            forall|j:int| 0<=j<out@.len() ==> (#[trigger] out@[j])==Some(env@[env@.len() as int-1-j]),
+        decreases i,
+    {
+        i-=1;
+        let v=Some(env[i].clone_int());
+        proof { lemma_lia_inst_holes_push(out@,v); }
+        out.push(v);
+    }
+    proof {
+        let model=axis_values(env@);
+        let empty=Seq::<int>::empty();
+        assert(lia_inst_env(out@,empty).len()==model.len());
+        assert forall|k:int| 0<=k<model.len() implies #[trigger] lia_inst_env(out@,empty)[k]==model[k] by {
+            let j=out@.len() as int-1-k;
+            assert(out@[j]==Some(env@[k]));
+            assert(lia_inst_value(out@,empty,k)==env@[k].view_int());
+        }
+    }
+    out
+}
+proof fn lemma_lia_cooper_cmp_axis(op:CmpOp,a:int,b:int,c:int,d:int,z:int)
+    ensures cmp_eval_int_spec(op,a*z+c,b*z+d)==cmp_eval_int_spec(op,(a-b)*z,d-c),
+{
+    assert(a*z+c-(b*z+d)==(a-b)*z-(d-c)) by (nonlinear_arith);
+    match op {
+        CmpOp::Eq=>{},CmpOp::Ne=>{},CmpOp::Lt=>{},CmpOp::Le=>{},CmpOp::Gt=>{},CmpOp::Ge=>{},
+    }
+}
+
+fn lia_cooper_axis_leaf(root:&CooperQf,env:&[ExactInt]) -> (out:Option<BoolLIA>)
+    requires matches!(*root,CooperQf::Atom(_) | CooperQf::Divides {..}),
+    ensures out.is_some() ==> forall|z:int| #[trigger] lia_eval_bool(out.unwrap(),z)==
+        lia_qf_eval(*root,seq![z]+axis_values(env@)),
+{
+    let ghost e=axis_values(env@);
+    let p=match root {
+        CooperQf::Atom(ConstIntAtom::Cmp {op,lhs,rhs})=>{
+            let (a,c)=affine_axis(lhs,env);
+            let (b,d)=affine_axis(rhs,env);
+            let p=BoolLIA::Cmp(LinearIntAtom1D{a:a.sub(&b),b:d.sub(&c),op:*op});
+            proof {
+                assert forall|z:int| #[trigger] lia_eval_bool(p,z)==lia_qf_eval(*root,seq![z]+e) by {
+                    lemma_lia_cooper_cmp_axis(*op,a.view_int(),b.view_int(),c.view_int(),d.view_int(),z);
+                }
+            }
+            p
+        },
+        CooperQf::Atom(ConstIntAtom::Congr {expr,modulus,rem})=>{
+            if *modulus==0 {
+                return Some(BoolLIA::Guard(false));
+            }
+            let (a,b)=affine_axis(expr,env);
+            BoolLIA::Congr(CongrIntAtom1D{a,b,modulus:*modulus,rem:rem.clone_int()})
+        },
+        CooperQf::Divides{modulus,expr}=>{
+            if !modulus.is_positive() {
+                return Some(BoolLIA::Guard(false));
+            }
+            let modulus=modulus.try_to_usize()?;
+            let (a,b)=affine_axis(expr,env);
+            let p=BoolLIA::Congr(CongrIntAtom1D{a,b,modulus,rem:ExactInt::zero()});
+            proof {
+                vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse_mod(0,modulus as int,0,0);
+            }
+            p
+        },
+        _=>unreachable!(),
+    };
+    Some(p)
+}
+
+enum LiaCooperAxisFrame<'a> {
+    Neg,
+    Left(bool,&'a CooperQf),
+    Right(bool,BoolLIA),
+}
+
+spec fn lia_cooper_qf_size(f:CooperQf) -> nat
+    decreases f,
+{
+    match f {
+        CooperQf::Neg(p)=>1+lia_cooper_qf_size(*p),
+        CooperQf::Conj(p,q) | CooperQf::Disj(p,q)=>1+lia_cooper_qf_size(*p)+lia_cooper_qf_size(*q),
+        _=>1,
+    }
+}
+
+spec fn lia_cooper_axis_frame_cost(f:LiaCooperAxisFrame) -> nat {
+    match f {
+        LiaCooperAxisFrame::Left(_,p)=>2+3*lia_cooper_qf_size(*p),
+        _=>1nat,
+    }
+}
+
+spec fn lia_cooper_axis_cost(work:Seq<LiaCooperAxisFrame>) -> nat
+    decreases work.len(),
+{
+    if work.len()==0 {0}
+    else { lia_cooper_axis_cost(work.drop_last())+lia_cooper_axis_frame_cost(work.last()) }
+}
+
+spec fn lia_cooper_axis_apply(
+    op:LiaCooperAxisFrame,value:bool,e:Seq<int>,z:int,
+) -> bool {
+    match op {
+        LiaCooperAxisFrame::Neg=>!value,
+        LiaCooperAxisFrame::Left(conj,p)=>lia_eval_bool_combine(conj,value,lia_qf_eval(*p,seq![z]+e)),
+        LiaCooperAxisFrame::Right(conj,p)=>lia_eval_bool_combine(conj,lia_eval_bool(p,z),value),
+    }
+}
+
+spec fn lia_cooper_axis_cont(frames:Seq<LiaCooperAxisFrame>,value:bool,e:Seq<int>,z:int) -> bool
+    decreases frames.len(),
+{
+    if frames.len()==0 {value}
+    else {lia_cooper_axis_cont(frames.drop_last(),lia_cooper_axis_apply(frames.last(),value,e,z),e,z)}
+}
+
+proof fn lemma_lia_cooper_axis_push(work:Seq<LiaCooperAxisFrame>,op:LiaCooperAxisFrame)
+    ensures
+        lia_cooper_axis_cost(work.push(op))==lia_cooper_axis_cost(work)+lia_cooper_axis_frame_cost(op),
+        forall|v:bool,e:Seq<int>,z:int| #[trigger] lia_cooper_axis_cont(work.push(op),v,e,z)
+            == lia_cooper_axis_cont(work,lia_cooper_axis_apply(op,v,e,z),e,z),
+{
+    assert(work.push(op).drop_last() =~= work);
+}
+
+spec fn lia_cooper_axis_next(next:Option<&CooperQf>,value:BoolLIA,e:Seq<int>,z:int) -> bool {
+    match next {Some(p)=>lia_qf_eval(*p,seq![z]+e),None=>lia_eval_bool(value,z)}
+}
+
+#[verifier::spinoff_prover]
+fn lia_cooper_linearize(root:&CooperQf,env:&[ExactInt]) -> (out:Option<BoolLIA>)
+    ensures out.is_some() ==> forall|z:int| #[trigger] lia_eval_bool(out.unwrap(),z)==
+        lia_qf_eval(*root,seq![z]+axis_values(env@)),
+{
+    let mut frames=Vec::new();
+    let mut value=BoolLIA::Guard(false);
+    let mut next=Some(root);
+    let ghost e=axis_values(env@);
+    loop
+        invariant
+            e==axis_values(env@),
+            forall|z:int| #[trigger] lia_cooper_axis_cont(frames@,lia_cooper_axis_next(next,value,e,z),e,z)
+                ==lia_qf_eval(*root,seq![z]+e),
+        decreases lia_cooper_axis_cost(frames@)+match next { Some(p)=>3*lia_cooper_qf_size(*p),None=>0nat },
+    {
+        let ghost prior=frames@;
+        let ghost prior_next=next;
+        let ghost prior_value=value;
+        if let Some(node)=next {
+            next=None;
+            match node {
+                CooperQf::Atom(_) | CooperQf::Divides {..}=>value=lia_cooper_axis_leaf(node,env)?,
+                CooperQf::Neg(p)=>{
+                    let f=LiaCooperAxisFrame::Neg;
+                    proof { lemma_lia_cooper_axis_push(prior,f); }
+                    frames.push(f);
+                    next=Some(&**p);
+                },
+                CooperQf::Conj(p,q) | CooperQf::Disj(p,q)=>{
+                    let f=LiaCooperAxisFrame::Left(matches!(node,CooperQf::Conj(_, _)),&**q);
+                    proof { lemma_lia_cooper_axis_push(prior,f); }
+                    frames.push(f);
+                    next=Some(&**p);
+                },
+            }
+        } else if frames.len()==0 {
+            assert forall|z:int| #[trigger] lia_eval_bool(value,z)==lia_qf_eval(*root,seq![z]+e) by {
+                assert(lia_cooper_axis_cont(prior,lia_cooper_axis_next(next,value,e,z),e,z)
+                    ==lia_qf_eval(*root,seq![z]+e));
+            }
+            return Some(value);
+        } else {
+            let frame=frames.pop().unwrap();
+            let ghost rest=frames@;
+            proof {
+                assert(prior =~= rest.push(frame));
+                lemma_lia_cooper_axis_push(rest,frame);
+            }
+            match frame {
+                LiaCooperAxisFrame::Neg=>value=BoolLIA::Neg(Box::new(value)),
+                LiaCooperAxisFrame::Left(conj,p)=>{
+                    let f=LiaCooperAxisFrame::Right(conj,value);
+                    proof { lemma_lia_cooper_axis_push(rest,f); }
+                    frames.push(f);
+                    next=Some(p);
+                    value=BoolLIA::Guard(false);
+                },
+                LiaCooperAxisFrame::Right(conj,p)=>{
+                    value=if conj {BoolLIA::Conj(Box::new(p),Box::new(value))}
+                        else {BoolLIA::Disj(Box::new(p),Box::new(value))};
+                },
+            }
+        }
+        proof {
+            reveal_with_fuel(lia_qf_eval,2);
+            reveal_with_fuel(lia_eval_bool_view,2);
+            assert forall|z:int| #[trigger] lia_cooper_axis_cont(frames@,lia_cooper_axis_next(next,value,e,z),e,z)
+                ==lia_qf_eval(*root,seq![z]+e) by {
+                assert(lia_cooper_axis_cont(prior,lia_cooper_axis_next(prior_next,prior_value,e,z),e,z)
+                    ==lia_qf_eval(*root,seq![z]+e));
+                if prior_next.is_some() && next.is_none() {
+                    assert(lia_eval_bool(value,z)==lia_qf_eval(*prior_next.unwrap(),seq![z]+e));
+                }
+            }
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+fn lia_cooper_decide_one(formula:&CooperQf,env:&[ExactInt]) -> (out:Option<bool>)
+    ensures out.is_some() ==> out.unwrap()==(exists|z:int| #![trigger seq![z]]
+        lia_qf_eval(*formula,seq![z]+axis_values(env@))),
+{
+    let evaluated=lia_cooper_linearize(formula,env)?;
+    let Ok((answer,_))=lia_eval_tiered_one(&evaluated) else {return None;};
+    proof {
+        let e=axis_values(env@);
+        if answer {
+            let z=choose|z:int| #[trigger] lia_eval_bool(evaluated,z);
+            assert(lia_qf_eval(*formula,seq![z]+e));
+        }
+        if exists|z:int| #![trigger seq![z]] lia_qf_eval(*formula,seq![z]+e) {
+            let z=choose|z:int| #![trigger seq![z]] lia_qf_eval(*formula,seq![z]+e);
+            assert(lia_eval_bool(evaluated,z)==lia_qf_eval(*formula,seq![z]+e));
+        }
+    }
+    Some(answer)
+}
+
+spec fn lia_qf_wf(f:CooperQf) -> bool
+    decreases f,
+{
+    match f {
+        CooperQf::Atom(a)=>lia_const_atom_modulus_valid(a),
+        CooperQf::Divides {modulus,..}=>modulus.view_int()>0,
+        CooperQf::Neg(p)=>lia_qf_wf(*p),
+        CooperQf::Conj(p,q) | CooperQf::Disj(p,q)=>lia_qf_wf(*p) && lia_qf_wf(*q),
+    }
+}
+
+spec fn lia_qf_fold_truth(forms: Seq<CooperQf>, and: bool, env: Seq<int>) -> bool {
+    if and {
+        forall|i: int| 0 <= i < forms.len() ==> #[trigger] lia_qf_eval(forms[i], env)
+    } else {
+        exists|i: int| 0 <= i < forms.len() && #[trigger] lia_qf_eval(forms[i], env)
+    }
+}
+
+spec fn lia_qf_fold_bound(forms: Seq<CooperQf>, depth: nat, limit: nat) -> bool {
+    forall|i: int| 0 <= i < forms.len() ==> #[trigger] lia_qf_env_len(forms[i], depth) <= limit
+}
+
+spec fn lia_qf_pack_wf(forms: Seq<CooperQf>) -> bool {
+    forall|i: int| 0 <= i < forms.len() ==> #[trigger] lia_qf_wf(forms[i])
+}
+
+spec fn lia_qf_binary_truth(a: bool, b: bool, and: bool) -> bool {
+    if and { a && b } else { a || b }
+}
+
+spec fn lia_qf_pack_split_truth(left:Seq<CooperQf>,right:Seq<CooperQf>,and:bool,e:Seq<int>) -> bool {
+    lia_qf_binary_truth(lia_qf_fold_truth(left,and,e),lia_qf_fold_truth(right,and,e),and)
+}
+
+spec fn lia_pack_refines(old: Seq<CooperQf>, new: Seq<CooperQf>, and: bool) -> bool {
+    &&& (lia_qf_pack_wf(old) ==> lia_qf_pack_wf(new))
+    &&& (forall|d: nat, lim: nat| #[trigger] lia_qf_fold_bound(old, d, lim) ==> lia_qf_fold_bound(new, d, lim))
+    &&& (forall|e: Seq<int>| #[trigger] lia_qf_fold_truth(new, and, e) == lia_qf_fold_truth(old, and, e))
+}
+
+proof fn lemma_lia_qf_pack_split(forms: Seq<CooperQf>, n: int, and: bool, env: Seq<int>)
+    requires 0 <= n <= forms.len(),
+    ensures lia_qf_fold_truth(forms, and, env) ==
+        lia_qf_binary_truth(lia_qf_fold_truth(forms.take(n), and, env),
+            lia_qf_fold_truth(forms.skip(n), and, env), and),
+{
+    if and {
+        if lia_qf_fold_truth(forms,and,env) {
+            assert forall|i:int| 0 <= i < forms.take(n).len() implies
+                #[trigger] lia_qf_eval(forms.take(n)[i], env) by {
+                assert(forms.take(n)[i] == forms[i]);
+            }
+            assert forall|i:int| 0 <= i < forms.skip(n).len() implies
+                #[trigger] lia_qf_eval(forms.skip(n)[i], env) by {
+                assert(forms.skip(n)[i] == forms[i+n]);
+            }
+        }
+        if lia_qf_fold_truth(forms.take(n),and,env) && lia_qf_fold_truth(forms.skip(n),and,env) {
+            assert forall|i:int| 0 <= i < forms.len() implies #[trigger] lia_qf_eval(forms[i],env) by {
+                if i < n { assert(forms[i] == forms.take(n)[i]); }
+                else { assert(forms[i] == forms.skip(n)[i-n]); }
+            }
+        }
+    } else {
+        if lia_qf_fold_truth(forms,and,env) {
+            let i = choose|i:int| 0 <= i < forms.len() && #[trigger] lia_qf_eval(forms[i],env);
+            if i < n {
+                assert(forms[i] == forms.take(n)[i]);
+                assert(lia_qf_fold_truth(forms.take(n),and,env));
+            } else {
+                assert(forms[i] == forms.skip(n)[i-n]);
+                assert(lia_qf_fold_truth(forms.skip(n),and,env));
+            }
+        }
+        if lia_qf_fold_truth(forms.take(n),and,env) {
+            let i = choose|i:int| 0 <= i < forms.take(n).len() && #[trigger] lia_qf_eval(forms.take(n)[i],env);
+            assert(forms[i] == forms.take(n)[i]);
+        }
+        if lia_qf_fold_truth(forms.skip(n),and,env) {
+            let i = choose|i:int| 0 <= i < forms.skip(n).len() && #[trigger] lia_qf_eval(forms.skip(n)[i],env);
+            assert(forms[i+n] == forms.skip(n)[i]);
+        }
+    }
+}
+
+proof fn lemma_lia_qf_pack_single(form: CooperQf, and: bool, env: Seq<int>)
+    ensures lia_qf_fold_truth(seq![form], and, env) == lia_qf_eval(form, env),
+{
+    assert(seq![form][0] == form);
+}
+
+proof fn lemma_lia_qf_pack_round_step(
+    next: Seq<CooperQf>, rest: Seq<CooperQf>, value: CooperQf, n: int, and: bool,
+)
+    requires 0 < n <= rest.len(),
+        forall|e: Seq<int>| #[trigger] lia_qf_eval(value,e) == lia_qf_fold_truth(rest.take(n),and,e),
+    ensures forall|e: Seq<int>| #[trigger] lia_qf_fold_truth(next.push(value),and,e)
+            == lia_qf_binary_truth(lia_qf_fold_truth(next,and,e),lia_qf_eval(value,e),and),
+        forall|e: Seq<int>| #[trigger] lia_qf_fold_truth(rest,and,e)
+            == lia_qf_binary_truth(lia_qf_eval(value,e),lia_qf_fold_truth(rest.skip(n),and,e),and),
+{
+    assert(next.push(value).take(next.len() as int) =~= next);
+    assert(next.push(value).skip(next.len() as int) =~= seq![value]);
+    assert forall|e:Seq<int>| #[trigger] lia_qf_fold_truth(next.push(value),and,e)
+        == lia_qf_binary_truth(lia_qf_fold_truth(next,and,e),lia_qf_eval(value,e),and) by {
+        lemma_lia_qf_pack_split(next.push(value),next.len() as int,and,e);
+        lemma_lia_qf_pack_single(value,and,e);
+    }
+    assert forall|e:Seq<int>| #[trigger] lia_qf_fold_truth(rest,and,e)
+        == lia_qf_binary_truth(lia_qf_eval(value,e),lia_qf_fold_truth(rest.skip(n),and,e),and) by {
+        lemma_lia_qf_pack_split(rest,n,and,e);
+    }
+}
+
+fn lia_qf_bool(truth:bool) -> (f:CooperQf)
+    ensures
+        lia_qf_wf(f),
+        forall|env:Seq<int>| #[trigger] lia_qf_eval(f,env)==truth,
+        forall|d:nat| #[trigger] lia_qf_env_len(f,d)==0,
+{
+    let lhs=ConstIntAffineExpr::Const(ExactInt::zero());
+    let rhs=ConstIntAffineExpr::Const(if truth {ExactInt::zero()} else {ExactInt::one()});
+    CooperQf::Atom(ConstIntAtom::Cmp{op:CmpOp::Eq,lhs,rhs})
+}
+
+fn lia_qf_constant(f: &CooperQf) -> (out: Option<bool>)
+    ensures out.is_some() ==> forall|e: Seq<int>| #[trigger] lia_qf_eval(*f,e)==out.unwrap(),
+{
+    match f {
+        CooperQf::Atom(ConstIntAtom::Cmp {
+            op, lhs: ConstIntAffineExpr::Const(a), rhs: ConstIntAffineExpr::Const(b),
+        }) => Some(cmp_eval_int(*op,a,b)),
+        CooperQf::Atom(ConstIntAtom::Congr {
+            expr: ConstIntAffineExpr::Const(a), modulus, rem,
+        }) => {
+            if *modulus==0 {
+                Some(false)
+            } else {
+                let m=ExactInt::from_usize(*modulus);
+                let (_,r)=a.div_rem_euclid_pos(&m);
+                let (_,q)=rem.div_rem_euclid_pos(&m);
+                Some(r.eq_int(&q))
+            }
+        },
+        CooperQf::Divides { modulus, expr: ConstIntAffineExpr::Const(a) } => {
+            if !ExactInt::zero().lt_int(modulus) {
+                Some(false)
+            } else {
+                let (_,r)=a.div_rem_euclid_pos(modulus);
+                Some(r.eq_int(&ExactInt::zero()))
+            }
+        },
+        _ => None,
+    }
+}
+
+fn lia_qf_negate(p: CooperQf) -> (out: CooperQf)
+    ensures forall|e: Seq<int>| #[trigger] lia_qf_eval(out,e)==!lia_qf_eval(p,e),
+{
+    if let Some(value)=lia_qf_constant(&p) {
+        let q=lia_qf_bool(!value);
+        assert forall|e: Seq<int>| #[trigger] lia_qf_eval(q,e)==!lia_qf_eval(p,e) by {}
+        q
+    } else {
+        CooperQf::Neg(Box::new(p))
+    }
+}
+
+fn lia_qf_pair(a: CooperQf,b: CooperQf,and: bool) -> (out: CooperQf)
+    ensures
+        lia_qf_wf(a) && lia_qf_wf(b) ==> lia_qf_wf(out),
+        forall|d: nat| #[trigger] lia_qf_env_len(out,d)
+            <= presburger_env_max(lia_qf_env_len(a,d),lia_qf_env_len(b,d)),
+        forall|e: Seq<int>| #[trigger] lia_qf_eval(out,e)
+            ==lia_qf_binary_truth(lia_qf_eval(a,e),lia_qf_eval(b,e),and),
+{
+    if let Some(value)=lia_qf_constant(&a) {
+        let ghost left=a;
+        let ghost right=b;
+        let q=if value==and {b} else {a};
+        assert forall|e: Seq<int>| #[trigger] lia_qf_eval(q,e)
+            ==lia_qf_binary_truth(lia_qf_eval(left,e),lia_qf_eval(right,e),and) by {
+            assert(lia_qf_eval(left,e)==value);
+        }
+        return q;
+    }
+    if let Some(value)=lia_qf_constant(&b) {
+        let ghost left=a;
+        let ghost right=b;
+        let q=if value==and {a} else {b};
+        assert forall|e: Seq<int>| #[trigger] lia_qf_eval(q,e)
+            ==lia_qf_binary_truth(lia_qf_eval(left,e),lia_qf_eval(right,e),and) by {
+            assert(lia_qf_eval(right,e)==value);
+        }
+        return q;
+    }
+    if and {CooperQf::Conj(Box::new(a),Box::new(b))}
+    else {CooperQf::Disj(Box::new(a),Box::new(b))}
+}
+
+#[verifier::spinoff_prover]
+fn lia_qf_pack_round(forms: Vec<CooperQf>, and: bool) -> (out: Vec<CooperQf>)
+    requires forms@.len() >= 2,
+    ensures 1 <= out@.len() < forms@.len(), lia_pack_refines(forms@,out@,and),
+{
+    #[cfg(verus_keep_ghost)]
+    use vstd::std_specs::iter::IteratorSpec;
+    let len = forms.len();
+    let ghost source = forms@;
+    let mut it = forms.into_iter();
+    let mut next = Vec::with_capacity(len / 2 + len % 2);
+    let mut remaining = len;
+    while remaining > 0
+        invariant
+            source.len() == len, len >= 2,
+            remaining == it.remaining().len(),
+            2*next@.len() == len-remaining || (remaining==0 && 2*next@.len()==len+1),
+            remaining<=len,
+            it.remaining() =~= source.skip((len-remaining) as int),
+            lia_qf_pack_wf(source) ==> lia_qf_pack_wf(next@),
+            forall|d:nat,lim:nat| #[trigger] lia_qf_fold_bound(source,d,lim)
+                ==> lia_qf_fold_bound(next@,d,lim),
+            forall|e:Seq<int>| #[trigger] lia_qf_pack_split_truth(next@,it.remaining(),and,e)
+                == lia_qf_fold_truth(source,and,e),
+        decreases remaining,
+    {
+        let ghost prior_next = next@;
+        let ghost prior_rest = it.remaining();
+        let a = it.next().unwrap();
+        let b = it.next();
+        let ghost prior_a = a;
+        let ghost prior_b = b;
+        let result = match b {
+            Some(b) => {
+                remaining -= 2;
+                lia_qf_pair(a,b,and)
+            },
+            None => {
+                remaining -= 1;
+                a
+            }
+        };
+        proof {
+            let n = if prior_b.is_some() {2int} else {1int};
+            assert(it.remaining() =~= prior_rest.skip(n));
+            assert(prior_rest.take(n) =~= if prior_b.is_some() { seq![prior_a,prior_b.unwrap()] } else { seq![prior_a] });
+            assert forall|e:Seq<int>| #[trigger] lia_qf_eval(result,e) == lia_qf_fold_truth(prior_rest.take(n),and,e) by {
+                lemma_lia_qf_pack_single(prior_a,and,e);
+                if let Some(rhs) = prior_b {
+                    lemma_lia_qf_pack_single(rhs,and,e);
+                    let pair = seq![prior_a,rhs];
+                    assert(pair.take(1) =~= seq![prior_a]);
+                    assert(pair.skip(1) =~= seq![rhs]);
+                    lemma_lia_qf_pack_split(pair,1,and,e);
+                }
+            }
+            lemma_lia_qf_pack_round_step(prior_next,prior_rest,result,n,and);
+            assert(prior_a == source[source.len()-prior_rest.len()]);
+            if let Some(rhs) = prior_b {
+                assert(rhs == source[source.len()-prior_rest.len()+1]);
+            }
+        }
+        next.push(result);
+        proof {
+            assert forall|d:nat,lim:nat| #[trigger] lia_qf_fold_bound(source,d,lim)
+                implies lia_qf_fold_bound(next@,d,lim) by {
+                assert(lia_qf_env_len(prior_a,d)<=lim);
+                if let Some(rhs)=prior_b { assert(lia_qf_env_len(rhs,d)<=lim); }
+                assert forall|i:int| 0<=i<next@.len() implies #[trigger] lia_qf_env_len(next@[i],d)<=lim by {
+                    if i<prior_next.len() {
+                        assert(next@[i]==prior_next[i]);
+                    } else if let Some(rhs)=prior_b {
+                        assert(lia_qf_env_len(result,d)<=lim);
+                    }
+                }
+            }
+            assert forall|e:Seq<int>| #[trigger] lia_qf_pack_split_truth(next@,it.remaining(),and,e)
+                == lia_qf_fold_truth(source,and,e) by {
+                assert(lia_qf_pack_split_truth(prior_next,prior_rest,and,e)==lia_qf_fold_truth(source,and,e));
+                assert(lia_qf_fold_truth(next@,and,e)==lia_qf_binary_truth(
+                    lia_qf_fold_truth(prior_next,and,e),lia_qf_eval(result,e),and));
+                assert(lia_qf_fold_truth(prior_rest,and,e)==lia_qf_binary_truth(
+                    lia_qf_eval(result,e),lia_qf_fold_truth(it.remaining(),and,e),and));
+            }
+            if lia_qf_pack_wf(source) {
+                assert(lia_qf_wf(prior_a));
+                if let Some(rhs)=prior_b { assert(lia_qf_wf(rhs)); }
+                assert forall|i:int| 0<=i<next@.len() implies #[trigger] lia_qf_wf(next@[i]) by {
+                    if i<prior_next.len() { assert(next@[i]==prior_next[i]); }
+                }
+            }
+        }
+    }
+    proof {
+        assert forall|e:Seq<int>| #[trigger] lia_qf_fold_truth(next@,and,e)==lia_qf_fold_truth(source,and,e) by {
+            assert(lia_qf_pack_split_truth(next@,it.remaining(),and,e)==lia_qf_fold_truth(source,and,e));
+            assert(lia_qf_fold_truth(it.remaining(),and,e)==and);
+        }
+    }
+    next
+}
+
+#[verifier::spinoff_prover]
+fn lia_qf_pack(mut forms: Vec<CooperQf>, and: bool) -> (out: CooperQf)
+    ensures
+        lia_qf_pack_wf(forms@) ==> lia_qf_wf(out),
+        forall|d:nat,lim:nat| #[trigger] lia_qf_fold_bound(forms@,d,lim)
+            ==> lia_qf_env_len(out,d)<=lim,
+        forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)==lia_qf_fold_truth(forms@,and,e),
+{
+    let ghost orig = forms@;
+    if forms.len()==0 {
+        return lia_qf_bool(and);
+    }
+    while forms.len()>1
+        invariant forms@.len()>=1, lia_pack_refines(orig,forms@,and),
+        decreases forms@.len(),
+    {
+        let ghost prev = forms@;
+        forms=lia_qf_pack_round(forms,and);
+        assert forall|d:nat,lim:nat| #[trigger] lia_qf_fold_bound(orig,d,lim)
+            implies lia_qf_fold_bound(forms@,d,lim) by {
+            assert(lia_qf_fold_bound(prev,d,lim));
+        }
+    }
+    let ghost last = forms@;
+    let out=forms.pop().unwrap();
+    proof {
+        assert(last =~= seq![out]);
+        assert forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)==lia_qf_fold_truth(orig,and,e) by {
+            lemma_lia_qf_pack_single(out,and,e);
+            assert(lia_qf_fold_truth(last,and,e)==lia_qf_fold_truth(orig,and,e));
+        }
+        assert forall|d:nat,lim:nat| #[trigger] lia_qf_fold_bound(orig,d,lim)
+            implies lia_qf_env_len(out,d)<=lim by {
+            assert(lia_qf_fold_bound(last,d,lim));
+            assert(lia_qf_env_len(last[0],d)<=lim);
+        }
+    }
+    out
+}
+
+fn lia_inst_atom(a:&ConstIntAtom,subs:&[Option<ExactInt>]) -> (out:CooperQf)
+    ensures
+        forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)
+            ==presburger_eval_const_atom(*a,lia_inst_env(subs@,e)),
+{
+    let atom=match a {
+        ConstIntAtom::Cmp {op,lhs,rhs}=>ConstIntAtom::Cmp {
+            op:*op,lhs:lia_inst_affine(lhs,subs),rhs:lia_inst_affine(rhs,subs),
+        },
+        ConstIntAtom::Congr {expr,modulus,rem}=>ConstIntAtom::Congr {
+            expr:lia_inst_affine(expr,subs),modulus:*modulus,rem:rem.clone_int()
+        },
+    };
+    CooperQf::Atom(atom)
+}
+
+fn lia_inst_timepoint(t:&IntIndexedTrace,i:usize,var:usize,subs:&[Option<ExactInt>]) -> (out:CooperQf)
+    requires t.wf_spec(), i<t.ts_spec().len(),
+    ensures
+        forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)
+            == (t.base_idx_spec() as int+i as int==presburger_env_at(lia_inst_env(subs@,e),var)),
+{
+    let lhs=lia_inst_resolve_var(var,subs);
+    let point=ExactInt::from_usize(t.base_idx()+i);
+    let atom=CooperQf::Atom(ConstIntAtom::Cmp {op:CmpOp::Eq,
+        lhs,rhs:ConstIntAffineExpr::Const(point)});
+    assert forall|e:Seq<int>| #[trigger] lia_qf_eval(atom,e)
+        == (t.base_idx_spec() as int+i as int==presburger_env_at(lia_inst_env(subs@,e),var)) by {
+        lemma_lia_inst_var_eval(subs@,e,var);
+    }
+    atom
+}
+
+spec fn lia_inst_row_matches(row:Seq<ExactInt>,args:Seq<ConstIntAffineExpr>,e:Seq<int>) -> bool {
+    row.len()==args.len()
+        && forall|k:int| 0<=k<args.len() ==> (#[trigger] row[k]).view_int()==presburger_eval_affine(args[k],e)
+}
+
+proof fn lemma_lia_inst_env_empty(e:Seq<int>)
+    ensures lia_inst_env(Seq::empty(),e) =~= e,
+{
+    let no=Seq::<Option<ExactInt>>::empty();
+    assert(lia_inst_holes(no)==0);
+    assert forall|i:int| 0<=i<e.len() implies #[trigger] lia_inst_env(no,e)[i]==e[i] by {}
+}
+
+fn lia_inst_relation_args(args:&[ConstIntAffineExpr],subs:&[Option<ExactInt>]) -> (out:Vec<ConstIntAffineExpr>)
+    ensures
+        out@.len()==args@.len(),
+        forall|k:int,e:Seq<int>| 0<=k<out@.len() ==> #[trigger] presburger_eval_affine(out@[k],e)
+            ==presburger_eval_affine(args@[k],lia_inst_env(subs@,e)),
+{
+    let mut keys:Vec<ConstIntAffineExpr>=Vec::with_capacity(args.len());
+    let mut i=0usize;
+    while i<args.len()
+        invariant
+            keys@.len()==i<=args@.len(),
+            forall|k:int,e:Seq<int>| 0<=k<i ==> #[trigger] presburger_eval_affine(keys@[k],e)
+                ==presburger_eval_affine(args@[k],lia_inst_env(subs@,e)),
+        decreases args@.len()-i,
+    {
+        let v=lia_inst_affine(&args[i],subs);
+        keys.push(v);
+        i+=1;
+    }
+    keys
+}
+
+#[verifier::spinoff_prover]
+fn lia_inst_relation_row(row:&[ExactInt],args:&[ConstIntAffineExpr]) -> (out:CooperQf)
+    requires row@.len()==args@.len(),
+    ensures
+        forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)==lia_inst_row_matches(row@,args@,e),
+{
+    let mut columns:Vec<CooperQf>=Vec::with_capacity(args.len());
+    let mut i=0usize;
+    while i<args.len()
+        invariant
+            row@.len()==args@.len(),
+            columns@.len()==i<=args@.len(),
+            forall|j:int,e:Seq<int>| 0<=j<i ==> #[trigger] lia_qf_eval(columns@[j],e)
+                == (row@[j].view_int()==presburger_eval_affine(args@[j],e)),
+        decreases args@.len()-i,
+    {
+        let empty:&[Option<ExactInt>]=&[];
+        assert(empty@ =~= Seq::<Option<ExactInt>>::empty());
+        let lhs=lia_inst_affine(&args[i],empty);
+        let rhs=ConstIntAffineExpr::Const(row[i].clone_int());
+        let val=CooperQf::Atom(ConstIntAtom::Cmp{op:CmpOp::Eq,lhs,rhs});
+        proof {
+            assert forall|e:Seq<int>| #[trigger] lia_qf_eval(val,e)
+                ==(row@[i as int].view_int()==presburger_eval_affine(args@[i as int],e)) by {
+                lemma_lia_inst_env_empty(e);
+                assert(presburger_eval_affine(lhs,e)==presburger_eval_affine(args@[i as int],lia_inst_env(empty@,e)));
+            }
+        }
+        columns.push(val);
+        i+=1;
+    }
+    let ghost vs=columns@;
+    let out=lia_qf_pack(columns,true);
+    proof {
+        assert forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)==lia_inst_row_matches(row@,args@,e) by {
+            if lia_qf_eval(out,e) {
+                assert forall|k:int| 0<=k<args@.len() implies (#[trigger] row@[k]).view_int()
+                    ==presburger_eval_affine(args@[k],e) by {
+                    assert(lia_qf_eval(vs[k],e));
+                }
+            }
+            if lia_inst_row_matches(row@,args@,e) {
+                assert forall|k:int| 0<=k<vs.len() implies #[trigger] lia_qf_eval(vs[k],e) by {
+                    assert(row@[k].view_int()==presburger_eval_affine(args@[k],e));
+                }
+            }
+        }
+    }
+    out
+}
+
+spec fn lia_inst_rows_match(rows:Seq<Vec<ExactInt>>,args:Seq<ConstIntAffineExpr>,pos:int,e:Seq<int>) -> bool {
+    exists|j:int| 0<=j<pos && #[trigger] lia_inst_row_matches(rows[j]@,args,e)
+}
+
+#[verifier::spinoff_prover]
+fn lia_inst_relation(
+    s:&IntSnapshot,name:&String,args:&[ConstIntAffineExpr],subs:&[Option<ExactInt>],
+) -> (out:CooperQf)
+    ensures forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)
+        ==presburger_query_rel_holds(*s,*name,args@,lia_inst_env(subs@,e)),
+{
+    let keys=lia_inst_relation_args(args,subs);
+    let rows=lia_eval_rows(s,name);
+    let mut values:Vec<CooperQf>=Vec::new();
+    let mut i=0usize;
+    while i<rows.len()
+        invariant
+            i<=rows@.len(),keys@.len()==args@.len(),
+            rows@==presburger_rows_for(s.relations_spec(),*name),
+            forall|e:Seq<int>| #[trigger] lia_qf_fold_truth(values@,false,e)
+                ==lia_inst_rows_match(rows@,keys@,i as int,e),
+        decreases rows@.len()-i,
+    {
+        let row=rows[i].as_slice();
+        let ghost prior=values@;
+        if row.len()==keys.len() {
+            let item=lia_inst_relation_row(row,&keys);
+            values.push(item);
+            proof {
+                assert forall|e:Seq<int>| #[trigger] lia_qf_fold_truth(values@,false,e)
+                    ==lia_inst_rows_match(rows@,keys@,i as int+1,e) by {
+                    assert(values@.take(prior.len() as int) =~= prior);
+                    assert(values@.skip(prior.len() as int) =~= seq![item]);
+                    lemma_lia_qf_pack_split(values@,prior.len() as int,false,e);
+                    lemma_lia_qf_pack_single(item,false,e);
+                    assert(lia_qf_eval(item,e)==lia_inst_row_matches(rows@[i as int]@,keys@,e));
+                    if lia_inst_rows_match(rows@,keys@,i as int+1,e) {
+                        let j=choose|j:int| 0<=j<i as int+1 && #[trigger] lia_inst_row_matches(rows@[j]@,keys@,e);
+                        if j<i { assert(lia_inst_rows_match(rows@,keys@,i as int,e)); }
+                    }
+                    if lia_inst_rows_match(rows@,keys@,i as int,e) {
+                        let j=choose|j:int| 0<=j<i && #[trigger] lia_inst_row_matches(rows@[j]@,keys@,e);
+                        assert(j<i as int+1);
+                    }
+                }
+            }
+        } else {
+            assert forall|e:Seq<int>| #[trigger] lia_qf_fold_truth(values@,false,e)
+                ==lia_inst_rows_match(rows@,keys@,i as int+1,e) by {
+                if lia_inst_rows_match(rows@,keys@,i as int+1,e) {
+                    let j=choose|j:int| 0<=j<i as int+1 && #[trigger] lia_inst_row_matches(rows@[j]@,keys@,e);
+                    assert(j<i);
+                }
+                if lia_inst_rows_match(rows@,keys@,i as int,e) {
+                    let j=choose|j:int| 0<=j<i && #[trigger] lia_inst_row_matches(rows@[j]@,keys@,e);
+                    assert(j<i as int+1);
+                }
+            }
+        }
+        i+=1;
+    }
+    let out=lia_qf_pack(values,false);
+    proof {
+        assert forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)
+            ==presburger_query_rel_holds(*s,*name,args@,lia_inst_env(subs@,e)) by {
+            let old=lia_inst_env(subs@,e);
+            assert forall|j:int| 0<=j<rows@.len()
+                implies #[trigger] lia_inst_row_matches(rows@[j]@,keys@,e)
+                    ==lia_inst_row_matches(rows@[j]@,args@,old) by {
+                if rows@[j]@.len()==args@.len() {
+                    assert forall|k:int| 0<=k<args@.len() implies (#[trigger] rows@[j]@[k]).view_int()
+                        ==presburger_eval_affine(keys@[k],e) <==>
+                        rows@[j]@[k].view_int()==presburger_eval_affine(args@[k],old) by {
+                        assert(presburger_eval_affine(keys@[k],e)==presburger_eval_affine(args@[k],old));
+                    }
+                }
+            }
+            if presburger_query_rel_holds(*s,*name,args@,old) {
+                let j=choose|j:int| 0<=j<rows@.len() && (#[trigger] rows@[j])@.len()==args@.len()
+                    && (forall|k:int| 0<=k<args@.len() ==> (#[trigger] rows@[j]@[k]).view_int()
+                        ==presburger_eval_affine(args@[k],old));
+                assert(lia_inst_row_matches(rows@[j]@,keys@,e));
+            }
+            if lia_qf_eval(out,e) {
+                let j=choose|j:int| 0<=j<rows@.len() && #[trigger] lia_inst_row_matches(rows@[j]@,keys@,e);
+                assert(lia_inst_row_matches(rows@[j]@,args@,old));
+                assert(presburger_query_rel_holds(*s,*name,args@,old));
+            }
+        }
+    }
+    out
+}
+
+spec fn lia_inst_intervals_wf(q:LiaQueryPlan) -> bool
+    decreases q,
+{
+    match q {
+        LiaQueryPlan::Atom(_) | LiaQueryPlan::Tp(_) | LiaQueryPlan::Rel{..}=>true,
+        LiaQueryPlan::Neg(p) | LiaQueryPlan::Adom(p) | LiaQueryPlan::Project(p)=>lia_inst_intervals_wf(*p),
+        LiaQueryPlan::Conj(p,q) | LiaQueryPlan::Disj(p,q)=>lia_inst_intervals_wf(*p) && lia_inst_intervals_wf(*q),
+        LiaQueryPlan::Prev(iv,p) | LiaQueryPlan::Next(iv,p) | LiaQueryPlan::Once(iv,p) |
+        LiaQueryPlan::Eventually(iv,p)=>iv.well_formed_spec() && lia_inst_intervals_wf(*p),
+        LiaQueryPlan::Since(iv,p,q) | LiaQueryPlan::Until(iv,p,q)=>
+            iv.well_formed_spec() && lia_inst_intervals_wf(*p) && lia_inst_intervals_wf(*q),
+    }
+}
+
+spec fn lia_instantiate_eval(q:LiaQueryPlan,t:IntIndexedTrace,i:int,e:Seq<int>) -> bool {
+    presburger_eval_affine_query(q,t,i,0,t.ts_spec().len() as int,e)
+}
+
+#[derive(Clone, Copy)]
+enum LiaInstTask<'a> {
+    At(&'a LiaQueryPlan, usize),
+    Witness { left: &'a LiaQueryPlan, right: &'a LiaQueryPlan, anchor: usize, event: usize, past: bool },
+}
+
+#[derive(Clone, Copy)]
+enum LiaInstUnary { Copy, Not, Adom, Project }
+
+#[derive(Clone, Copy)]
+enum LiaInstExpansion<'a> {
+    Leaf(&'a LiaQueryPlan,usize),
+    False,
+    Unary(LiaInstUnary,LiaInstTask<'a>),
+    Binary(bool,LiaInstTask<'a>,LiaInstTask<'a>),
+    Points(&'a LiaQueryPlan,usize,usize),
+    Witnesses { left:&'a LiaQueryPlan, right:&'a LiaQueryPlan, anchor:usize, lo:usize, hi:usize, past:bool },
+    Between { left:&'a LiaQueryPlan, right:&'a LiaQueryPlan, lo:usize, hi:usize, event:usize },
+}
+
+spec fn lia_inst_task_wf(task:LiaInstTask,t:IntIndexedTrace) -> bool {
+    match task {
+        LiaInstTask::At(p,i)=>i<t.ts_spec().len() && lia_inst_intervals_wf(*p),
+        LiaInstTask::Witness{left,right,anchor,event,past} =>
+            anchor<t.ts_spec().len() && event<t.ts_spec().len()
+            && (if past {event<=anchor} else {anchor<=event})
+            && lia_inst_intervals_wf(*left) && lia_inst_intervals_wf(*right),
+    }
+}
+
+spec fn lia_inst_task_sem(task:LiaInstTask,t:IntIndexedTrace,e:Seq<int>) -> bool {
+    match task {
+        LiaInstTask::At(p,i)=>lia_instantiate_eval(*p,t,i as int,e),
+        LiaInstTask::Witness{left,right,anchor,event,past} =>
+            lia_instantiate_eval(*right,t,event as int,e)
+            && (forall|k:int| #[trigger] presburger_int_range(k,0,t.ts_spec().len() as int) ==>
+                ((if past {event<k<=anchor} else {anchor<=k<event}) ==> lia_instantiate_eval(*left,t,k,e))),
+    }
+}
+
+spec fn lia_inst_recipe_count(r:LiaInstExpansion) -> nat {
+    match r {
+        LiaInstExpansion::Leaf(..) | LiaInstExpansion::False => 0,
+        LiaInstExpansion::Unary(..)=>1,
+        LiaInstExpansion::Binary(..)=>2,
+        LiaInstExpansion::Points(_,lo,hi) | LiaInstExpansion::Witnesses{lo,hi,..} => (hi-lo) as nat,
+        LiaInstExpansion::Between{lo,hi,..}=>(hi-lo+1) as nat,
+    }
+}
+
+spec fn lia_inst_recipe_child<'a>(r:LiaInstExpansion<'a>,k:nat) -> LiaInstTask<'a> {
+    // All references originate in the caller's immutable query.
+    match r {
+        LiaInstExpansion::Unary(_,p)=>p,
+        LiaInstExpansion::Binary(_,p,q)=>if k==0 { p } else { q },
+        LiaInstExpansion::Points(p,lo,_)=>LiaInstTask::At(p,(lo+k) as usize),
+        LiaInstExpansion::Witnesses{left,right,anchor,lo,past,..} => LiaInstTask::Witness{left,right,anchor,event:(lo+k) as usize,past},
+        LiaInstExpansion::Between{left,right,lo,event,..} => if k==0 { LiaInstTask::At(right,event) }
+            else {LiaInstTask::At(left,(lo+k-1) as usize)},
+        _=>arbitrary(),
+    }
+}
+
+spec fn lia_inst_recipe_and(r:LiaInstExpansion) -> bool {
+    match r {
+        LiaInstExpansion::Binary(and,_,_)=>and,
+        LiaInstExpansion::Between{..}=>true,
+        _=>false,
+    }
+}
+
+spec fn lia_inst_recipe_sem(r:LiaInstExpansion,t:IntIndexedTrace,e:Seq<int>) -> bool {
+    match r {
+        LiaInstExpansion::Leaf(p,i)=>lia_instantiate_eval(*p,t,i as int,e),
+        LiaInstExpansion::False=>false,
+        LiaInstExpansion::Unary(op,p)=>match op {
+            LiaInstUnary::Copy=>lia_inst_task_sem(p,t,e),
+            LiaInstUnary::Not=>!lia_inst_task_sem(p,t,e),
+            LiaInstUnary::Adom=>exists|z:int| #![trigger seq![z]]
+                presburger_value_in_window(t,0,t.ts_spec().len() as int,z) && lia_inst_task_sem(p,t,seq![z]+e),
+            LiaInstUnary::Project=>exists|z:int| #![trigger seq![z]] lia_inst_task_sem(p,t,seq![z]+e),
+        },
+        _=>{
+            if lia_inst_recipe_and(r) {
+                forall|k:nat| k<lia_inst_recipe_count(r) ==> #[trigger] lia_inst_task_sem(lia_inst_recipe_child(r,k),t,e)
+            } else {
+                exists|k:nat| k<lia_inst_recipe_count(r) && #[trigger] lia_inst_task_sem(lia_inst_recipe_child(r,k),t,e)
+            }
+        },
+    }
+}
+
+spec fn lia_inst_task_rank(task:LiaInstTask) -> nat {
+    match task {
+        LiaInstTask::At(p,_)=>2*lia_arity_query_weight(*p),
+        LiaInstTask::Witness{left,right,..}=>2*(lia_arity_query_weight(*left)+lia_arity_query_weight(*right))+1,
+    }
+}
+
+spec fn lia_inst_recipe_valid(r:LiaInstExpansion,task:LiaInstTask,t:IntIndexedTrace) -> bool {
+    &&& (match r {
+        LiaInstExpansion::Leaf(p,i) =>
+            task==LiaInstTask::At(p,i) && (*p is Atom || *p is Rel || *p is Tp),
+        LiaInstExpansion::Points(_,lo,hi)|LiaInstExpansion::Witnesses{lo,hi,..} => lo<=hi<=t.ts_spec().len(),
+        LiaInstExpansion::Between{lo,hi,event,..} => lo<=hi<=t.ts_spec().len() && hi-lo<usize::MAX && event<t.ts_spec().len(),
+        _=>true,
+    })
+    &&& lia_inst_recipe_count(r)<=t.ts_spec().len()+1
+    &&& (forall|k:nat| k<lia_inst_recipe_count(r) ==> #[trigger] lia_inst_task_rank(lia_inst_recipe_child(r,k))<lia_inst_task_rank(task))
+    &&& (forall|k:nat| k<lia_inst_recipe_count(r) ==> #[trigger] lia_inst_task_wf(lia_inst_recipe_child(r,k),t))
+    &&& (forall|e:Seq<int>| #[trigger] lia_inst_recipe_sem(r,t,e)==lia_inst_task_sem(task,t,e))
+
+}
+
+fn lia_inst_count(r:LiaInstExpansion) -> (n:usize)
+    requires match r {
+        LiaInstExpansion::Points(_,lo,hi) | LiaInstExpansion::Witnesses{lo,hi,..} => lo<=hi,
+        LiaInstExpansion::Between{lo,hi,..} => lo<=hi && hi-lo<usize::MAX,
+        _=>true,
+    },
+    ensures n==lia_inst_recipe_count(r),
+{
+    match r {
+        LiaInstExpansion::Leaf(..) | LiaInstExpansion::False => 0,
+        LiaInstExpansion::Unary(..)=>1,
+        LiaInstExpansion::Binary(..)=>2,
+        LiaInstExpansion::Points(_,lo,hi) | LiaInstExpansion::Witnesses{lo,hi,..} => hi-lo,
+        LiaInstExpansion::Between{lo,hi,..}=>hi-lo+1,
+    }
+}
+
+fn lia_inst_child<'a>(r:LiaInstExpansion<'a>,k:usize) -> (out:LiaInstTask<'a>)
+    requires k<lia_inst_recipe_count(r),
+        match r {
+            LiaInstExpansion::Points(_,lo,hi) | LiaInstExpansion::Witnesses{lo,hi,..}
+                | LiaInstExpansion::Between{lo,hi,..} => lo<=hi,
+            _=>true,
+        },
+    ensures out==lia_inst_recipe_child(r,k as nat),
+{
+    match r {
+        LiaInstExpansion::Unary(_,p)=>p,
+        LiaInstExpansion::Binary(_,p,q)=>if k==0 {p} else {q},
+        LiaInstExpansion::Points(p,lo,_)=>LiaInstTask::At(p,lo+k),
+        LiaInstExpansion::Witnesses{left,right,anchor,lo,past,..} =>
+            LiaInstTask::Witness{left,right,anchor,event:lo+k,past},
+        LiaInstExpansion::Between{left,right,lo,event,..} => if k==0 {LiaInstTask::At(right,event)}
+            else {LiaInstTask::At(left,lo+(k-1))},
+        _=>unreachable!(),
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_lia_inst_point_window(r:LiaInstExpansion,task:LiaInstTask,t:IntIndexedTrace,iv:Interval,past:bool,lo:usize,hi:usize,anchor:usize)
+    requires t.wf_spec(),lia_inst_task_wf(task,t),
+        match (task,r) {
+            (LiaInstTask::At(p,i), LiaInstExpansion::Points(q,a,b)) =>
+                i==anchor && a==lo && b==hi && (if past { *p==LiaQueryPlan::Once(iv,Box::new(*q)) }
+                    else { *p==LiaQueryPlan::Eventually(iv,Box::new(*q)) }),
+            _=>false,
+        },
+        0<=lo<=hi<=t.ts_spec().len(),
+        forall|j:int| 0<=j<t.ts_spec().len() ==> (lo<=j<hi)==
+            #[trigger] crate::ast_macros::time_window_member(t.ts_spec(),iv,anchor as int,j,past),
+    ensures lia_inst_recipe_valid(r,task,t),
+{
+    let (p,i)=match task {LiaInstTask::At(p,i)=>(p,i), _=>{assert(false); (arbitrary(),0usize)}};
+    let q=match r {LiaInstExpansion::Points(q,_,_)=>q, _=>{assert(false); arbitrary()}};
+    assert forall|k:nat| k<lia_inst_recipe_count(r) implies
+        #[trigger] lia_inst_task_rank(lia_inst_recipe_child(r,k))<lia_inst_task_rank(task) by {}
+    assert forall|k:nat| k<lia_inst_recipe_count(r) implies #[trigger] lia_inst_task_wf(lia_inst_recipe_child(r,k),t) by {}
+    assert forall|e:Seq<int>| #[trigger] lia_inst_recipe_sem(r,t,e)==lia_inst_task_sem(task,t,e) by {
+        reveal_with_fuel(presburger_eval_affine_query,2);
+        let ts=t.ts_spec();
+        let allowed=|j:int| if past {j<=i && iv.contains_rat_spec(rat_sub(ts[i as int].view_rat(),ts[j].view_rat()))}
+            else {i<=j && iv.contains_rat_spec(rat_sub(ts[j].view_rat(),ts[i as int].view_rat()))};
+        if lia_inst_recipe_sem(r,t,e) {
+            let k=choose|k:nat| k<lia_inst_recipe_count(r) && #[trigger] lia_inst_task_sem(lia_inst_recipe_child(r,k),t,e);
+            let j=lo as int+k as int;
+            assert(lia_inst_task_sem(LiaInstTask::At(q,j as usize),t,e));
+            crate::ast_macros::lemma_time_window_member_rat(ts,iv,i as int,j,past);
+            assert(crate::ast_macros::time_window_member(ts,iv,i as int,j,past));
+            assert(presburger_int_range(j,0,ts.len() as int));
+            assert(allowed(j));
+            assert(lia_instantiate_eval(*p,t,i as int,e));
+        }
+        if lia_inst_task_sem(task,t,e) {
+            let j=choose|j:int| #[trigger] presburger_int_range(j,0,ts.len() as int)
+                && allowed(j) && lia_instantiate_eval(*q,t,j,e);
+            assert(0<=j<ts.len());
+            crate::ast_macros::lemma_time_window_member_rat(ts,iv,i as int,j,past);
+            assert(crate::ast_macros::time_window_member(ts,iv,i as int,j,past));
+            assert(lo<=j<hi);
+            let k=(j-lo as int) as nat;
+            assert(lia_inst_task_sem(lia_inst_recipe_child(r,k),t,e));
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_lia_inst_witness_window(r:LiaInstExpansion,task:LiaInstTask,t:IntIndexedTrace,iv:Interval)
+    requires t.wf_spec(),lia_inst_task_wf(task,t),
+        match (task,r) {
+            (LiaInstTask::At(p,i), LiaInstExpansion::Witnesses{left,right,anchor,lo,hi,past}) =>
+                anchor==i && lo<=hi<=t.ts_spec().len()
+                && (if past {hi<=anchor+1 && *p==LiaQueryPlan::Since(iv,Box::new(*left),Box::new(*right))}
+                    else {anchor<=lo && *p==LiaQueryPlan::Until(iv,Box::new(*left),Box::new(*right))})
+                && (forall|j:int| 0<=j<t.ts_spec().len() ==> (lo<=j<hi)==
+                    #[trigger] crate::ast_macros::time_window_member(t.ts_spec(),iv,i as int,j,past)),
+            _=>false,
+        },
+    ensures lia_inst_recipe_valid(r,task,t),
+{
+    let (p,i)=match task {LiaInstTask::At(p,i)=>(p,i), _=>{assert(false); (arbitrary(),0usize)}};
+    let (left,right,anchor,lo,hi,past)=match r {LiaInstExpansion::Witnesses{left,right,anchor,lo,hi,past}=>(left,right,anchor,lo,hi,past), _=>{assert(false); arbitrary()}};
+    assert forall|k:nat| k<lia_inst_recipe_count(r) implies
+        #[trigger] lia_inst_task_rank(lia_inst_recipe_child(r,k))<lia_inst_task_rank(task) by {}
+    assert forall|k:nat| k<lia_inst_recipe_count(r) implies #[trigger] lia_inst_task_wf(lia_inst_recipe_child(r,k),t) by {
+        let j=lo as int+k as int;
+        assert(lo<=j<hi);
+        if past { assert(j<=i); } else { assert(i<=j); }
+    }
+    assert forall|e:Seq<int>| #[trigger] lia_inst_recipe_sem(r,t,e)==lia_inst_task_sem(task,t,e) by {
+        reveal_with_fuel(presburger_eval_affine_query,2);
+        let ts=t.ts_spec();
+        let allowed=|j:int| if past {j<=i && iv.contains_rat_spec(rat_sub(ts[i as int].view_rat(),ts[j].view_rat()))}
+            else {i<=j && iv.contains_rat_spec(rat_sub(ts[j].view_rat(),ts[i as int].view_rat()))};
+        let witness=|j:usize| LiaInstTask::Witness{left,right,anchor,event:j,past};
+        if lia_inst_recipe_sem(r,t,e) {
+            let k=choose|k:nat| k<lia_inst_recipe_count(r) && #[trigger] lia_inst_task_sem(lia_inst_recipe_child(r,k),t,e);
+            let j=lo as int+k as int;
+            assert(lia_inst_task_sem(witness(j as usize),t,e));
+            crate::ast_macros::lemma_time_window_member_rat(ts,iv,i as int,j,past);
+            assert(crate::ast_macros::time_window_member(ts,iv,i as int,j,past));
+            assert(presburger_int_range(j,0,ts.len() as int));
+            assert(allowed(j));
+            assert(lia_instantiate_eval(*right,t,j,e));
+            assert forall|k:int| #[trigger] presburger_int_range(k,0,ts.len() as int)
+                && ((if past {j<k<=i} else {i<=k<j})) implies lia_instantiate_eval(*left,t,k,e) by {
+                assert(lia_inst_task_sem(witness(j as usize),t,e));
+            }
+            assert(lia_instantiate_eval(*p,t,i as int,e));
+        }
+        if lia_inst_task_sem(task,t,e) {
+            let horizon=ts.len() as int;
+            let qr=*right;
+            let pl=*left;
+            let clock=|k:int| ts[k].view_rat();
+            let j=if past {
+                let j=choose|j:int| #[trigger] presburger_int_range(j,0,horizon) && j<=i
+                    && iv.contains_rat_spec(rat_sub(clock(i as int),clock(j)))
+                    && presburger_eval_affine_query(qr,t,j,0,horizon,e)
+                    && (forall|k:int| #[trigger] presburger_int_range(k,0,horizon) ==> j<k ==> k<=i ==> presburger_eval_affine_query(pl,t,k,0,horizon,e));
+                assert(lia_inst_task_sem(witness(j as usize),t,e));
+                j
+            } else {
+                let j=choose|j:int| #[trigger] presburger_int_range(j,0,horizon) && i<=j
+                    && iv.contains_rat_spec(rat_sub(clock(j),clock(i as int)))
+                    && presburger_eval_affine_query(qr,t,j,0,horizon,e)
+                    && (forall|k:int| #[trigger] presburger_int_range(k,0,horizon) ==> i<=k ==> k<j ==> presburger_eval_affine_query(pl,t,k,0,horizon,e));
+                assert(lia_inst_task_sem(witness(j as usize),t,e));
+                j
+            };
+            assert(0<=j<ts.len());
+            crate::ast_macros::lemma_time_window_member_rat(ts,iv,i as int,j,past);
+            assert(crate::ast_macros::time_window_member(ts,iv,i as int,j,past));
+            assert(lo<=j<hi);
+            let k=(j-lo as int) as nat;
+            assert(lia_inst_task_sem(lia_inst_recipe_child(r,k),t,e));
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_lia_inst_between(r:LiaInstExpansion,task:LiaInstTask,t:IntIndexedTrace)
+    requires t.wf_spec(),lia_inst_task_wf(task,t),
+        match (task,r) {
+            (LiaInstTask::Witness{left,right,anchor,event,past},LiaInstExpansion::Between{left:l,right:q,lo,hi,event:j}) =>
+                left==l && right==q && event==j
+                && (if past {lo==event+1 && hi==anchor+1} else {lo==anchor && hi==event}),
+            _=>false,
+        },
+    ensures lia_inst_recipe_valid(r,task,t),
+{
+    let (left,right,anchor,event,past)=match task {LiaInstTask::Witness{left,right,anchor,event,past}=>(left,right,anchor,event,past), _=>{assert(false); arbitrary()}};
+    let (lo,hi)=match r {LiaInstExpansion::Between{lo,hi,..}=>(lo,hi), _=>{assert(false); arbitrary()}};
+    assert(lo<=hi<=t.ts_spec().len());
+    assert(hi-lo<usize::MAX);
+    assert(event<t.ts_spec().len());
+    assert(lia_inst_recipe_count(r)<=t.ts_spec().len()+1);
+    assert forall|k:nat| k<lia_inst_recipe_count(r) implies
+        #[trigger] lia_inst_task_rank(lia_inst_recipe_child(r,k))<lia_inst_task_rank(task) by {}
+    assert forall|k:nat| k<lia_inst_recipe_count(r) implies #[trigger] lia_inst_task_wf(lia_inst_recipe_child(r,k),t) by {}
+    assert forall|e:Seq<int>| #[trigger] lia_inst_recipe_sem(r,t,e)==lia_inst_task_sem(task,t,e) by {
+        reveal_with_fuel(presburger_eval_affine_query,2);
+        if lia_inst_recipe_sem(r,t,e) {
+            assert(lia_inst_recipe_count(r)>0);
+            assert(lia_inst_task_sem(lia_inst_recipe_child(r,0),t,e));
+            assert(lia_instantiate_eval(*right,t,event as int,e));
+            assert forall|j:int| #[trigger] presburger_int_range(j,0,t.ts_spec().len() as int)
+                && lo<=j<hi implies lia_instantiate_eval(*left,t,j,e) by {
+                let k=(j-lo+1) as nat;
+                assert(k<lia_inst_recipe_count(r));
+                assert(lia_inst_task_sem(lia_inst_recipe_child(r,k),t,e));
+                assert(lia_instantiate_eval(*left,t,j,e));
+            }
+        }
+        if lia_inst_task_sem(task,t,e) {
+            assert forall|k:nat| k<lia_inst_recipe_count(r) implies #[trigger] lia_inst_task_sem(lia_inst_recipe_child(r,k),t,e) by {
+                if k>0 {
+                    let j=lo as int +k as int-1;
+                    assert(presburger_int_range(j,0,t.ts_spec().len() as int));
+                    assert(lia_instantiate_eval(*left,t,j,e));
+                }
+            }
+        }
+    }
+}
+
+fn lia_inst_adjacent(ts:&[ExactRat], iv:&Interval, i:usize, past:bool) -> (out:Option<usize>)
+    requires i<ts@.len(), crate::trace::monotone_times_spec(ts@), iv.wf(),
+    ensures
+        match out {
+            Some(j)=>j<ts@.len() && (if past {j+1==i} else {i+1==j}),
+            None=>true,
+        },
+        out.is_some() == (if past {
+            0<i && crate::ast_macros::time_window_member(ts@,*iv,i as int,i as int-1,true)
+        } else {
+            i+1<ts@.len() && crate::ast_macros::time_window_member(ts@,*iv,i as int,i as int+1,false)
+        }),
+{
+    let j=if past {
+        if i==0 { return None; }
+        i-1
+    } else {
+        if i>=ts.len()-1 { return None; }
+        i+1
+    };
+    let a=if past { &ts[i] } else { &ts[j] };
+    let b=if past { &ts[j] } else { &ts[i] };
+    let d=a.sub(b);
+    proof {
+        use crate::num::rat_sub;
+        let raw=rat_sub(a.view_rat(),b.view_rat());
+        crate::locality::lemma_time_shift(a.view_rat(),b.view_rat());
+        crate::locality::lemma_real_fraction_order(d.view_rat(),raw);
+        let rv=crate::lra_rqc_philly::lra_rat_value(d.view_rat());
+        crate::locality::lemma_real_fraction_order(iv.left.view_rat(),d.view_rat());
+        if let crate::interval::RightBound::Finite(r)=&iv.right {
+            crate::locality::lemma_real_fraction_order(d.view_rat(),r.view_rat());
+        }
+        assert(iv.contains_rat_spec(d.view_rat())==crate::compiler::lra_real_interval(*iv,rv));
+    }
+    if iv.contains(&d) { Some(j) } else { None }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_lia_inst_boolean(p:&LiaQueryPlan,q:&LiaQueryPlan,root:&LiaQueryPlan,t:IntIndexedTrace,i:usize,and:bool)
+    requires
+        t.wf_spec(), lia_inst_task_wf(LiaInstTask::At(root,i),t),
+        *root==(if and { LiaQueryPlan::Conj(Box::new(*p),Box::new(*q)) }
+            else { LiaQueryPlan::Disj(Box::new(*p),Box::new(*q)) }),
+    ensures lia_inst_recipe_valid(LiaInstExpansion::Binary(and,LiaInstTask::At(p,i),LiaInstTask::At(q,i)),LiaInstTask::At(root,i),t),
+{
+    let l=LiaInstTask::At(p,i);
+    let r=LiaInstTask::At(q,i);
+    let root=LiaInstTask::At(root,i);
+    let out=LiaInstExpansion::Binary(and,l,r);
+    assert forall|k:nat| k<lia_inst_recipe_count(out) implies
+        #[trigger] lia_inst_task_wf(lia_inst_recipe_child(out,k),t) by {}
+    assert forall|k:nat| k<lia_inst_recipe_count(out) implies
+        #[trigger] lia_inst_task_rank(lia_inst_recipe_child(out,k))<lia_inst_task_rank(root) by {}
+    assert forall|e:Seq<int>| #[trigger] lia_inst_recipe_sem(out,t,e)==lia_inst_task_sem(root,t,e) by {
+        assert(lia_inst_recipe_child(out,0)==l);
+        assert(lia_inst_recipe_child(out,1)==r);
+        if and && lia_inst_recipe_sem(out,t,e) {
+            assert(lia_inst_task_sem(l,t,e));
+            assert(lia_inst_task_sem(r,t,e));
+        }
+        if and && lia_inst_task_sem(root,t,e) {
+            assert forall|k:nat| k<2 implies #[trigger] lia_inst_task_sem(lia_inst_recipe_child(out,k),t,e) by {
+                if k==0 { assert(lia_inst_recipe_child(out,k)==l); } else { assert(lia_inst_recipe_child(out,k)==r); }
+            }
+        }
+        if !and && lia_inst_recipe_sem(out,t,e) {
+            let k=choose|k:nat| k<2 && #[trigger] lia_inst_task_sem(lia_inst_recipe_child(out,k),t,e);
+            if k==0 { assert(lia_inst_recipe_child(out,k)==l); } else { assert(lia_inst_recipe_child(out,k)==r); }
+        }
+        if !and && lia_inst_task_sem(root,t,e) {
+            if lia_inst_task_sem(l,t,e) { assert(lia_inst_recipe_sem(out,t,e)); }
+            else { assert(lia_inst_task_sem(r,t,e)); assert(lia_inst_recipe_sem(out,t,e)); }
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_lia_inst_unary(root:&LiaQueryPlan,child:&LiaQueryPlan,t:IntIndexedTrace,i:usize,op:LiaInstUnary)
+    requires
+        t.wf_spec(),lia_inst_task_wf(LiaInstTask::At(root,i),t),
+        match op {
+            LiaInstUnary::Not=>*root==LiaQueryPlan::Neg(Box::new(*child)),
+            LiaInstUnary::Adom=>*root==LiaQueryPlan::Adom(Box::new(*child)),
+            LiaInstUnary::Project=>*root==LiaQueryPlan::Project(Box::new(*child)),
+            _=>false,
+        },
+    ensures lia_inst_recipe_valid(LiaInstExpansion::Unary(op,LiaInstTask::At(child,i)),LiaInstTask::At(root,i),t),
+{
+    let child=LiaInstTask::At(child,i);
+    let root=LiaInstTask::At(root,i);
+    let out=LiaInstExpansion::Unary(op,child);
+    assert forall|k:nat| k<lia_inst_recipe_count(out) implies
+        #[trigger] lia_inst_task_wf(lia_inst_recipe_child(out,k),t) by {}
+    assert forall|k:nat| k<lia_inst_recipe_count(out) implies
+        #[trigger] lia_inst_task_rank(lia_inst_recipe_child(out,k))<lia_inst_task_rank(root) by {}
+    assert forall|e:Seq<int>| #[trigger] lia_inst_recipe_sem(out,t,e)==lia_inst_task_sem(root,t,e) by {
+        reveal_with_fuel(presburger_eval_affine_query,2);
+        match op { LiaInstUnary::Not | LiaInstUnary::Project | LiaInstUnary::Adom => {}, _=>assert(false) }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_lia_inst_adjacent(root:&LiaQueryPlan,child:&LiaQueryPlan,t:IntIndexedTrace,i:usize,iv:Interval,past:bool,at:Option<usize>)
+    requires
+        t.wf_spec(),lia_inst_task_wf(LiaInstTask::At(root,i),t),
+        *root==(if past {LiaQueryPlan::Prev(iv,Box::new(*child))} else {LiaQueryPlan::Next(iv,Box::new(*child))}),
+        match at {
+            Some(j)=>j<t.ts_spec().len() && (if past {j+1==i} else {i+1==j}),
+            None=>true,
+        },
+        at.is_some() == (if past {
+            0<i && crate::ast_macros::time_window_member(t.ts_spec(),iv,i as int,i as int-1,true)
+        } else {
+            i+1<t.ts_spec().len() && crate::ast_macros::time_window_member(t.ts_spec(),iv,i as int,i as int+1,false)
+        }),
+    ensures lia_inst_recipe_valid(
+        match at {Some(j)=>LiaInstExpansion::Unary(LiaInstUnary::Copy,LiaInstTask::At(child,j)),None=>LiaInstExpansion::False},
+        LiaInstTask::At(root,i),t),
+{
+    let root=LiaInstTask::At(root,i);
+    let out=match at {Some(j)=>LiaInstExpansion::Unary(LiaInstUnary::Copy,LiaInstTask::At(child,j)),None=>LiaInstExpansion::False};
+    assert forall|k:nat| k<lia_inst_recipe_count(out) implies
+        #[trigger] lia_inst_task_wf(lia_inst_recipe_child(out,k),t) by {}
+    assert forall|k:nat| k<lia_inst_recipe_count(out) implies
+        #[trigger] lia_inst_task_rank(lia_inst_recipe_child(out,k))<lia_inst_task_rank(root) by {}
+    assert forall|e:Seq<int>| #[trigger] lia_inst_recipe_sem(out,t,e)==lia_inst_task_sem(root,t,e) by {
+        reveal_with_fuel(presburger_eval_affine_query,2);
+        if past && i>0 {
+            crate::ast_macros::lemma_time_window_member_rat(t.ts_spec(),iv,i as int,i as int-1,true);
+        } else if !past && i+1<t.ts_spec().len() {
+            crate::ast_macros::lemma_time_window_member_rat(t.ts_spec(),iv,i as int,i as int+1,false);
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(30)]
+fn lia_inst_expand<'a>(task:LiaInstTask<'a>,t:&IntIndexedTrace) -> (out:LiaInstExpansion<'a>)
+    requires t.wf_spec(), lia_inst_task_wf(task,*t),
+    ensures lia_inst_recipe_valid(out,task,*t), (out is Between) == (task is Witness),
+{
+    let ts=t.ts();
+    let out=match task {
+        LiaInstTask::At(p,i)=>match p {
+            LiaQueryPlan::Atom(_) | LiaQueryPlan::Tp(_) | LiaQueryPlan::Rel{..} => LiaInstExpansion::Leaf(p,i),
+            LiaQueryPlan::Neg(q)=>{
+                proof { lemma_lia_inst_unary(p,&**q,*t,i,LiaInstUnary::Not); }
+                LiaInstExpansion::Unary(LiaInstUnary::Not,LiaInstTask::At(&**q,i))
+            },
+            LiaQueryPlan::Adom(q)=>{
+                proof { lemma_lia_inst_unary(p,&**q,*t,i,LiaInstUnary::Adom); }
+                LiaInstExpansion::Unary(LiaInstUnary::Adom,LiaInstTask::At(&**q,i))
+            },
+            LiaQueryPlan::Project(q)=>{
+                proof { lemma_lia_inst_unary(p,&**q,*t,i,LiaInstUnary::Project); }
+                LiaInstExpansion::Unary(LiaInstUnary::Project,LiaInstTask::At(&**q,i))
+            },
+            LiaQueryPlan::Conj(q,r)|LiaQueryPlan::Disj(q,r)=>{
+                let and=matches!(p,LiaQueryPlan::Conj(..));
+                proof { lemma_lia_inst_boolean(&**q,&**r,p,*t,i,and); }
+                LiaInstExpansion::Binary(and,LiaInstTask::At(&**q,i),LiaInstTask::At(&**r,i))
+            },
+            LiaQueryPlan::Prev(iv,q)|LiaQueryPlan::Next(iv,q)=>{
+                let past=matches!(p,LiaQueryPlan::Prev(..));
+                let j=lia_inst_adjacent(ts,iv,i,past);
+                proof { lemma_lia_inst_adjacent(p,&**q,*t,i,*iv,past,j); }
+                match j {
+                    Some(j)=>LiaInstExpansion::Unary(LiaInstUnary::Copy,LiaInstTask::At(&**q,j)),
+                    None=>LiaInstExpansion::False,
+                }
+            },
+            LiaQueryPlan::Once(iv,q)|LiaQueryPlan::Eventually(iv,q)=>{
+                let past=matches!(p,LiaQueryPlan::Once(..));
+                let range=if past {crate::ast_macros::verified_past_window_range(ts,iv,i)}
+                    else {crate::ast_macros::verified_future_window_range(ts,iv,i)};
+                let r=LiaInstExpansion::Points(&**q,range.start,range.end);
+                proof { lemma_lia_inst_point_window(r,task,*t,*iv,past,range.start,range.end,i); }
+                r
+            },
+            LiaQueryPlan::Since(iv,l,q)|LiaQueryPlan::Until(iv,l,q)=>{
+                let past=matches!(p,LiaQueryPlan::Since(..));
+                let range=if past {crate::ast_macros::verified_past_window_range(ts,iv,i)}
+                    else {crate::ast_macros::verified_future_window_range(ts,iv,i)};
+                let r=LiaInstExpansion::Witnesses{left:&**l,right:&**q,anchor:i,lo:range.start,hi:range.end,past};
+                proof { lemma_lia_inst_witness_window(r,task,*t,*iv); }
+                r
+            },
+        },
+        LiaInstTask::Witness{left,right,anchor,event,past}=>{
+            let (lo,hi)=if past {(event+1,anchor+1)} else {(anchor,event)};
+            let out=LiaInstExpansion::Between{left,right,lo,hi,event};
+            proof { lemma_lia_inst_between(out,task,*t); }
+            out
+        },
+    };
+    out
+}
+proof fn lemma_lia_inst_admission_intervals(q:LiaQueryPlan,binders:Seq<bool>)
+    requires affine_summary(q,binders).ok,
+    ensures lia_inst_intervals_wf(q),
+    decreases q,
+{
+    reveal_with_fuel(lia_inst_intervals_wf,2);
+    match q {
+        LiaQueryPlan::Rel {..} | LiaQueryPlan::Tp(_) | LiaQueryPlan::Atom(_)=>{},
+        LiaQueryPlan::Neg(p)=> match *p {
+            LiaQueryPlan::Atom(_)=>{},
+            _=>lemma_lia_inst_admission_intervals(*p,binders),
+        },
+        LiaQueryPlan::Conj(p,r) | LiaQueryPlan::Disj(p,r)=>{
+            assert(affine_summary(*p,binders).ok && affine_summary(*r,binders).ok);
+            lemma_lia_inst_admission_intervals(*p,binders);
+            lemma_lia_inst_admission_intervals(*r,binders);
+        },
+        LiaQueryPlan::Since(iv,p,r) | LiaQueryPlan::Until(iv,p,r)=>{
+            assert(iv.well_formed_spec());
+            assert(affine_summary(*p,binders).ok && affine_summary(*r,binders).ok);
+            lemma_lia_inst_admission_intervals(*p,binders);
+            lemma_lia_inst_admission_intervals(*r,binders);
+        },
+        LiaQueryPlan::Prev(iv,p) | LiaQueryPlan::Next(iv,p) |
+        LiaQueryPlan::Once(iv,p) | LiaQueryPlan::Eventually(iv,p)=>{
+            assert(iv.well_formed_spec());
+            lemma_lia_inst_admission_intervals(*p,binders);
+        },
+        LiaQueryPlan::Project(p)=>{
+            let inner=seq![true]+binders;
+            assert(affine_summary(*p,inner).ok);
+            lemma_lia_inst_admission_intervals(*p,inner);
+        },
+        LiaQueryPlan::Adom(p)=>{
+            let inner=seq![false]+binders;
+            assert(affine_summary(*p,inner).ok);
+            lemma_lia_inst_admission_intervals(*p,inner);
+        },
+    }
+}
+spec fn lia_inst_scope(r:LiaInstExpansion,k:nat,domain:Seq<ExactInt>) -> Option<Option<ExactInt>> {
+    match r {
+        LiaInstExpansion::Unary(LiaInstUnary::Adom,_)=>Some(Some(domain[k as int])),
+        LiaInstExpansion::Unary(LiaInstUnary::Project,_)=>Some(None),
+        _=>None,
+    }
+}
+
+spec fn lia_inst_scoped_env(
+    r:LiaInstExpansion,k:nat,domain:Seq<ExactInt>,layout:Seq<Option<ExactInt>>,
+) -> Seq<Option<ExactInt>> {
+    match lia_inst_scope(r,k,domain) {
+        Some(local) => layout.push(local),
+        None=>layout,
+    }
+}
+
+spec fn lia_inst_child_count(r:LiaInstExpansion,domain:Seq<ExactInt>) -> nat {
+    if matches!(r,LiaInstExpansion::Unary(LiaInstUnary::Adom,_)) {domain.len()}
+    else {lia_inst_recipe_count(r)}
+}
+
+fn lia_inst_count_with_domain(r:LiaInstExpansion,domain:&[ExactInt]) -> (out:usize)
+    requires match r {
+        LiaInstExpansion::Points(_,lo,hi) | LiaInstExpansion::Witnesses {lo,hi,..}=>lo<=hi,
+        LiaInstExpansion::Between {lo,hi,..}=>lo<=hi && hi-lo<usize::MAX,
+        _=>true,
+    },
+    ensures out==lia_inst_child_count(r,domain@),
+{
+    if matches!(r,LiaInstExpansion::Unary(LiaInstUnary::Adom,_)) {domain.len()}
+    else {lia_inst_count(r)}
+}
+
+fn lia_inst_select_child<'a>(
+    r:LiaInstExpansion<'a>, k:usize, domain:&[ExactInt],
+) -> (out:(LiaInstTask<'a>,Option<Option<ExactInt>>))
+    requires
+        k<lia_inst_child_count(r,domain@),
+        match r {
+            LiaInstExpansion::Points(_,lo,hi) | LiaInstExpansion::Witnesses {lo,hi,..}
+                | LiaInstExpansion::Between {lo,hi,..}=>lo<=hi,
+            _=>true,
+        },
+    ensures
+        out.0==lia_inst_recipe_child(r,k as nat),
+        out.1==lia_inst_scope(r,k as nat,domain@),
+{
+    match r {
+        LiaInstExpansion::Unary(LiaInstUnary::Adom,task)=>(task,Some(Some(domain[k].clone_int()))),
+        LiaInstExpansion::Unary(LiaInstUnary::Project,task)=>(task,Some(None)),
+        _=>(lia_inst_child(r,k),None),
+    }
+}
+
+spec fn lia_inst_result(task:LiaInstTask,out:CooperQf,t:IntIndexedTrace,layout:Seq<Option<ExactInt>>) -> bool {
+    forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)==lia_inst_task_sem(task,t,lia_inst_env(layout,e))
+}
+
+spec fn lia_inst_value_at(
+    r:LiaInstExpansion,values:Seq<CooperQf>,t:IntIndexedTrace,layout:Seq<Option<ExactInt>>,
+    domain:Seq<ExactInt>,k:int,
+) -> bool {
+    lia_inst_result(
+        lia_inst_recipe_child(r,k as nat), values[k], t, lia_inst_scoped_env(r,k as nat,domain,layout),
+    )
+}
+
+spec fn lia_inst_values_refine(
+    r:LiaInstExpansion,values:Seq<CooperQf>,t:IntIndexedTrace,layout:Seq<Option<ExactInt>>,
+    domain:Seq<ExactInt>,
+) -> bool {
+    values.len()<=lia_inst_child_count(r,domain)
+        && forall|k:int| 0<=k<values.len() ==> #[trigger] lia_inst_value_at(r,values,t,layout,domain,k)
+}
+
+spec fn lia_projection_refines(before:CooperQf,out:CooperQf) -> bool {
+    forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)==
+        (exists|z:int| #![trigger seq![z]] lia_qf_eval(before,seq![z]+e))
+}
+
+spec fn lia_verified_cooper_project<E:Fn(CooperQf)->CooperQf>(eliminate:E) -> bool {
+    &&& forall|f:CooperQf| #[trigger] call_requires(eliminate,(f,))
+    &&& forall|f:CooperQf,out:CooperQf|
+        #[trigger] call_ensures(eliminate,(f,),out) ==> lia_projection_refines(f,out)
+}
+
+spec fn lia_inst_domain_valid(t:IntIndexedTrace,domain:Seq<ExactInt>) -> bool {
+    forall|z:int| #[trigger] lia_domain_has(domain,z)
+        ==presburger_value_in_window(t,0,t.snapshots_spec().len() as int,z)
+}
+
+proof fn lemma_lia_inst_child_properties(
+    r:LiaInstExpansion,task:LiaInstTask,t:IntIndexedTrace,domain:Seq<ExactInt>,k:nat,
+)
+    requires lia_inst_recipe_valid(r,task,t),k<lia_inst_child_count(r,domain),
+    ensures
+        lia_inst_task_wf(lia_inst_recipe_child(r,k),t),
+        lia_inst_task_rank(lia_inst_recipe_child(r,k))<lia_inst_task_rank(task),
+{
+    if let LiaInstExpansion::Unary(LiaInstUnary::Adom,p)=r {
+        assert(lia_inst_recipe_count(r)==1);
+        assert(lia_inst_recipe_child(r,0)==p);
+        assert(lia_inst_task_wf(lia_inst_recipe_child(r,0),t));
+        assert(lia_inst_task_rank(lia_inst_recipe_child(r,0))<lia_inst_task_rank(task));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_lia_inst_pack(
+    r:LiaInstExpansion, task:LiaInstTask,t:IntIndexedTrace,values:Seq<CooperQf>,
+    layout:Seq<Option<ExactInt>>,domain:Seq<ExactInt>,
+)
+    requires lia_inst_recipe_valid(r,task,t), lia_inst_values_refine(r,values,t,layout,domain),
+        values.len()==lia_inst_child_count(r,domain),
+        !matches!(r,LiaInstExpansion::Unary(LiaInstUnary::Copy|LiaInstUnary::Not|LiaInstUnary::Project,_)
+            | LiaInstExpansion::Leaf(_,_) | LiaInstExpansion::False),
+        lia_inst_domain_valid(t,domain),t.wf_spec(),
+    ensures
+        forall|e:Seq<int>| #[trigger] lia_qf_fold_truth(values,lia_inst_recipe_and(r),e)
+            == lia_inst_task_sem(task,t,lia_inst_env(layout,e)),
+{
+    if let LiaInstExpansion::Unary(LiaInstUnary::Adom,p)=r {
+        assert forall|e:Seq<int>| #[trigger] lia_qf_fold_truth(values,false,e)
+            == lia_inst_task_sem(task,t,lia_inst_env(layout,e)) by {
+            let outer=lia_inst_env(layout,e);
+            let hi=t.ts_spec().len() as int;
+            assert(lia_inst_recipe_sem(r,t,outer)==lia_inst_task_sem(task,t,outer));
+            if lia_qf_fold_truth(values,false,e) {
+                let k=choose|k:int| 0<=k<values.len() && #[trigger] lia_qf_eval(values[k],e);
+                let d=domain[k];
+                let z=d.view_int();
+                assert(lia_inst_value_at(r,values,t,layout,domain,k));
+                assert(lia_inst_scoped_env(r,k as nat,domain,layout)==layout.push(Some(d)));
+                lemma_lia_inst_subs_extended(layout,Some(d),e,z);
+                assert(lia_inst_task_sem(p,t,seq![z]+outer));
+                assert(lia_domain_has(domain,z));
+                assert(presburger_value_in_window(t,0,hi,z));
+            }
+            if lia_inst_recipe_sem(r,t,outer) {
+                let z=choose|z:int| #![trigger seq![z]] presburger_value_in_window(t,0,hi,z)
+                    && lia_inst_task_sem(p,t,seq![z]+outer);
+                assert(lia_domain_has(domain,z));
+                let k=choose|k:int| 0<=k<domain.len() && (#[trigger] domain[k]).view_int()==z;
+                let d=domain[k];
+                assert(lia_inst_value_at(r,values,t,layout,domain,k));
+                lemma_lia_inst_subs_extended(layout,Some(d),e,z);
+                assert(lia_inst_task_sem(p,t,lia_inst_env(layout.push(Some(d)),e)));
+                assert(lia_qf_eval(values[k],e));
+            }
+        }
+    } else {
+        assert forall|e:Seq<int>| #[trigger] lia_qf_fold_truth(values,lia_inst_recipe_and(r),e)
+            == lia_inst_task_sem(task,t,lia_inst_env(layout,e)) by {
+            let outer=lia_inst_env(layout,e);
+            assert(lia_inst_recipe_sem(r,t,outer)==lia_inst_task_sem(task,t,outer));
+            assert forall|k:int| 0<=k<values.len() implies #[trigger] lia_qf_eval(values[k],e)
+                == #[trigger] lia_inst_task_sem(lia_inst_recipe_child(r,k as nat),t,outer) by {
+                assert(lia_inst_value_at(r,values,t,layout,domain,k));
+                assert(lia_inst_scoped_env(r,k as nat,domain,layout)==layout);
+            }
+            let and=lia_inst_recipe_and(r);
+            if and {
+                if lia_qf_fold_truth(values,true,e) {
+                    assert forall|k:nat| k<lia_inst_recipe_count(r) implies
+                        #[trigger] lia_inst_task_sem(lia_inst_recipe_child(r,k),t,outer) by {
+                        assert(k<values.len());
+                        assert(lia_qf_eval(values[k as int],e));
+                        assert(lia_inst_value_at(r,values,t,layout,domain,k as int));
+                        assert(lia_inst_scoped_env(r,k,domain,layout)==layout);
+                        assert(lia_qf_eval(values[k as int],e)==lia_inst_task_sem(lia_inst_recipe_child(r,k),t,outer));
+                    }
+                }
+                if lia_inst_recipe_sem(r,t,outer) {
+                    assert forall|k:int| 0<=k<values.len() implies #[trigger] lia_qf_eval(values[k],e) by {
+                        assert(lia_inst_task_sem(lia_inst_recipe_child(r,k as nat),t,outer));
+                    }
+                }
+            } else {
+                if lia_qf_fold_truth(values,false,e) {
+                    let k=choose|k:int| 0<=k<values.len() && #[trigger] lia_qf_eval(values[k],e);
+                    assert(lia_inst_task_sem(lia_inst_recipe_child(r,k as nat),t,outer));
+                }
+                if lia_inst_recipe_sem(r,t,outer) {
+                    let k=choose|k:nat| k<lia_inst_recipe_count(r) &&
+                        #[trigger] lia_inst_task_sem(lia_inst_recipe_child(r,k),t,outer);
+                    assert(k<values.len());
+                    assert(lia_inst_value_at(r,values,t,layout,domain,k as int));
+                    assert(lia_inst_scoped_env(r,k,domain,layout)==layout);
+                    assert(lia_qf_eval(values[k as int],e)==lia_inst_task_sem(lia_inst_recipe_child(r,k),t,outer));
+                    assert(lia_qf_eval(values[k as int],e));
+                }
+            }
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+fn lia_inst_assemble<E:Fn(CooperQf)->CooperQf>(
+    r:LiaInstExpansion, Ghost(task):Ghost<LiaInstTask>, t:&IntIndexedTrace,mut values:Vec<CooperQf>,
+    layout:&[Option<ExactInt>],_domain:&[ExactInt],eliminate:&E,
+) -> (out:CooperQf)
+    requires t.wf_spec(),lia_inst_task_wf(task,*t),lia_inst_recipe_valid(r,task,*t),
+        lia_inst_values_refine(r,values@,*t,layout@,_domain@),
+        values@.len()==lia_inst_child_count(r,_domain@),
+        lia_inst_domain_valid(*t,_domain@),lia_verified_cooper_project(*eliminate),
+    ensures lia_inst_result(task,out,*t,layout@),
+{
+    let ghost inputs=values@;
+    let out=match r {
+        LiaInstExpansion::Leaf(q,i)=>match q {
+            LiaQueryPlan::Atom(a)=>lia_inst_atom(a,layout),
+            LiaQueryPlan::Tp(v)=>lia_inst_timepoint(t,i,*v,layout),
+            LiaQueryPlan::Rel{rel,args}=>lia_inst_relation(&t.snapshots()[i],rel,args,layout),
+            _=>unreachable!(),
+        },
+        LiaInstExpansion::False=>lia_qf_bool(false),
+        LiaInstExpansion::Unary(LiaInstUnary::Copy|LiaInstUnary::Not|LiaInstUnary::Project,_p)=>{
+            let child=values.pop().unwrap();
+            assert(lia_inst_value_at(r,inputs,*t,layout@,_domain@,0));
+            match r {
+                LiaInstExpansion::Unary(LiaInstUnary::Copy,_)=>child,
+                LiaInstExpansion::Unary(LiaInstUnary::Not,_)=>lia_qf_negate(child),
+                _=>{
+                    let out=eliminate(child);
+                    proof {
+                        assert(lia_projection_refines(child,out));
+                        assert forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)
+                            ==lia_inst_recipe_sem(r,*t,lia_inst_env(layout@,e)) by {
+                            let old=lia_inst_env(layout@,e);
+                            let dst=layout@.push(None);
+                            assert(lia_inst_scoped_env(r,0,_domain@,layout@)==dst);
+                            assert forall|z:int| #![trigger seq![z]] lia_qf_eval(child,seq![z]+e)
+                                ==lia_inst_task_sem(_p,*t,seq![z]+old) by {
+                                lemma_lia_inst_subs_extended(layout@,None,e,z);
+                                assert(lia_qf_eval(child,seq![z]+e)
+                                    ==lia_inst_task_sem(_p,*t,lia_inst_env(dst,seq![z]+e)));
+                            }
+                        }
+                    }
+                    out
+                },
+            }
+        },
+        _=>{
+            proof { lemma_lia_inst_pack(r,task,*t,values@,layout@,_domain@); }
+            let and=matches!(r,LiaInstExpansion::Between{..}|LiaInstExpansion::Binary(true,_,_));
+            assert(and==lia_inst_recipe_and(r));
+            lia_qf_pack(values,and)
+        },
+    };
+    proof {
+        assert forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)
+            ==lia_inst_task_sem(task,*t,lia_inst_env(layout@,e)) by {
+            let old=lia_inst_env(layout@,e);
+            assert(lia_inst_recipe_sem(r,*t,old)==lia_inst_task_sem(task,*t,old));
+            match r {
+                LiaInstExpansion::Leaf(q,i)=>{
+                    match q {
+                        LiaQueryPlan::Atom(_) => {},
+                        LiaQueryPlan::Tp(_) => {},
+                        LiaQueryPlan::Rel{..} => {},
+                        _=>assert(false),
+                    }
+                    assert(lia_qf_eval(out,e)==lia_instantiate_eval(*q,*t,i as int,old));
+                },
+                LiaInstExpansion::Unary(LiaInstUnary::Not|LiaInstUnary::Copy,_p)=>{
+                    assert(lia_inst_value_at(r,inputs,*t,layout@,_domain@,0));
+                    assert(lia_inst_scoped_env(r,0,_domain@,layout@)==layout@);
+                    assert(lia_qf_eval(inputs[0],e)==lia_inst_task_sem(_p,*t,old));
+                },
+                LiaInstExpansion::Unary(LiaInstUnary::Project,_) | LiaInstExpansion::False => {},
+                _=>{
+                    assert(lia_qf_eval(out,e)==lia_qf_fold_truth(inputs,lia_inst_recipe_and(r),e));
+                },
+            }
+        }
+    }
+    out
+}
+
+fn lia_inst_pack_mode(r:LiaInstExpansion) -> (out:Option<bool>)
+    ensures match out {
+        Some(and)=>and==lia_inst_recipe_and(r) &&
+            !matches!(r,LiaInstExpansion::Leaf(..)|LiaInstExpansion::False
+                | LiaInstExpansion::Unary(LiaInstUnary::Not|LiaInstUnary::Copy|LiaInstUnary::Project,_)),
+        None=>true,
+    },
+{
+    match r {
+        LiaInstExpansion::Between{..}=>Some(true),
+        LiaInstExpansion::Binary(and,_,_)=>Some(and),
+        LiaInstExpansion::Points(..)|LiaInstExpansion::Witnesses{..}
+        | LiaInstExpansion::Unary(LiaInstUnary::Adom,_)=>Some(false),
+        _=>None,
+    }
+}
+
+fn lia_inst_short_value(r:LiaInstExpansion,f:&CooperQf) -> (out:bool)
+    ensures out ==> !matches!(r,LiaInstExpansion::Leaf(..)|LiaInstExpansion::False
+        | LiaInstExpansion::Unary(LiaInstUnary::Not|LiaInstUnary::Copy|LiaInstUnary::Project,_))
+        && (forall|e:Seq<int>| #[trigger] lia_qf_eval(*f,e)==!lia_inst_recipe_and(r)),
+{
+    if let Some(and)=lia_inst_pack_mode(r) {
+        if let Some(value)=lia_qf_constant(f) {
+            return value!=and;
+        }
+    }
+    false
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_lia_inst_short(
+    r:LiaInstExpansion,task:LiaInstTask,t:IntIndexedTrace,values:Seq<CooperQf>,
+    layout:Seq<Option<ExactInt>>,domain:Seq<ExactInt>,
+)
+    requires
+        lia_inst_recipe_valid(r,task,t), lia_inst_values_refine(r,values,t,layout,domain),
+        values.len()>0,
+        !matches!(r,LiaInstExpansion::Leaf(..)|LiaInstExpansion::False
+            | LiaInstExpansion::Unary(LiaInstUnary::Not|LiaInstUnary::Copy|LiaInstUnary::Project,_)),
+        forall|e:Seq<int>| #[trigger] lia_qf_eval(values.last(),e)==!lia_inst_recipe_and(r),
+        lia_inst_domain_valid(t,domain),t.wf_spec(),
+    ensures lia_inst_result(task,values.last(),t,layout),
+{
+    let k=values.len()-1;
+    assert(lia_inst_value_at(r,values,t,layout,domain,k));
+    assert forall|e:Seq<int>| #[trigger] lia_qf_eval(values.last(),e)
+        ==lia_inst_task_sem(task,t,lia_inst_env(layout,e)) by {
+        let outer=lia_inst_env(layout,e);
+        let and=lia_inst_recipe_and(r);
+        assert(lia_inst_recipe_sem(r,t,outer)==lia_inst_task_sem(task,t,outer));
+        assert(values[k]==values.last());
+        assert(lia_qf_eval(values.last(),e)==!and);
+        assert(lia_qf_eval(values[k],e)==!and);
+        if let LiaInstExpansion::Unary(LiaInstUnary::Adom,p)=r {
+            let d=domain[k];
+            let z=d.view_int();
+            assert(lia_inst_scoped_env(r,k as nat,domain,layout)==layout.push(Some(d)));
+            lemma_lia_inst_subs_extended(layout,Some(d),e,z);
+            assert(lia_inst_task_sem(p,t,seq![z]+outer));
+            assert(lia_domain_has(domain,z));
+            assert(presburger_value_in_window(t,0,t.ts_spec().len() as int,z));
+            assert(lia_inst_recipe_sem(r,t,outer));
+        } else {
+            assert(k<lia_inst_recipe_count(r));
+            assert(lia_inst_scoped_env(r,k as nat,domain,layout)==layout);
+            assert(lia_inst_task_sem(lia_inst_recipe_child(r,k as nat),t,outer)==!and);
+            if and {
+                assert(!lia_inst_recipe_sem(r,t,outer));
+            } else {
+                assert(lia_inst_recipe_sem(r,t,outer));
+            }
+        }
+    }
+}
+
+struct LiaInstFrame<'a> {
+    #[allow(dead_code)] // Only read by frame invariants.
+    task: Ghost<LiaInstTask<'a>>,
+    recipe: LiaInstExpansion<'a>,
+    children: Vec<CooperQf>,
+    next: usize,
+    count: usize,
+    scoped: bool,
+    #[allow(dead_code)] // Tracks the caller environment in proofs.
+    layout: Ghost<Seq<Option<ExactInt>>>,
+}
+
+spec fn lia_inst_frame_ok(f:LiaInstFrame,t:IntIndexedTrace,domain:Seq<ExactInt>) -> bool {
+    lia_inst_task_wf(f.task@,t)
+        && lia_inst_recipe_valid(f.recipe,f.task@,t)
+        && lia_inst_values_refine(f.recipe,f.children@,t,f.layout@,domain)
+        && f.count==lia_inst_child_count(f.recipe,domain)
+        && f.children@.len()<=f.next<=f.count
+        && f.next<=f.children@.len()+1
+}
+
+spec fn lia_inst_stack_link_at(stack:Seq<LiaInstFrame>,j:int,domain:Seq<ExactInt>) -> bool {
+    let parent=stack[j];
+    let child=stack[j+1];
+    let k=parent.children@.len();
+    parent.next==k+1 && child.task@==lia_inst_recipe_child(parent.recipe,k)
+        && child.layout@==lia_inst_scoped_env(parent.recipe,k,domain,parent.layout@)
+        && child.scoped==lia_inst_scope(parent.recipe,k,domain).is_some()
+}
+
+spec fn lia_inst_stack_ok(
+    stack:Seq<LiaInstFrame>,root:LiaInstTask,initial:Seq<Option<ExactInt>>,present:Seq<Option<ExactInt>>,
+    completed:Option<CooperQf>,t:IntIndexedTrace,domain:Seq<ExactInt>,
+) -> bool {
+    &&& stack.len()>0
+    &&& stack[0].task@==root
+    &&& stack[0].layout@==initial
+    &&& !stack[0].scoped
+    &&& stack.last().layout@==present
+    &&& forall|k:int| 0<=k<stack.len() ==> #[trigger] lia_inst_frame_ok(stack[k],t,domain)
+    &&& forall|k:int| 0<=k<stack.len()-1 ==> #[trigger] lia_inst_stack_link_at(stack,k,domain)
+    &&& (match completed {
+        Some(out)=> {
+            let frame=stack.last();
+            let j=frame.children@.len();
+            frame.next==j+1 && lia_inst_result(
+                lia_inst_recipe_child(frame.recipe,j), out,t, lia_inst_scoped_env(frame.recipe,j,domain,frame.layout@))
+        },
+        None=>stack.last().next==stack.last().children@.len(),
+    })
+}
+
+proof fn lemma_lia_inst_stack_link_at(
+    stack:Seq<LiaInstFrame>,root:LiaInstTask,initial:Seq<Option<ExactInt>>,present:Seq<Option<ExactInt>>,
+    completed:Option<CooperQf>,t:IntIndexedTrace,domain:Seq<ExactInt>,j:int,
+)
+    requires lia_inst_stack_ok(stack,root,initial,present,completed,t,domain), 0<=j<stack.len()-1,
+    ensures lia_inst_stack_link_at(stack,j,domain),
+{
+}
+
+spec fn lia_inst_weight(rank:nat,n:nat) -> nat
+    decreases rank,
+{
+    if rank==0 {1} else {1+(n+1)*(1+lia_inst_weight((rank-1) as nat,n))}
+}
+
+proof fn lemma_lia_inst_weight_monotone(a:nat,b:nat,n:nat)
+    requires a<=b,
+    ensures lia_inst_weight(a,n)<=lia_inst_weight(b,n),
+    decreases b,
+{
+    if a<b {
+        lemma_lia_inst_weight_monotone(a,(b-1) as nat,n);
+        let x=lia_inst_weight((b-1) as nat,n);
+        assert(x<1+(n+1)*(1+x)) by (nonlinear_arith);
+    }
+}
+
+spec fn lia_inst_frame_cost(f:LiaInstFrame,n:nat) -> nat {
+    1+((f.count-f.next) as nat)*(1+lia_inst_weight((lia_inst_task_rank(f.task@)-1) as nat,n))
+}
+
+spec fn lia_inst_stack_cost(stack:Seq<LiaInstFrame>,n:nat) -> nat
+    decreases stack.len(),
+{
+    if stack.len()==0 {0}
+    else {lia_inst_stack_cost(stack.drop_last(),n)+lia_inst_frame_cost(stack.last(),n)}
+}
+
+proof fn lemma_lia_inst_stack_push(stack:Seq<LiaInstFrame>,f:LiaInstFrame,n:nat)
+    ensures lia_inst_stack_cost(stack.push(f),n)==lia_inst_stack_cost(stack,n)+lia_inst_frame_cost(f,n),
+{
+    assert(stack.push(f).drop_last() =~= stack);
+}
+
+fn lia_inst_frame<'a>(
+    task:LiaInstTask<'a>,t:&IntIndexedTrace,domain:&[ExactInt],scoped:bool,layout:Ghost<Seq<Option<ExactInt>>>,
+) -> (frame:LiaInstFrame<'a>)
+    requires t.wf_spec(),lia_inst_task_wf(task,*t),
+    ensures
+        lia_inst_frame_ok(frame,*t,domain@), frame.task@==task, frame.next==0,frame.children@.len()==0,
+        frame.layout==layout, frame.scoped==scoped,
+        lia_inst_frame_cost(frame,t.ts_spec().len()+domain@.len())
+            <=lia_inst_weight(lia_inst_task_rank(task),t.ts_spec().len()+domain@.len()),
+{
+    let recipe=lia_inst_expand(task,t);
+    let count=lia_inst_count_with_domain(recipe,domain);
+    let f=LiaInstFrame{task:Ghost(task),recipe,count,children:Vec::new(),next:0,layout,scoped};
+    proof {
+        let rank=lia_inst_task_rank(task);
+        assert(rank>0);
+        let n=t.ts_spec().len()+domain@.len();
+        let lower=lia_inst_weight((rank-1) as nat,n);
+        assert(count<=n+1);
+        assert(lia_inst_frame_cost(f,n)<=lia_inst_weight(rank,n)) by (nonlinear_arith)
+            requires rank>0, count<=n+1,
+            lia_inst_frame_cost(f,n)==1+count*(1+lower), lia_inst_weight(rank,n)==1+(n+1)*(1+lower);
+    }
+    f
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(50)]
+fn lia_instantiate_affine<E:Fn(CooperQf)->CooperQf>(
+    f:&LiaQueryPlan,t:&IntIndexedTrace,i:usize,subs:&mut Vec<Option<ExactInt>>,eliminate:&E,
+) -> (out:CooperQf)
+    requires t.wf_spec(),i<t.ts_spec().len(),lia_inst_intervals_wf(*f),lia_verified_cooper_project(*eliminate),
+    ensures
+        final(subs)@==old(subs)@,
+        forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)
+            ==lia_instantiate_eval(*f,*t,i as int,lia_inst_env(old(subs)@,e)),
+{
+    let task=LiaInstTask::At(f,i);
+    let domain=lia_eval_trace_domain(t);
+    let ghost initial=subs@;
+    assert(lia_inst_domain_valid(*t,domain@));
+    let first=lia_inst_frame(task,t,&domain,false,Ghost(initial));
+    let mut stack=Vec::new();
+    let mut completed:Option<CooperQf>=None;
+    stack.push(first);
+    let ghost n=t.ts_spec().len()+domain@.len();
+    loop
+        invariant
+            n==t.ts_spec().len()+domain@.len(),t.wf_spec(),lia_verified_cooper_project(*eliminate),
+            task==LiaInstTask::At(f,i),lia_inst_domain_valid(*t,domain@),
+            initial==old(subs)@,
+            lia_inst_stack_ok(stack@,task,initial,subs@,completed,*t,domain@),
+        decreases lia_inst_stack_cost(stack@,n),
+    {
+        let ghost prior=stack@;
+        let ghost prev_completed=completed;
+        let ghost present=subs@;
+        let mut frame=stack.pop().unwrap();
+        let ghost rest=stack@;
+        let ghost before=frame;
+        proof {
+            assert(prior =~= rest.push(before));
+            lemma_lia_inst_stack_push(rest,before,n);
+            assert(lia_inst_frame_ok(before,*t,domain@));
+        }
+        let short=if let Some(q)=completed {
+            let short=lia_inst_short_value(frame.recipe,&q);
+            frame.children.push(q);
+            completed=None;
+            short
+        } else {
+            false
+        };
+        proof {
+            assert(frame.recipe==before.recipe && frame.task@==before.task@ && frame.count==before.count && frame.next==before.next);
+            assert(frame.layout==before.layout && frame.scoped==before.scoped);
+            assert forall|k:int| 0<=k<frame.children@.len() implies
+                #[trigger] lia_inst_value_at(frame.recipe,frame.children@,*t,frame.layout@,domain@,k) by {
+                if k<before.children@.len() {
+                    assert(lia_inst_value_at(before.recipe,before.children@,*t,frame.layout@,domain@,k));
+                    assert(frame.children@[k]==before.children@[k]);
+                } else {
+                    assert(prev_completed.is_some());
+                    assert(k==before.children@.len());
+                    assert(frame.children@[k]==prev_completed.unwrap());
+                }
+            }
+            assert(lia_inst_frame_ok(frame,*t,domain@));
+            assert(frame.next==frame.children@.len());
+            assert(lia_inst_frame_cost(frame,n)==lia_inst_frame_cost(before,n));
+        }
+        if frame.next<frame.count && !short {
+            let at=frame.next;
+            let (kid,binding)=lia_inst_select_child(frame.recipe,at,&domain);
+            let scoped=binding.is_some();
+            if let Some(value)=binding {
+                subs.push(value);
+            }
+            proof {
+                lemma_lia_inst_child_properties(frame.recipe,frame.task@,*t,domain@,at as nat);
+                assert(subs@==lia_inst_scoped_env(frame.recipe,at as nat,domain@,frame.layout@));
+            }
+            let child=lia_inst_frame(kid,t,&domain,scoped,Ghost(subs@));
+            let ghost parent=frame;
+            frame.next+=1;
+            proof {
+                assert(lia_inst_frame_ok(frame,*t,domain@));
+                lemma_lia_inst_weight_monotone(lia_inst_task_rank(kid),(lia_inst_task_rank(frame.task@)-1) as nat,n);
+                let w=lia_inst_weight((lia_inst_task_rank(frame.task@)-1) as nat,n);
+                assert(lia_inst_frame_cost(frame,n)+lia_inst_frame_cost(child,n)<lia_inst_frame_cost(parent,n)) by (nonlinear_arith)
+                    requires lia_inst_frame_cost(child,n)<=w, parent.next<parent.count,
+                        lia_inst_frame_cost(frame,n)==1+((parent.count-parent.next-1) as nat)*(1+w),
+                        lia_inst_frame_cost(parent,n)==1+((parent.count-parent.next) as nat)*(1+w);
+                lemma_lia_inst_stack_push(rest,frame,n);
+                lemma_lia_inst_stack_push(rest.push(frame),child,n);
+            }
+            let ghost waiting=frame;
+            stack.push(frame);
+            stack.push(child);
+            proof {
+                assert forall|j:int| 0<=j<stack@.len() implies #[trigger] lia_inst_frame_ok(stack@[j],*t,domain@) by {
+                    if j<rest.len(){ assert(stack@[j]==prior[j]); }
+                    else if j==rest.len(){assert(stack@[j]==waiting);}
+                }
+                assert forall|j:int| 0<=j<stack@.len()-1 implies #[trigger] lia_inst_stack_link_at(stack@,j,domain@) by {
+                    if j+1<rest.len() {
+                        lemma_lia_inst_stack_link_at(prior,task,initial,present,prev_completed,*t,domain@,j);
+                        assert(stack@[j+1]==prior[j+1]); assert(stack@[j]==prior[j]);
+                    } else if j+1==rest.len() {
+                        lemma_lia_inst_stack_link_at(prior,task,initial,present,prev_completed,*t,domain@,j);
+                        assert(waiting.task@==before.task@); assert(waiting.layout==before.layout && waiting.scoped==before.scoped);
+                        assert(stack@[j]==prior[j]); assert(stack@[j+1]==waiting);
+                    } else {
+                        assert(stack@[j]==waiting);
+                        assert(stack@[j+1]==child);
+                    }
+                }
+                assert(lia_inst_stack_ok(stack@,task,initial,subs@,completed,*t,domain@));
+            }
+        } else {
+            let out=if short {
+                let ghost values=frame.children@;
+                assert(prev_completed.is_some() && values.len()>0);
+                assert(values.last()==prev_completed.unwrap());
+                proof { lemma_lia_inst_short(frame.recipe,before.task@,*t,values,subs@,domain@); }
+                frame.children.pop().unwrap()
+            } else {
+                lia_inst_assemble(frame.recipe,Ghost(before.task@),t,frame.children,subs,&domain,eliminate)
+            };
+            if stack.len()==0 {
+                assert(before.task@==task && before.layout@==initial && subs@==initial);
+                assert forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)
+                    ==lia_instantiate_eval(*f,*t,i as int,lia_inst_env(initial,e)) by {
+                    assert(lia_qf_eval(out,e)==lia_inst_task_sem(task,*t,lia_inst_env(initial,e)));
+                }
+                return out;
+            }
+            proof {
+                lemma_lia_inst_stack_link_at(prior,task,initial,present,prev_completed,*t,domain@,(prior.len()-2) as int);
+                assert(rest.last()==prior[(prior.len()-2) as int]);
+                assert(before==prior.last());
+                assert(lia_inst_stack_link_at(prior,(prior.len()-2) as int,domain@));
+            }
+            if frame.scoped {
+                assert(subs@.len()>0);
+                subs.pop();
+            }
+            proof {
+                assert(subs@ =~= rest.last().layout@);
+                assert forall|j:int| 0<=j<rest.len() implies #[trigger] lia_inst_frame_ok(rest[j],*t,domain@) by {
+                    assert(rest[j]==prior[j]);
+                }
+                assert forall|j:int| 0<=j<rest.len()-1 implies #[trigger] lia_inst_stack_link_at(rest,j,domain@) by {
+                    lemma_lia_inst_stack_link_at(prior,task,initial,present,prev_completed,*t,domain@,j);
+                    assert(rest[j]==prior[j]); assert(rest[j+1]==prior[j+1]);
+                }
+            }
+            completed=Some(out);
+            assert(lia_inst_stack_ok(stack@,task,initial,subs@,completed,*t,domain@));
+        }
     }
 }
 
@@ -22320,7 +26393,6 @@ pub fn eval_lia_plan(
 
 /// Fallible checked entry point for evaluating a [`LiaCTRAPlan`] without panicking on
 /// malformed traces, invalid plans, short environments, or runtime period limits.
-#[verifier::external_body]
 pub fn try_eval_lia_plan(
     plan: &LiaCTRAPlan,
     trace: &IntIndexedTrace,
@@ -22339,7 +26411,8 @@ pub fn try_eval_lia_plan(
             && (env@.len() as nat) < lia_query_min_env_spec(plan.body_spec()))
             ==> res == Err(LiaEvalError::MalformedEnv),
 {
-    try_eval_lia_plan_impl(plan, trace, anchor, env)
+    proof { lemma_cqe_affine_callable(); }
+    lia_mixed_try_eval_plan(plan, trace, anchor, env, lia_eval_affine_query)
 }
 
 } // verus!
@@ -22404,346 +26477,6 @@ pub(crate) fn lia_decide_one_dimensional(formula:&BoolLIA) -> Result<(bool,LiaRq
 // Keep the verified Boolean evaluator available to the public 1D engine.
 pub(crate) fn lia_eval_bool_at(formula: &BoolLIA, z: &ExactInt) -> bool {
     lia_eval_bool_checked(formula,z)
-}
-
-fn eval_lia_program(
-    exec: &LiaExecutableQuery,
-    trace: &IntIndexedTrace,
-    i: usize,
-    env: &[ExactInt],
-) -> Result<bool, LiaCompileError> {
-    enum Op<'a> {
-        Enter(&'a LiaExecutableQuery, usize),
-        ExitNeg,
-        AfterConjLeft(&'a LiaExecutableQuery, usize),
-        AfterDisjLeft(&'a LiaExecutableQuery, usize),
-        PopEnv,
-        AdomStep {
-            p: &'a LiaExecutableQuery,
-            cur_i: usize,
-            dom: Vec<ExactInt>,
-            idx: usize,
-        },
-        TemporalOrStep {
-            p: &'a LiaExecutableQuery,
-            j_cur: usize,
-            j_end: usize,
-        },
-        SinceUntilAfterRight {
-            p: &'a LiaExecutableQuery,
-            q: &'a LiaExecutableQuery,
-            is_since: bool,
-            anchor_i: usize,
-            j_cur: usize,
-            j_end: usize,
-        },
-        SinceUntilAfterMid {
-            p: &'a LiaExecutableQuery,
-            q: &'a LiaExecutableQuery,
-            is_since: bool,
-            anchor_i: usize,
-            j_cur: usize,
-            j_end: usize,
-            k_cur: usize,
-            k_end: usize,
-        },
-    }
-    let mut ops = vec![Op::Enter(exec, i)];
-    let mut vals: Vec<bool> = Vec::new();
-    let mut envs: Vec<Vec<ExactInt>> = vec![env.to_vec()];
-    while let Some(op) = ops.pop() {
-        match op {
-            Op::Enter(node, cur_i) => {
-                let cur_env = envs.last().unwrap();
-                match node {
-                    LiaExecutableQuery::Affine(plan) => {
-                        vals.push(plan.eval_local_unchecked(trace, cur_i, cur_env)?.0);
-                    }
-                    LiaExecutableQuery::Parametric(matrix) => {
-                        vals.push(lia_eval_parametric_decision(matrix,cur_env)?);
-                    }
-                    LiaExecutableQuery::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p, cur_i));
-                    }
-                    LiaExecutableQuery::Conj(p, q) => {
-                        ops.push(Op::AfterConjLeft(q, cur_i));
-                        ops.push(Op::Enter(p, cur_i));
-                    }
-                    LiaExecutableQuery::Disj(p, q) => {
-                        ops.push(Op::AfterDisjLeft(q, cur_i));
-                        ops.push(Op::Enter(p, cur_i));
-                    }
-                    LiaExecutableQuery::Adom(p) => {
-                        let dom = trace.active_domain_values();
-                        if dom.is_empty() {
-                            vals.push(false);
-                        } else {
-                            let mut extended = Vec::with_capacity(cur_env.len().saturating_add(1));
-                            extended.push(dom[0].clone());
-                            extended.extend_from_slice(cur_env);
-                            envs.push(extended);
-                            ops.push(Op::AdomStep {
-                                p,
-                                cur_i,
-                                dom,
-                                idx: 0,
-                            });
-                            ops.push(Op::PopEnv);
-                            ops.push(Op::Enter(p, cur_i));
-                        }
-                    }
-                    LiaExecutableQuery::Prev(interval, p) => {
-                        if cur_i > 0 {
-                            let delta = trace.ts()[cur_i].sub(&trace.ts()[cur_i - 1]);
-                            if interval.contains(&delta) {
-                                ops.push(Op::Enter(p, cur_i - 1));
-                            } else {
-                                vals.push(false);
-                            }
-                        } else {
-                            vals.push(false);
-                        }
-                    }
-                    LiaExecutableQuery::Next(interval, p) => {
-                        if cur_i + 1 < trace.ts().len() {
-                            let delta = trace.ts()[cur_i + 1].sub(&trace.ts()[cur_i]);
-                            if interval.contains(&delta) {
-                                ops.push(Op::Enter(p, cur_i + 1));
-                            } else {
-                                vals.push(false);
-                            }
-                        } else {
-                            vals.push(false);
-                        }
-                    }
-                    LiaExecutableQuery::Once(interval, p) => {
-                        let range =
-                            crate::ast_macros::past_window_range(trace.ts(), interval, cur_i);
-                        if range.is_empty() {
-                            vals.push(false);
-                        } else {
-                            ops.push(Op::TemporalOrStep {
-                                p,
-                                j_cur: range.start,
-                                j_end: range.end,
-                            });
-                            ops.push(Op::Enter(p, range.start));
-                        }
-                    }
-                    LiaExecutableQuery::Eventually(interval, p) => {
-                        let range =
-                            crate::ast_macros::future_window_range(trace.ts(), interval, cur_i);
-                        if range.is_empty() {
-                            vals.push(false);
-                        } else {
-                            ops.push(Op::TemporalOrStep {
-                                p,
-                                j_cur: range.start,
-                                j_end: range.end,
-                            });
-                            ops.push(Op::Enter(p, range.start));
-                        }
-                    }
-                    LiaExecutableQuery::Since(interval, p, q) => {
-                        let range =
-                            crate::ast_macros::past_window_range(trace.ts(), interval, cur_i);
-                        if range.is_empty() {
-                            vals.push(false);
-                        } else {
-                            ops.push(Op::SinceUntilAfterRight {
-                                p,
-                                q,
-                                is_since: true,
-                                anchor_i: cur_i,
-                                j_cur: range.start,
-                                j_end: range.end,
-                            });
-                            ops.push(Op::Enter(q, range.start));
-                        }
-                    }
-                    LiaExecutableQuery::Until(interval, p, q) => {
-                        let range =
-                            crate::ast_macros::future_window_range(trace.ts(), interval, cur_i);
-                        if range.is_empty() {
-                            vals.push(false);
-                        } else {
-                            ops.push(Op::SinceUntilAfterRight {
-                                p,
-                                q,
-                                is_since: false,
-                                anchor_i: cur_i,
-                                j_cur: range.start,
-                                j_end: range.end,
-                            });
-                            ops.push(Op::Enter(q, range.start));
-                        }
-                    }
-                }
-            }
-            Op::ExitNeg => {
-                let v = vals.pop().unwrap();
-                vals.push(!v);
-            }
-            Op::AfterConjLeft(q, cur_i) => {
-                if *vals.last().unwrap() {
-                    vals.pop();
-                    ops.push(Op::Enter(q, cur_i));
-                }
-            }
-            Op::AfterDisjLeft(q, cur_i) => {
-                if !*vals.last().unwrap() {
-                    vals.pop();
-                    ops.push(Op::Enter(q, cur_i));
-                }
-            }
-            Op::PopEnv => {
-                envs.pop();
-            }
-            Op::AdomStep {
-                p,
-                cur_i,
-                dom,
-                mut idx,
-            } => {
-                if vals.pop().unwrap() {
-                    vals.push(true);
-                    continue;
-                }
-                idx += 1;
-                if idx < dom.len() {
-                    let base_env = envs.last().unwrap();
-                    let mut extended = Vec::with_capacity(base_env.len().saturating_add(1));
-                    extended.push(dom[idx].clone());
-                    extended.extend_from_slice(base_env);
-                    envs.push(extended);
-                    ops.push(Op::AdomStep { p, cur_i, dom, idx });
-                    ops.push(Op::PopEnv);
-                    ops.push(Op::Enter(p, cur_i));
-                } else {
-                    vals.push(false);
-                }
-            }
-            Op::TemporalOrStep {
-                p,
-                mut j_cur,
-                j_end,
-            } => {
-                if vals.pop().unwrap() {
-                    vals.push(true);
-                    continue;
-                }
-                j_cur += 1;
-                if j_cur < j_end {
-                    ops.push(Op::TemporalOrStep { p, j_cur, j_end });
-                    ops.push(Op::Enter(p, j_cur));
-                } else {
-                    vals.push(false);
-                }
-            }
-            Op::SinceUntilAfterRight {
-                p,
-                q,
-                is_since,
-                anchor_i,
-                mut j_cur,
-                j_end,
-            } => {
-                if vals.pop().unwrap() {
-                    let (k_start, k_end) = if is_since {
-                        (j_cur + 1, anchor_i + 1)
-                    } else {
-                        (anchor_i, j_cur)
-                    };
-                    if k_start < k_end {
-                        ops.push(Op::SinceUntilAfterMid {
-                            p,
-                            q,
-                            is_since,
-                            anchor_i,
-                            j_cur,
-                            j_end,
-                            k_cur: k_start,
-                            k_end,
-                        });
-                        ops.push(Op::Enter(p, k_start));
-                        continue;
-                    }
-                    vals.push(true);
-                    continue;
-                }
-                j_cur += 1;
-                if j_cur < j_end {
-                    ops.push(Op::SinceUntilAfterRight {
-                        p,
-                        q,
-                        is_since,
-                        anchor_i,
-                        j_cur,
-                        j_end,
-                    });
-                    ops.push(Op::Enter(q, j_cur));
-                } else {
-                    vals.push(false);
-                }
-            }
-            Op::SinceUntilAfterMid {
-                p,
-                q,
-                is_since,
-                anchor_i,
-                mut j_cur,
-                j_end,
-                mut k_cur,
-                k_end,
-            } => {
-                if vals.pop().unwrap() {
-                    k_cur += 1;
-                    if k_cur < k_end {
-                        ops.push(Op::SinceUntilAfterMid {
-                            p,
-                            q,
-                            is_since,
-                            anchor_i,
-                            j_cur,
-                            j_end,
-                            k_cur,
-                            k_end,
-                        });
-                        ops.push(Op::Enter(p, k_cur));
-                        continue;
-                    }
-                    vals.push(true);
-                    continue;
-                }
-                j_cur += 1;
-                if j_cur < j_end {
-                    ops.push(Op::SinceUntilAfterRight {
-                        p,
-                        q,
-                        is_since,
-                        anchor_i,
-                        j_cur,
-                        j_end,
-                    });
-                    ops.push(Op::Enter(q, j_cur));
-                } else {
-                    vals.push(false);
-                }
-            }
-        }
-    }
-    Ok(vals.pop().unwrap())
-}
-
-fn try_eval_lia_plan_impl(
-    plan: &LiaCTRAPlan,
-    trace: &IntIndexedTrace,
-    anchor: usize,
-    env: &[ExactInt],
-) -> Result<bool, LiaEvalError> {
-    let (window, local_idx) = prepare_lia_plan_eval(plan, trace, anchor, env)?;
-    eval_lia_program(&plan.body, &window, local_idx, env).map_err(LiaEvalError::Compile)
 }
 
 /// Evaluate a certified [`LiaCTRAPlan`] at every anchor `0..trace.ts().len()` in one pass,
@@ -23020,6 +26753,37 @@ mod tests {
             g: ConstIntAffineExpr::Var(0), m: 2, rem: ExactInt::one(),
         });
         assert!(!unit_has_unbounded_solution(&congr, 2));
+    }
+
+    #[test]
+    fn indexed_admission_eliminates_nested_cooper_and_checks_joint_scaling() {
+        let query = |a, b| {
+            let comparison = |a, op| LiaQueryPlan::Atom(ConstIntAtom::Cmp {
+                op,
+                lhs: ConstIntAffineExpr::Smul(
+                    ExactInt::from_i64(a),
+                    Box::new(ConstIntAffineExpr::Var(0)),
+                ),
+                rhs: ConstIntAffineExpr::Var(1),
+            });
+            LiaQueryPlan::Project(Box::new(LiaQueryPlan::Project(Box::new(
+                LiaQueryPlan::Conj(
+                    Box::new(comparison(a, CmpOp::Gt)),
+                    Box::new(comparison(b, CmpOp::Lt)),
+                ),
+            ))))
+        };
+        let admitted = query(2, 3);
+        assert!(lia_try_indexed_shapes(&admitted, &[]).is_some());
+        assert!(check_plan_abstract(&admitted, &mut Vec::new(), 0).is_ok());
+        assert!(lia_query_is_wf(&LiaExecutableQuery::Affine(admitted)));
+        let rejected = query(127, 131);
+        assert!(lia_try_indexed_shapes(&rejected, &[]).is_none());
+        assert_eq!(
+            check_plan_abstract(&rejected, &mut Vec::new(), 0).err(),
+            Some(LiaCompileError::ModulusPeriodOverflow),
+        );
+        assert!(!lia_query_is_wf(&LiaExecutableQuery::Affine(rejected)));
     }
 
     #[test]
@@ -23331,3 +27095,2492 @@ mod tests {
         handle.join().expect("elim_int_32768 thread panicked");
     }
 }
+
+verus! {
+
+proof fn lemma_cqe_empty_env(expr: ConstIntAffineExpr)
+    ensures presburger_eval_affine(expr, Seq::<int>::empty())
+        == presburger_eval_affine(expr, seq![0int]),
+    decreases expr,
+{
+    match expr {
+        ConstIntAffineExpr::Add(l, r) | ConstIntAffineExpr::Sub(l, r) => {
+            lemma_cqe_empty_env(*l);
+            lemma_cqe_empty_env(*r);
+        },
+        ConstIntAffineExpr::Smul(_, p) => lemma_cqe_empty_env(*p),
+        ConstIntAffineExpr::Var(i) => {
+            if i == 0 { assert(seq![0int][0] == 0); }
+        },
+        ConstIntAffineExpr::Const(_) => {},
+    }
+}
+
+spec fn cqe_env_parts(values: Seq<int>, head: int, tail: Seq<ExactInt>) -> bool {
+    values == seq![head] + axis_values(tail)
+        || (values.len() == 0 && head == 0 && tail.len() == 0)
+}
+
+fn cqe_eval_expr(
+    expr: &ConstIntAffineExpr, head: &ExactInt, tail: &[ExactInt], Ghost(env): Ghost<Seq<int>>,
+) -> (out: ExactInt)
+    requires cqe_env_parts(env,head.view_int(),tail@),
+    ensures out.view_int() == presburger_eval_affine(*expr,env),
+{
+    let (a,b) = affine_axis(expr,tail);
+    proof {
+        assert(presburger_eval_affine(*expr,seq![head.view_int()]+axis_values(tail@))
+            ==a.view_int()*head.view_int()+b.view_int());
+        if env.len()==0 && head.view_int()==0 && tail@.len()==0 {
+            lemma_cqe_empty_env(*expr);
+            assert(axis_values(tail@) =~= Seq::<int>::empty());
+            assert(env =~= Seq::<int>::empty());
+        }
+    }
+    a.mul(head).add(&b)
+}
+
+fn cqe_eval_leaf(
+    f: &CooperQf, head: &ExactInt, tail: &[ExactInt], Ghost(env): Ghost<Seq<int>>,
+) -> (out: bool)
+    requires (f is Atom || f is Divides), cqe_env_parts(env,head.view_int(),tail@),
+    ensures out == lia_qf_eval(*f,env),
+{
+    match f {
+        CooperQf::Atom(ConstIntAtom::Cmp { op, lhs, rhs }) => {
+            let lhs_value = cqe_eval_expr(lhs,head,tail,Ghost(env));
+            let rhs_value = cqe_eval_expr(rhs,head,tail,Ghost(env));
+            crate::lia_rqc::cmp_eval_int(*op,&lhs_value,&rhs_value)
+        },
+        CooperQf::Atom(ConstIntAtom::Congr { expr, modulus, rem }) => {
+            if *modulus==0 {
+                return false;
+            }
+            let value=cqe_eval_expr(expr,head,tail,Ghost(env));
+            let divisor=ExactInt::from_usize(*modulus);
+            let (_, actual)=value.div_rem_euclid_pos(&divisor);
+            let (_, expected)=rem.div_rem_euclid_pos(&divisor);
+            actual.eq_int(&expected)
+        },
+        CooperQf::Divides { modulus, expr } => {
+            if !modulus.is_positive() {
+                return false;
+            }
+            let value=cqe_eval_expr(expr,head,tail,Ghost(env));
+            let (_, rem)=value.div_rem_euclid_pos(modulus);
+            rem.is_zero()
+        },
+        _ => unreachable!(),
+    }
+}
+
+enum CqeEvalFrame<'a> {
+    Neg,
+    Right(bool, &'a CooperQf),
+}
+
+spec fn cqe_eval_finish(frames: Seq<CqeEvalFrame>, value: bool, env: Seq<int>) -> bool
+    decreases frames.len(),
+{
+    if frames.len()==0 {
+        value
+    } else {
+        let next=match frames.last() {
+            CqeEvalFrame::Neg=>!value,
+            CqeEvalFrame::Right(and,p)=>lia_eval_bool_combine(and,value,lia_qf_eval(*p,env)),
+        };
+        cqe_eval_finish(frames.drop_last(),next,env)
+    }
+}
+
+spec fn cqe_eval_size(f: CooperQf) -> nat
+    decreases f,
+{
+    match f {
+        CooperQf::Neg(p)=>2+cqe_eval_size(*p),
+        CooperQf::Conj(p,q) | CooperQf::Disj(p,q)=>2+cqe_eval_size(*p)+cqe_eval_size(*q),
+        _=>1,
+    }
+}
+
+spec fn cqe_eval_frame_cost(frame: CqeEvalFrame) -> nat {
+    match frame {
+        CqeEvalFrame::Neg=>1,
+        CqeEvalFrame::Right(_,p)=>1+cqe_eval_size(*p),
+    }
+}
+
+spec fn cqe_eval_cost(frames: Seq<CqeEvalFrame>) -> nat
+    decreases frames.len(),
+{
+    if frames.len()==0 {0}
+    else {cqe_eval_cost(frames.drop_last())+cqe_eval_frame_cost(frames.last())}
+}
+
+proof fn lemma_cqe_eval_push(frames: Seq<CqeEvalFrame>, frame: CqeEvalFrame, value: bool, env: Seq<int>)
+    ensures
+        cqe_eval_cost(frames.push(frame))==cqe_eval_cost(frames)+cqe_eval_frame_cost(frame),
+        cqe_eval_finish(frames.push(frame),value,env)==cqe_eval_finish(frames,
+            match frame {
+                CqeEvalFrame::Neg=>!value,
+                CqeEvalFrame::Right(and,p)=>lia_eval_bool_combine(and,value,lia_qf_eval(*p,env)),
+            },env),
+{
+    assert(frames.push(frame).drop_last() =~= frames);
+}
+
+#[verifier::spinoff_prover]
+fn cqe_eval(f:&CooperQf,env:&[ExactInt]) -> (out:bool)
+    ensures out==lia_qf_eval(*f,axis_values(env@)),
+{
+    let zero=ExactInt::zero();
+    let (head,tail)=if env.len()==0 {
+        (&zero,env)
+    } else {
+        (&env[0],vstd::slice::slice_subrange(env,1,env.len()))
+    };
+    let ghost inputs=axis_values(env@);
+    proof {
+        if env@.len()>0 {
+            assert(inputs =~= seq![head.view_int()]+axis_values(tail@)) by {
+                assert forall|i:int| 0<i<inputs.len() implies #[trigger] tail@[i-1]==env@[i] by {}
+            }
+        }
+        assert(cqe_env_parts(inputs,head.view_int(),tail@));
+    }
+    let mut frames=Vec::new();
+    let mut next=Some(f);
+    let mut value=false;
+    loop
+        invariant
+            inputs==axis_values(env@),
+            cqe_env_parts(inputs,head.view_int(),tail@),
+            cqe_eval_finish(frames@,match next { Some(p)=>lia_qf_eval(*p,inputs), None=>value },inputs)
+                ==lia_qf_eval(*f,inputs),
+        decreases cqe_eval_cost(frames@)+match next { Some(p)=>cqe_eval_size(*p), None=>0nat },
+    {
+        if let Some(node)=next {
+            next=None;
+            match node {
+                CooperQf::Atom(_) | CooperQf::Divides {..}=>value=cqe_eval_leaf(node,head,tail,Ghost(inputs)),
+                CooperQf::Neg(p)=>{
+                    let frame=CqeEvalFrame::Neg;
+                    proof { lemma_cqe_eval_push(frames@,frame,lia_qf_eval(**p,inputs),inputs); }
+                    frames.push(frame);
+                    next=Some(&**p);
+                },
+                CooperQf::Conj(p,q) | CooperQf::Disj(p,q)=>{
+                    let frame=CqeEvalFrame::Right(matches!(node,CooperQf::Conj(..)),&**q);
+                    proof { lemma_cqe_eval_push(frames@,frame,lia_qf_eval(**p,inputs),inputs); }
+                    frames.push(frame);
+                    next=Some(&**p);
+                },
+            }
+        } else if frames.len()==0 {
+            return value;
+        } else {
+            let ghost prior=frames@;
+            let frame=frames.pop().unwrap();
+            proof {
+                assert(prior =~= frames@.push(frame));
+                lemma_cqe_eval_push(frames@,frame,value,inputs);
+            }
+            match frame {
+                CqeEvalFrame::Neg=>value=!value,
+                CqeEvalFrame::Right(and,p)=>{
+                    if and==value {
+                        next=Some(p);
+                    }
+                },
+            }
+        }
+    }
+}
+
+} // verus!
+
+verus! {
+
+#[verifier::spinoff_prover]
+proof fn lemma_cqe_admitted_intervals(q:LiaQueryPlan,binders:Seq<bool>)
+    requires affine_summary(q,binders).ok,
+    ensures lia_inst_intervals_wf(q),
+    decreases q,
+{
+    reveal_with_fuel(lia_inst_intervals_wf,2);
+    match q {
+        LiaQueryPlan::Neg(p)=>{
+            match *p {
+                LiaQueryPlan::Atom(_)=>{},
+                _=>lemma_cqe_admitted_intervals(*p,binders),
+            }
+            assert(lia_inst_intervals_wf(*p));
+        },
+        LiaQueryPlan::Adom(p)=>lemma_cqe_admitted_intervals(*p,seq![false]+binders),
+        LiaQueryPlan::Project(p)=>lemma_cqe_admitted_intervals(*p,seq![true]+binders),
+        LiaQueryPlan::Prev(iv,p) | LiaQueryPlan::Next(iv,p)
+            | LiaQueryPlan::Once(iv,p) | LiaQueryPlan::Eventually(iv,p)=>{
+                assert(iv.well_formed_spec());
+                lemma_cqe_admitted_intervals(*p,binders);
+            },
+        LiaQueryPlan::Conj(p,q) | LiaQueryPlan::Disj(p,q)=>{
+            lemma_cqe_admitted_intervals(*p,binders);
+            lemma_cqe_admitted_intervals(*q,binders);
+        },
+        LiaQueryPlan::Since(iv,p,q) | LiaQueryPlan::Until(iv,p,q)=>{
+            assert(iv.well_formed_spec());
+            lemma_cqe_admitted_intervals(*p,binders);
+            lemma_cqe_admitted_intervals(*q,binders);
+        },
+        _=>{},
+    }
+}
+
+spec fn cqe_leading_projects(q:LiaQueryPlan,body:LiaQueryPlan,n:nat) -> bool
+    decreases q,
+{
+    if n==0 {
+        q==body
+    } else {
+        match q {
+            LiaQueryPlan::Project(inner)=>cqe_leading_projects(*inner,body,(n-1) as nat),
+            _=>false,
+        }
+    }
+}
+
+spec fn cqe_prefix_subs(base:Seq<Option<ExactInt>>,n:nat) -> Seq<Option<ExactInt>> {
+    base + Seq::new(n, |_i:int| None)
+}
+
+proof fn lemma_cqe_prefix_push(base:Seq<Option<ExactInt>>,n:nat)
+    ensures
+        cqe_prefix_subs(base,n).push(None) =~= cqe_prefix_subs(base,n+1),
+        cqe_prefix_subs(base.push(None),n) =~= cqe_prefix_subs(base,n+1),
+{
+    let next=cqe_prefix_subs(base,n+1);
+    let with_push=cqe_prefix_subs(base,n).push(None);
+    let base_push=cqe_prefix_subs(base.push(None),n);
+    assert forall|i:int| 0<=i<next.len() implies #[trigger] next[i]==#[trigger] with_push[i] &&
+        #[trigger] next[i]==#[trigger] base_push[i] by {
+        if i<base.len() {
+            assert(next[i]==base[i]);
+        }
+    }
+}
+
+proof fn lemma_cqe_prefix_extend(q:LiaQueryPlan,tail:LiaQueryPlan,n:nat)
+    requires cqe_leading_projects(q,LiaQueryPlan::Project(Box::new(tail)),n),
+    ensures cqe_leading_projects(q,tail,n+1),
+    decreases q,
+{
+    if n>0 {
+        let p=match q { LiaQueryPlan::Project(p)=>*p, _=>{assert(false); arbitrary()} };
+        lemma_cqe_prefix_extend(p,tail,(n-1) as nat);
+        assert(cqe_leading_projects(p,tail,n));
+    } else {
+        assert(q==LiaQueryPlan::Project(Box::new(tail)));
+        assert(cqe_leading_projects(tail,tail,0));
+    }
+}
+
+#[verifier::spinoff_prover]
+fn cqe_take_project_prefix<'a>(q:&'a LiaQueryPlan,subs:&mut Vec<Option<ExactInt>>)
+    -> (out:(&'a LiaQueryPlan,usize))
+    requires lia_inst_intervals_wf(*q),
+    ensures
+        lia_inst_intervals_wf(*out.0), !(*out.0 is Project),
+        cqe_leading_projects(*q,*out.0,out.1 as nat),
+        final(subs)@ == cqe_prefix_subs(old(subs)@,out.1 as nat),
+{
+    let mut body=q;
+    let original_len=subs.len();
+    let ghost original=old(subs)@;
+    assert(original==subs@);
+    loop
+        invariant
+            original==old(subs)@,original.len()==original_len<=subs@.len(),
+            lia_inst_intervals_wf(*body),
+            cqe_leading_projects(*q,*body,(subs@.len()-original_len) as nat),
+            subs@ == cqe_prefix_subs(original,(subs@.len()-original_len) as nat),
+        decreases lia_arity_query_weight(*body),
+    {
+        if let LiaQueryPlan::Project(next)=body {
+            proof {
+                let n=(subs@.len()-original_len) as nat;
+                lemma_cqe_prefix_push(original,n);
+                lemma_cqe_prefix_extend(*q,**next,n);
+            }
+            subs.push(None);
+            body=&**next;
+        } else {
+            let n=subs.len()-original_len;
+            assert(subs@==cqe_prefix_subs(original,n as nat));
+            return (body,n);
+        }
+    }
+}
+
+spec fn cqe_instantiates(
+    body:LiaQueryPlan,term:CooperQf,t:IntIndexedTrace,i:int,subs:Seq<Option<ExactInt>>,
+) -> bool {
+    forall|e:Seq<int>| #[trigger] lia_qf_eval(term,e) ==
+        presburger_eval_affine_query(body,t,i,0,t.ts_spec().len() as int,lia_inst_env(subs,e))
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_cqe_prefix_correct(
+    q:LiaQueryPlan,body:LiaQueryPlan,t:IntIndexedTrace,i:int,term:CooperQf,
+    subs:Seq<Option<ExactInt>>,env:Seq<int>,n:nat,
+)
+    requires
+        cqe_leading_projects(q,body,n),
+        cqe_instantiates(body,term,t,i,cqe_prefix_subs(subs,n)),
+    ensures cqe_many(term,env,n)==
+        presburger_eval_affine_query(q,t,i,0,t.ts_spec().len() as int,lia_inst_env(subs,env)),
+    decreases q,
+{
+    let h=t.ts_spec().len() as int;
+    let e=lia_inst_env(subs,env);
+    if n==0 {
+        assert(cqe_prefix_subs(subs,n) =~= subs);
+        assert(lia_qf_eval(term,env)==presburger_eval_affine_query(body,t,i,0,h,e));
+    } else {
+        let p=match q { LiaQueryPlan::Project(p)=>*p, _=>{assert(false); arbitrary()} };
+        let next=subs.push(None);
+        let k=(n-1) as nat;
+        lemma_cqe_prefix_push(subs,k);
+        assert(cqe_instantiates(body,term,t,i,cqe_prefix_subs(next,k)));
+        if cqe_many(term,env,n) {
+            let z=choose|z:int| #![trigger seq![z]] cqe_many(term,seq![z]+env,k);
+            lemma_lia_inst_subs_extended(subs,None,env,z);
+            lemma_cqe_prefix_correct(p,body,t,i,term,next,seq![z]+env,k);
+            assert(presburger_eval_affine_query(p,t,i,0,h,seq![z]+e));
+        }
+        if presburger_eval_affine_query(q,t,i,0,h,e) {
+            let z=choose|z:int| #![trigger seq![z]] presburger_eval_affine_query(p,t,i,0,h,seq![z]+e);
+            lemma_lia_inst_subs_extended(subs,None,env,z);
+            lemma_cqe_prefix_correct(p,body,t,i,term,next,seq![z]+env,k);
+            assert(cqe_many(term,seq![z]+env,k));
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(30)]
+proof fn lemma_cqe_alternating_correct(
+    body:LiaQueryPlan,t:IntIndexedTrace,i:int,term:CooperQf,subs:Seq<Option<ExactInt>>,env:Seq<int>,
+)
+    requires cqe_instantiates(body,term,t,i,cqe_prefix_subs(subs,2)),
+    ensures
+        (exists|y:int| #![trigger seq![y]] !cqe_many(term,seq![y]+env,1))
+        ==presburger_eval_affine_query(
+            LiaQueryPlan::Project(Box::new(LiaQueryPlan::Neg(Box::new(LiaQueryPlan::Project(Box::new(body)))))),
+            t,i,0,t.ts_spec().len() as int,lia_inst_env(subs,env)),
+{
+    let h=t.ts_spec().len() as int;
+    let e=lia_inst_env(subs,env);
+    let p=LiaQueryPlan::Project(Box::new(body));
+    let neg=LiaQueryPlan::Neg(Box::new(p));
+    let q=LiaQueryPlan::Project(Box::new(neg));
+    let next=subs.push(None);
+    lemma_cqe_prefix_push(subs,1);
+    assert(cqe_leading_projects(body,body,0));
+    lemma_cqe_prefix_extend(p,body,0);
+    assert(cqe_instantiates(body,term,t,i,cqe_prefix_subs(next,1)));
+    assert forall|y:int| #![trigger seq![y]] cqe_many(term,seq![y]+env,1)
+        ==presburger_eval_affine_query(p,t,i,0,h,seq![y]+e) by {
+        lemma_lia_inst_subs_extended(subs,None,env,y);
+        lemma_cqe_prefix_correct(p,body,t,i,term,next,seq![y]+env,1);
+    }
+    if presburger_eval_affine_query(q,t,i,0,h,e) {
+        let y=choose|y:int| #![trigger seq![y]] presburger_eval_affine_query(neg,t,i,0,h,seq![y]+e);
+        assert(!cqe_many(term,seq![y]+env,1));
+    }
+    if exists|y:int| #![trigger seq![y]] !cqe_many(term,seq![y]+env,1) {
+        let y=choose|y:int| #![trigger seq![y]] !cqe_many(term,seq![y]+env,1);
+        assert(!presburger_eval_affine_query(p,t,i,0,h,seq![y]+e));
+        assert(presburger_eval_affine_query(neg,t,i,0,h,seq![y]+e));
+    }
+}
+
+} // verus!
+
+verus! {
+// Exact integer projection. For a solution outside the central period,
+// walk one period toward zero. If any comparison changes truth value,
+// its affine difference has absolute value at most |slope| * period.
+// Enumerating offsets at that boundary avoids scaling all comparisons
+// by a common denominator.
+spec fn cqe_slope(p:ConstIntAffineExpr) -> int {
+    axis_model(p,seq![]).0
+}
+
+proof fn lemma_cqe_slope(p:ConstIntAffineExpr,e:Seq<int>)
+    ensures axis_model(p,e).0==cqe_slope(p),
+    decreases p,
+{
+    match p {
+        ConstIntAffineExpr::Add(l,r)|ConstIntAffineExpr::Sub(l,r)=>{
+            lemma_cqe_slope(*l,e);lemma_cqe_slope(*r,e);
+        },
+        ConstIntAffineExpr::Smul(_,r)=>lemma_cqe_slope(*r,e),
+        _=>{},
+    }
+}
+
+fn cqe_coefficient(p:&ConstIntAffineExpr) -> (out:ExactInt)
+    ensures out.view_int()==cqe_slope(*p),
+{
+    let empty:Vec<ExactInt> =Vec::new();
+    let (a,_b)=affine_axis(p,&empty);
+    proof {
+        assert(axis_values(empty@) =~= seq![]);
+        assert(presburger_eval_affine(*p,seq![0int]+axis_values(empty@))==a.view_int()*0+_b.view_int());
+        assert(presburger_eval_affine(*p,seq![1int]+axis_values(empty@))==a.view_int()*1+_b.view_int());
+        lemma_axis_model(*p,seq![],0);
+        lemma_axis_model(*p,seq![],1);
+    }
+    a
+}
+
+spec fn cqe_abs(a:int) -> int { if a<0 {-a} else {a} }
+
+spec fn cqe_affine(p:ConstIntAffineExpr,e:Seq<int>,x:int) -> int {
+    presburger_eval_affine(p,seq![x]+e)
+}
+
+proof fn lemma_cqe_shift(p:ConstIntAffineExpr,e:Seq<int>,x:int,y:int)
+    ensures cqe_affine(p,e,y)==cqe_affine(p,e,x)+cqe_slope(p)*(y-x),
+{
+    lemma_cqe_slope(p,e);
+    lemma_axis_model(p,e,x);
+    lemma_axis_model(p,e,y);
+    let a=cqe_slope(p);
+    assert(a*(y-x)==a*y-a*x) by (nonlinear_arith);
+}
+
+proof fn lemma_cqe_mod_shift(p:ConstIntAffineExpr,e:Seq<int>,x:int,y:int,m:int,period:int)
+    requires m>0,shape_divides(m,cqe_slope(p)*period),y==x+period || y==x-period,
+    ensures cqe_affine(p,e,y)%m==cqe_affine(p,e,x)%m,
+{
+    let k=choose|k:int| #[trigger] (m*k)==cqe_slope(p)*period;
+    let a=cqe_slope(p);
+    let j=if y==x+period {k} else {-k};
+    let v=cqe_affine(p,e,x);
+    lemma_cqe_shift(p,e,x,y);
+    assert(a*(y-x)==j*m) by (nonlinear_arith)
+        requires m*k==a*period, y==x+period || y==x-period, j==if y==x+period {k} else {-k};
+    vstd::arithmetic::div_mod::lemma_mod_multiples_vanish(j,v,m);
+}
+
+spec fn cqe_hit(p:ConstIntAffineExpr,q:ConstIntAffineExpr,e:Seq<int>,x:int,period:int) -> bool {
+    let a=cqe_slope(p)-cqe_slope(q);
+    let v=cqe_affine(p,e,x)-cqe_affine(q,e,x);
+    a!=0 && cqe_abs(v)<=cqe_abs(a)*period
+}
+
+proof fn lemma_cqe_cross(op:CmpOp,p:ConstIntAffineExpr,q:ConstIntAffineExpr,e:Seq<int>,x:int,y:int,period:int)
+    requires period>0, y==x+period || y==x-period,
+        cmp_eval_int_spec(op,cqe_affine(p,e,x),cqe_affine(q,e,x))!=
+        cmp_eval_int_spec(op,cqe_affine(p,e,y),cqe_affine(q,e,y)),
+    ensures cqe_hit(p,q,e,x,period),
+{
+    lemma_cqe_shift(p,e,x,y);lemma_cqe_shift(q,e,x,y);
+    let v=cqe_affine(p,e,x)-cqe_affine(q,e,x);
+    let w=cqe_affine(p,e,y)-cqe_affine(q,e,y);
+    let b=cqe_slope(p);
+    let c=cqe_slope(q);
+    let a=b-c;
+    assert(a*(y-x)==b*(y-x)-c*(y-x)) by (nonlinear_arith) requires a==b-c;
+    assert(w==v+a*(y-x));
+    match op {
+        CmpOp::Eq=>{},CmpOp::Ne=>{},CmpOp::Gt=>{},CmpOp::Ge=>{},CmpOp::Le=>{},CmpOp::Lt=>{},
+    }
+    assert(v!=w && (v<=0<=w || w<=0<=v));
+    assert(a!=0 && cqe_abs(v)<=cqe_abs(a)*period) by (nonlinear_arith)
+        requires period>0,y==x+period || y==x-period,v!=w,v<=0<=w || w<=0<=v,w==v+a*(y-x);
+}
+
+type CqeBound = (ConstIntAffineExpr,ConstIntAffineExpr);
+
+spec fn cqe_periodic(m:int,p:int) -> bool {
+    m>0 ==> shape_divides(m,p)
+}
+
+spec fn cqe_included(f:CooperQf,b:Seq<CqeBound>,p:int) -> bool
+    decreases f,
+{
+    match f {
+        CooperQf::Atom(ConstIntAtom::Cmp{lhs,rhs,..})=>
+            cqe_slope(lhs)==cqe_slope(rhs) || (exists|k:int| 0<=k<b.len() && (#[trigger] b[k]).0==lhs && b[k].1==rhs),
+        CooperQf::Atom(ConstIntAtom::Congr{modulus,expr,..})=>cqe_periodic(modulus as int,cqe_slope(expr)*p),
+        CooperQf::Divides{modulus,expr}=>cqe_periodic(modulus.view_int(),cqe_slope(expr)*p),
+        CooperQf::Neg(q)=>cqe_included(*q,b,p),
+        CooperQf::Conj(q,r)|CooperQf::Disj(q,r)=>cqe_included(*q,b,p)&&cqe_included(*r,b,p),
+    }
+}
+
+spec fn cqe_at_bound(b:Seq<CqeBound>,e:Seq<int>,x:int,p:int) -> bool {
+    exists|k:int| 0<=k<b.len() && cqe_hit((#[trigger] b[k]).0,b[k].1,e,x,p)
+}
+
+proof fn lemma_cqe_walk(f:CooperQf,b:Seq<CqeBound>,e:Seq<int>,x:int,y:int,p:int)
+    requires p>0, y==x+p || y==x-p, cqe_included(f,b,p),!cqe_at_bound(b,e,x,p),
+    ensures lia_qf_eval(f,seq![x]+e)==lia_qf_eval(f,seq![y]+e),
+    decreases f,
+{
+    match f {
+        CooperQf::Atom(ConstIntAtom::Cmp{op,lhs,rhs})=>{
+            if lia_qf_eval(f,seq![x]+e)!=lia_qf_eval(f,seq![y]+e) {
+                lemma_cqe_cross(op,lhs,rhs,e,x,y,p);
+                let k=choose|k:int| 0<=k<b.len() && (#[trigger] b[k]).0==lhs && b[k].1==rhs;
+                assert(cqe_hit(b[k].0,b[k].1,e,x,p));
+            }
+        },
+        CooperQf::Atom(ConstIntAtom::Congr{expr,modulus,..})=>{
+            if modulus>0 {lemma_cqe_mod_shift(expr,e,x,y,modulus as int,p);}
+        },
+        CooperQf::Divides{expr,modulus}=>{
+            if modulus.view_int()>0 {lemma_cqe_mod_shift(expr,e,x,y,modulus.view_int(),p);}
+        },
+        CooperQf::Neg(q)=>lemma_cqe_walk(*q,b,e,x,y,p),
+        CooperQf::Conj(q,r)|CooperQf::Disj(q,r)=>{
+            lemma_cqe_walk(*q,b,e,x,y,p);
+            lemma_cqe_walk(*r,b,e,x,y,p);
+        },
+    }
+}
+
+proof fn lemma_cqe_representative(f:CooperQf,b:Seq<CqeBound>,e:Seq<int>,x:int,p:int) -> (z:int)
+    requires p>0,cqe_included(f,b,p),lia_qf_eval(f,seq![x]+e),
+    ensures lia_qf_eval(f,seq![z]+e),0<=z<p || cqe_at_bound(b,e,z,p),
+    decreases if x<0 {-x+p} else {x},
+{
+    if 0<=x<p || cqe_at_bound(b,e,x,p) {x}
+    else {
+        let y=if x<0 {x+p} else {x-p};
+        lemma_cqe_walk(f,b,e,x,y,p);
+        lemma_cqe_representative(f,b,e,y,p)
+    }
+}
+
+spec fn cqe_size(f:CooperQf) -> nat
+    decreases f,
+{
+    match f {
+        CooperQf::Neg(q)=>2+cqe_size(*q),
+        CooperQf::Conj(q,r)|CooperQf::Disj(q,r)=>3+cqe_size(*q)+cqe_size(*r),
+        _=>1,
+    }
+}
+
+spec fn cqe_pending(w:Seq<&CooperQf>) -> nat
+    decreases w.len(),
+{
+    if w.len()==0 {0} else {cqe_pending(w.drop_last())+cqe_size(*w.last())}
+}
+
+spec fn cqe_includes_all(w:Seq<&CooperQf>,b:Seq<CqeBound>,p:int) -> bool
+    decreases w.len(),
+{
+    w.len()==0 || cqe_included(*w.last(),b,p) && cqe_includes_all(w.drop_last(),b,p)
+}
+
+proof fn lemma_cqe_pending(w:Seq<&CooperQf>,v:&CooperQf)
+    ensures cqe_pending(w.push(v))==cqe_pending(w)+cqe_size(*v),
+        forall|b:Seq<CqeBound>,p:int| #[trigger] cqe_includes_all(w.push(v),b,p)==
+            (cqe_includes_all(w,b,p)&&cqe_included(*v,b,p)),
+{
+    assert(w.push(v).drop_last() =~= w);
+}
+
+spec fn cqe_extends(xs:Seq<CqeBound>,ys:Seq<CqeBound>) -> bool {
+    xs.len()<=ys.len() && forall|i:int| 0<=i<xs.len() ==> #[trigger] ys[i]==xs[i]
+}
+
+proof fn lemma_cqe_trans(xs:Seq<CqeBound>,ys:Seq<CqeBound>,zs:Seq<CqeBound>)
+    requires cqe_extends(xs,ys),cqe_extends(ys,zs),
+    ensures cqe_extends(xs,zs),
+{
+    assert forall|i:int| 0<=i<xs.len() implies #[trigger] zs[i]==xs[i] by {assert(ys[i]==xs[i]);}
+}
+
+fn cqe_include_period(p:&ExactInt,m:&ExactInt) -> (out:ExactInt)
+    requires p.view_int()>0,
+    ensures out.view_int()>0,shape_divides(p.view_int(),out.view_int()),cqe_periodic(m.view_int(),out.view_int()),
+{
+    if m.is_positive() {
+        let v=exact_shape_lcm(p,m);
+        proof {lemma_positive_shape_lcm_divides(p.view_int(),m.view_int(),1);}
+        v
+    } else {
+        assert(p.view_int()*1==p.view_int());
+        p.clone_int()
+    }
+}
+
+fn cqe_add_mod(p:&ExactInt,m:&ExactInt,expr:&ConstIntAffineExpr) -> (out:ExactInt)
+    requires p.view_int()>0,
+    ensures out.view_int()>0,shape_divides(p.view_int(),out.view_int()),
+        m.view_int()>0 ==> shape_divides(m.view_int(),cqe_slope(*expr)*out.view_int()),
+{
+    if !m.is_positive() {
+        assert(p.view_int()*1==p.view_int());
+        return p.clone_int();
+    }
+    let a=cqe_coefficient(expr);
+    let (g,_,_)=lia_eval_extended_gcd(&a,m);
+    let (step,_r)=m.div_rem_euclid_pos(&g);
+    proof {
+        lemma_shape_divides(g.view_int(),m.view_int());
+        let d=g.view_int();
+        let k=step.view_int();
+        assert(_r.view_int()==0);
+        assert(k>0) by (nonlinear_arith) requires d*k>0,d>0;
+    }
+    let out=cqe_include_period(p,&step);
+    proof {
+        let d=g.view_int();
+        let x=a.view_int();
+        let z=out.view_int();
+        let y=m.view_int();
+        let k=step.view_int();
+        let u=choose|u:int| #[trigger] (d*u)==x;
+        let v=choose|v:int| #[trigger] (k*v)==z;
+        assert(y*(u*v)==x*z) by (nonlinear_arith) requires d*u==x,k*v==z,d*k==y;
+    }
+    out
+}
+
+proof fn lemma_cqe_period_extend(m:int,a:int,p:int,t:int)
+    requires shape_divides(m,a*p),shape_divides(p,t),
+    ensures shape_divides(m,a*t),
+{
+    let x=choose|x:int| #[trigger] (m*x)==a*p;
+    let y=choose|y:int| #[trigger] (p*y)==t;
+    assert(m*(x*y)==a*t) by (nonlinear_arith) requires m*x==a*p,p*y==t;
+}
+
+#[verifier::spinoff_prover]
+fn cqe_collect(root:&CooperQf) -> (out:(Vec<CqeBound>,ExactInt))
+    ensures out.1.view_int()>0,cqe_included(*root,out.0@,out.1.view_int()),
+        forall|k:int| 0<=k<out.0@.len() ==> cqe_factor(#[trigger] out.0@[k])!=0,
+{
+    let mut bounds:Vec<CqeBound> = Vec::new();
+    let mut period=ExactInt::one();
+    let mut work=Vec::new();
+    proof {lemma_cqe_pending(work@,root);}
+    work.push(root);
+    while work.len()>0
+        invariant period.view_int()>0,
+            forall|k:int| 0<=k<bounds@.len() ==> cqe_factor(#[trigger] bounds@[k])!=0,
+            forall|b:Seq<CqeBound>,p:int| #[trigger] cqe_includes_all(work@,b,p)
+                && cqe_extends(bounds@,b) && shape_divides(period.view_int(),p)
+                ==> cqe_included(*root,b,p),
+        decreases cqe_pending(work@),
+    {
+        let ghost prior=work@;
+        let ghost old_b=bounds@;
+        let ghost old_p=period.view_int();
+        let f=work.pop().unwrap();
+        proof {assert(prior =~= work@.push(f));lemma_cqe_pending(work@,f);}
+        match f {
+            CooperQf::Atom(ConstIntAtom::Cmp{lhs,rhs,..})=>{
+                let a=cqe_coefficient(lhs);
+                let b=cqe_coefficient(rhs);
+                if !a.eq_int(&b) {
+                    let l=cqe_copy_expr(lhs,false);
+                    let r=cqe_copy_expr(rhs,false);
+                    proof { lemma_cqe_copy_identity(*lhs); lemma_cqe_copy_identity(*rhs); }
+                    bounds.push((l,r));
+                }
+            },
+            CooperQf::Atom(ConstIntAtom::Congr{modulus,expr,..})=>period=cqe_add_mod(&period,&ExactInt::from_usize(*modulus),expr),
+            CooperQf::Divides{modulus,expr}=>period=cqe_add_mod(&period,modulus,expr),
+            CooperQf::Neg(q)=>{
+                proof {lemma_cqe_pending(work@,&**q);}
+                work.push(&**q);
+            },
+            CooperQf::Conj(q,r)|CooperQf::Disj(q,r)=>{
+                proof {lemma_cqe_pending(work@,&**r);}
+                work.push(&**r);
+                proof {lemma_cqe_pending(work@,&**q);}
+                work.push(&**q);
+            },
+        }
+        assert(old_p*1==old_p);
+        assert(cqe_extends(old_b,bounds@));
+        assert forall|b:Seq<CqeBound>,p:int| #[trigger] cqe_includes_all(work@,b,p)
+                && cqe_extends(bounds@,b) && shape_divides(period.view_int(),p)
+                implies cqe_included(*root,b,p) by {
+            lemma_cqe_trans(old_b,bounds@,b);
+            lemma_shape_divides_trans(old_p,period.view_int(),p);
+            match f {
+                CooperQf::Atom(ConstIntAtom::Cmp{lhs,rhs,..})=>{
+                    if cqe_slope(*lhs)!=cqe_slope(*rhs) {
+                        assert(b[old_b.len() as int]==(*lhs,*rhs));
+                    }
+                },
+                CooperQf::Atom(ConstIntAtom::Congr{modulus,expr,..})=>{
+                    if *modulus>0 {lemma_cqe_period_extend(*modulus as int,cqe_slope(*expr),period.view_int(),p);}
+                },
+                CooperQf::Divides{modulus,expr}=>{
+                    if modulus.view_int()>0 {lemma_cqe_period_extend(modulus.view_int(),cqe_slope(*expr),period.view_int(),p);}
+                },
+                _=>{},
+            }
+            assert(cqe_included(*f,b,p));
+            assert(cqe_includes_all(prior,b,p));
+        }
+    }
+    assert(period.view_int()*1==period.view_int());
+    assert(cqe_includes_all(work@,bounds@,period.view_int()));
+    (bounds,period)
+}
+
+enum CqeExprFrame<'a> {
+    Left(bool, &'a ConstIntAffineExpr),
+    Right(bool, ConstIntAffineExpr),
+    Scale(&'a ExactInt),
+}
+
+spec fn cqe_expr_combine(frame:CqeExprFrame,value:ConstIntAffineExpr) -> ConstIntAffineExpr {
+    match frame {
+        CqeExprFrame::Left(true,r) => ConstIntAffineExpr::Add(Box::new(value),Box::new(*r)),
+        CqeExprFrame::Left(false,r) => ConstIntAffineExpr::Sub(Box::new(value),Box::new(*r)),
+        CqeExprFrame::Right(true,l) => ConstIntAffineExpr::Add(Box::new(l),Box::new(value)),
+        CqeExprFrame::Right(false,l) => ConstIntAffineExpr::Sub(Box::new(l),Box::new(value)),
+        CqeExprFrame::Scale(c) => ConstIntAffineExpr::Smul(*c,Box::new(value)),
+    }
+}
+
+spec fn cqe_expr_size(p:ConstIntAffineExpr) -> nat
+    decreases p,
+{
+    match p {
+        ConstIntAffineExpr::Add(l,r) | ConstIntAffineExpr::Sub(l,r) =>
+            3+cqe_expr_size(*l)+cqe_expr_size(*r),
+        ConstIntAffineExpr::Smul(_,p) => 2+cqe_expr_size(*p),
+        _ => 1,
+    }
+}
+
+spec fn cqe_expr_step_size(frame:CqeExprFrame) -> nat {
+    match frame {
+        CqeExprFrame::Left(_,r) => 2+cqe_expr_size(*r),
+        _ => 1,
+    }
+}
+
+spec fn cqe_expr_pending(stack:Seq<CqeExprFrame>) -> nat
+    decreases stack.len(),
+{
+    if stack.len()==0 { 0 } else {
+        cqe_expr_pending(stack.drop_last())+cqe_expr_step_size(stack.last())
+    }
+}
+
+spec fn cqe_copy_model(p:ConstIntAffineExpr,z:bool) -> ConstIntAffineExpr
+    decreases p,
+{
+    match p {
+        ConstIntAffineExpr::Const(v) => p,
+        ConstIntAffineExpr::Var(v) => if !z { p } else if v==0 { ConstIntAffineExpr::Const(ExactInt::Small(0)) } else { ConstIntAffineExpr::Var((v-1) as usize) },
+        ConstIntAffineExpr::Add(l,r) => ConstIntAffineExpr::Add(Box::new(cqe_copy_model(*l,z)),Box::new(cqe_copy_model(*r,z))),
+        ConstIntAffineExpr::Sub(l,r) => ConstIntAffineExpr::Sub(Box::new(cqe_copy_model(*l,z)),Box::new(cqe_copy_model(*r,z))),
+        ConstIntAffineExpr::Smul(c,p) => ConstIntAffineExpr::Smul(c,Box::new(cqe_copy_model(*p,z))),
+    }
+}
+
+proof fn lemma_cqe_copy_identity(p:ConstIntAffineExpr)
+    ensures cqe_copy_model(p,false)==p,
+    decreases p,
+{
+    match p {
+        ConstIntAffineExpr::Add(l,r)|ConstIntAffineExpr::Sub(l,r)=>{
+            lemma_cqe_copy_identity(*l);
+            lemma_cqe_copy_identity(*r);
+        },
+        ConstIntAffineExpr::Smul(_,q)=>lemma_cqe_copy_identity(*q),
+        _=>{},
+    }
+}
+
+spec fn cqe_copy_apply(frame:CqeExprFrame,value:ConstIntAffineExpr,z:bool) -> ConstIntAffineExpr {
+    match frame {
+        CqeExprFrame::Left(true,r) => ConstIntAffineExpr::Add(Box::new(value),Box::new(cqe_copy_model(*r,z))),
+        CqeExprFrame::Left(false,r) => ConstIntAffineExpr::Sub(Box::new(value),Box::new(cqe_copy_model(*r,z))),
+        _ => cqe_expr_combine(frame,value),
+    }
+}
+
+spec fn cqe_copy_context(stack:Seq<CqeExprFrame>,value:ConstIntAffineExpr,z:bool) -> ConstIntAffineExpr
+    decreases stack.len(),
+{
+    if stack.len()==0 { value } else {
+        cqe_copy_context(stack.drop_last(),cqe_copy_apply(stack.last(),value,z),z)
+    }
+}
+
+proof fn lemma_cqe_copy_push(stack:Seq<CqeExprFrame>,frame:CqeExprFrame,value:ConstIntAffineExpr,z:bool)
+    ensures
+        cqe_copy_context(stack.push(frame),value,z)==cqe_copy_context(stack,cqe_copy_apply(frame,value,z),z),
+        cqe_expr_pending(stack.push(frame))==cqe_expr_pending(stack)+cqe_expr_step_size(frame),
+{
+    assert(stack.push(frame).drop_last() =~= stack);
+}
+
+fn cqe_copy_expr(p:&ConstIntAffineExpr, z:bool) -> (out:ConstIntAffineExpr)
+    ensures out==cqe_copy_model(*p,z),
+{
+    let mut stack=Vec::new();
+    let mut next=Some(p);
+    let mut value=ConstIntAffineExpr::Var(0);
+    loop
+        invariant cqe_copy_context(stack@,match next { Some(n)=>cqe_copy_model(*n,z),None=>value },z)==cqe_copy_model(*p,z),
+        decreases cqe_expr_pending(stack@)+match next { Some(n)=>cqe_expr_size(*n),None=>0nat },
+    {
+        if let Some(node)=next {
+            next=None;
+            match node {
+                ConstIntAffineExpr::Const(c)=>value=ConstIntAffineExpr::Const(c.clone_int()),
+                ConstIntAffineExpr::Var(v)=>value=if !z {ConstIntAffineExpr::Var(*v)} else if *v==0 {ConstIntAffineExpr::Const(ExactInt::Small(0))} else {ConstIntAffineExpr::Var(*v-1)},
+                ConstIntAffineExpr::Add(l,r) | ConstIntAffineExpr::Sub(l,r)=>{
+                    let frame=CqeExprFrame::Left(matches!(node,ConstIntAffineExpr::Add(..)),&**r);
+                    proof { lemma_cqe_copy_push(stack@,frame,cqe_copy_model(**l,z),z); }
+                    stack.push(frame);
+                    next=Some(l);
+                },
+                ConstIntAffineExpr::Smul(c,inner)=>{
+                    let frame=CqeExprFrame::Scale(c);
+                    proof { lemma_cqe_copy_push(stack@,frame,cqe_copy_model(**inner,z),z); }
+                    stack.push(frame);
+                    next=Some(inner);
+                },
+            }
+        } else if stack.len()==0 {
+            return value;
+        } else {
+            let ghost before=stack@;
+            let frame=stack.pop().unwrap();
+            assert(before =~= stack@.push(frame));
+            proof { lemma_cqe_copy_push(stack@,frame,value,z); }
+            match frame {
+                CqeExprFrame::Left(add,r)=>{
+                    let right=CqeExprFrame::Right(add,value);
+                    proof { lemma_cqe_copy_push(stack@,right,cqe_copy_model(*r,z),z); }
+                    stack.push(right);
+                    next=Some(r);
+                    value=ConstIntAffineExpr::Var(0);
+                },
+                CqeExprFrame::Right(true,l)=>value=ConstIntAffineExpr::Add(Box::new(l),Box::new(value)),
+                CqeExprFrame::Right(false,l)=>value=ConstIntAffineExpr::Sub(Box::new(l),Box::new(value)),
+                CqeExprFrame::Scale(c)=>value=ConstIntAffineExpr::Smul(c.clone_int(),Box::new(value)),
+            }
+        }
+    }
+}
+
+proof fn lemma_cqe_copy(p:ConstIntAffineExpr,e:Seq<int>)
+    ensures cqe_copy_model(p,false)==p,
+        presburger_eval_affine(cqe_copy_model(p,true),e)==cqe_affine(p,e,0),
+    decreases p,
+{
+    match p {
+        ConstIntAffineExpr::Const(_)=>{},
+        ConstIntAffineExpr::Var(v)=>{
+            if v==0 {assert((seq![0int]+e)[0]==0);}
+            else if v<=e.len() {assert((seq![0int]+e)[v as int]==e[v as int-1]);}
+        },
+        ConstIntAffineExpr::Add(l,r)|ConstIntAffineExpr::Sub(l,r)=>{
+            lemma_cqe_copy(*l,e);lemma_cqe_copy(*r,e);
+        },
+        ConstIntAffineExpr::Smul(_,p)=>lemma_cqe_copy(*p,e),
+    }
+}
+
+// A scaled point supplies x = numerator / denominator. Divisibility is
+// imposed once on the final Boolean result, including under negation.
+struct CqePoint {
+    numerator:ConstIntAffineExpr,
+    denominator:ExactInt,
+}
+
+spec fn cqe_realizes(t:CqePoint,e:Seq<int>,x:int) -> bool {
+    presburger_eval_affine(t.numerator,e)==t.denominator.view_int()*x
+}
+
+spec fn cqe_scaled(a:ConstIntAffineExpr,b:ConstIntAffineExpr,t:CqePoint) -> bool {
+    forall|e:Seq<int>,x:int| #[trigger] cqe_realizes(t,e,x) ==>
+        presburger_eval_affine(b,e)==t.denominator.view_int()*cqe_affine(a,e,x)
+}
+
+fn cqe_scale_expr(p:&ConstIntAffineExpr,t:&CqePoint) -> (out:ConstIntAffineExpr)
+    ensures cqe_scaled(*p,out,*t),
+{
+    let m=cqe_coefficient(p);
+    let offset=cqe_copy_expr(p,true);
+    let d=t.denominator.clone_int();
+    let base=if d.eq_int(&ExactInt::one()) {offset} else {ConstIntAffineExpr::Smul(d,Box::new(offset))};
+    let out=if m.is_zero() {base} else {
+        let n=cqe_copy_expr(&t.numerator,false);
+        let term=if m.eq_int(&ExactInt::one()) {n} else {ConstIntAffineExpr::Smul(m,Box::new(n))};
+        ConstIntAffineExpr::Add(Box::new(base),Box::new(term))
+    };
+    assert forall|e:Seq<int>,x:int| #[trigger] cqe_realizes(*t,e,x) implies
+        presburger_eval_affine(out,e)==t.denominator.view_int()*cqe_affine(*p,e,x) by {
+        lemma_cqe_copy(*p,e);
+        lemma_cqe_copy(t.numerator,e);
+        lemma_cqe_shift(*p,e,0,x);
+        let a=cqe_slope(*p);
+        let b=cqe_affine(*p,e,0);
+        let k=t.denominator.view_int();
+        assert(k*(b+a*x)==k*b+a*(k*x)) by (nonlinear_arith);
+        reveal_with_fuel(presburger_eval_affine,3);
+    }
+    out
+}
+
+proof fn lemma_cqe_mod_scale(a:int,b:int,m:int,d:int)
+    requires d>0,
+    ensures (m>0 && a%m==b%m)==(d*m>0 && (d*a-d*b)%(d*m)==0),
+{
+    use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod,lemma_mod_multiples_vanish};
+    if m<=0 {
+        assert(d*m<=0) by (nonlinear_arith) requires d>0,m<=0;
+        return;
+    }
+    assert(d*m>0) by (nonlinear_arith) requires d>0,m>0;
+    lemma_shape_divides(d*m,d*a-d*b);
+    if a%m==b%m {
+        lemma_fundamental_div_mod(a,m);lemma_fundamental_div_mod(b,m);
+        let q=a/m-b/m;
+        assert(a-b==m*q) by {
+            assert(m*(a/m-b/m)==m*(a/m)-m*(b/m)) by (nonlinear_arith);
+        }
+        assert((d*m)*q==d*a-d*b) by (nonlinear_arith) requires a-b==m*q;
+    }
+    if shape_divides(d*m,d*a-d*b) {
+        let q=choose|q:int| #[trigger] ((d*m)*q)==d*a-d*b;
+        assert(a==q*m+b) by (nonlinear_arith) requires (d*m)*q==d*a-d*b,d>0;
+        lemma_mod_multiples_vanish(q,b,m);
+    }
+}
+
+proof fn lemma_cqe_cmp_scale(op:CmpOp,a:int,b:int,d:int)
+    requires d>0,
+    ensures cmp_eval_int_spec(op,a,b)==cmp_eval_int_spec(op,d*a,d*b),
+{
+    assert((a<b)==(d*a<d*b) && (a==b)==(d*a==d*b)) by (nonlinear_arith) requires d>0;
+    match op {CmpOp::Eq=>{},CmpOp::Ne=>{},CmpOp::Lt=>{},CmpOp::Le=>{},CmpOp::Gt=>{},CmpOp::Ge=>{}}
+}
+
+spec fn cqe_subst_ok(f:CooperQf,g:CooperQf,t:CqePoint) -> bool {
+    forall|e:Seq<int>,x:int| #[trigger] cqe_realizes(t,e,x) ==>
+        lia_qf_eval(g,e)==lia_qf_eval(f,seq![x]+e)
+}
+
+fn cqe_subst_atom(a:&ConstIntAtom,t:&CqePoint) -> (out:CooperQf)
+    requires t.denominator.view_int()>0,
+    ensures cqe_subst_ok(CooperQf::Atom(*a),out,*t),
+{
+    let d=&t.denominator;
+    match a {
+        ConstIntAtom::Cmp{op,lhs,rhs}=>{
+            let l=cqe_scale_expr(lhs,t);
+            let r=cqe_scale_expr(rhs,t);
+            let q=CooperQf::Atom(ConstIntAtom::Cmp{op:*op,lhs:l,rhs:r});
+            assert forall|e:Seq<int>,x:int| #[trigger] cqe_realizes(*t,e,x) implies
+                lia_qf_eval(q,e)==lia_qf_eval(CooperQf::Atom(*a),seq![x]+e) by {
+                lemma_cqe_cmp_scale(*op,cqe_affine(*lhs,e,x),cqe_affine(*rhs,e,x),d.view_int());
+            }
+            q
+        },
+        ConstIntAtom::Congr{expr,modulus,rem}=>{
+            let m=d.mul(&ExactInt::from_usize(*modulus));
+            let scaled=cqe_scale_expr(expr,t);
+            let offset=ConstIntAffineExpr::Const(d.mul(rem));
+            let q=CooperQf::Divides{modulus:m,expr:ConstIntAffineExpr::Sub(Box::new(scaled),Box::new(offset))};
+            assert forall|e:Seq<int>,x:int| #[trigger] cqe_realizes(*t,e,x) implies
+                lia_qf_eval(q,e)==lia_qf_eval(CooperQf::Atom(*a),seq![x]+e) by {
+                lemma_cqe_mod_scale(cqe_affine(*expr,e,x),rem.view_int(),*modulus as int,d.view_int());
+                reveal_with_fuel(presburger_eval_affine,2);
+            }
+            q
+        },
+    }
+}
+
+fn cqe_subst_divides(m:&ExactInt,p:&ConstIntAffineExpr,t:&CqePoint) -> (out:CooperQf)
+    requires t.denominator.view_int()>0,
+    ensures cqe_subst_ok(CooperQf::Divides{modulus:*m,expr:*p},out,*t),
+{
+    let q=CooperQf::Divides{modulus:t.denominator.mul(m),expr:cqe_scale_expr(p,t)};
+    assert forall|e:Seq<int>,x:int| #[trigger] cqe_realizes(*t,e,x) implies
+        lia_qf_eval(q,e)==lia_qf_eval(CooperQf::Divides{modulus:*m,expr:*p},seq![x]+e) by {
+        lemma_cqe_mod_scale(cqe_affine(*p,e,x),0,m.view_int(),t.denominator.view_int());
+    }
+    q
+}
+
+fn cqe_false() -> (out:CooperQf)
+    ensures forall|e:Seq<int>| !(#[trigger] lia_qf_eval(out,e)),
+{
+    CooperQf::Divides{modulus:ExactInt::zero(),expr:ConstIntAffineExpr::Var(0)}
+}
+
+spec fn cqe_binary(l:CooperQf,r:CooperQf,and:bool) -> CooperQf {
+    if and {CooperQf::Conj(Box::new(l),Box::new(r))}
+    else {CooperQf::Disj(Box::new(l),Box::new(r))}
+}
+
+enum CqeMapFrame<'a> {
+    Neg(&'a CooperQf),
+    Left(bool,&'a CooperQf,&'a CooperQf),
+    Right(bool,&'a CooperQf,&'a CooperQf,CooperQf),
+}
+
+spec fn cqe_map_stack(stack:Seq<CqeMapFrame>,p:CooperQf,root:CooperQf,s:CqePoint) -> bool
+    decreases stack.len(),
+{
+    if stack.len()==0 {p==root} else {
+        match stack.last() {
+            CqeMapFrame::Neg(f)=>p==*f && cqe_map_stack(stack.drop_last(),CooperQf::Neg(Box::new(*f)),root,s),
+            CqeMapFrame::Left(a,l,r)=>p==*l && cqe_map_stack(stack.drop_last(),cqe_binary(*l,*r,a),root,s),
+            CqeMapFrame::Right(a,l,r,v)=>p==*r && cqe_subst_ok(*l,v,s) && cqe_map_stack(stack.drop_last(),cqe_binary(*l,*r,a),root,s),
+        }
+    }
+}
+
+spec fn cqe_map_cost(stack:Seq<CqeMapFrame>) -> nat
+    decreases stack.len(),
+{
+    if stack.len()==0 {0} else {cqe_map_cost(stack.drop_last())+match stack.last() {
+        CqeMapFrame::Left(_,_,r)=>2+cqe_size(*r),_=>1nat,
+    }}
+}
+
+proof fn lemma_cqe_map_push(stack:Seq<CqeMapFrame>,f:CqeMapFrame,p:CooperQf,root:CooperQf,s:CqePoint)
+    ensures
+        cqe_map_stack(stack.push(f),p,root,s)==match f {
+            CqeMapFrame::Neg(x)=>p==*x && cqe_map_stack(stack,CooperQf::Neg(Box::new(*x)),root,s),
+            CqeMapFrame::Left(a,l,r)=>p==*l && cqe_map_stack(stack,cqe_binary(*l,*r,a),root,s),
+            CqeMapFrame::Right(a,l,r,v)=>p==*r && cqe_subst_ok(*l,v,s) && cqe_map_stack(stack,cqe_binary(*l,*r,a),root,s),
+        },
+        cqe_map_cost(stack.push(f))==cqe_map_cost(stack)+match f {
+            CqeMapFrame::Left(_,_,r)=>2+cqe_size(*r),_=>1nat,
+        },
+{
+    assert(stack.push(f).drop_last() =~= stack);
+}
+
+#[verifier::spinoff_prover]
+fn cqe_map(root:&CooperQf,t:&CqePoint) -> (out:CooperQf)
+    requires t.denominator.view_int()>0,
+    ensures cqe_subst_ok(*root,out,*t),
+
+{
+    let ghost s=*t;
+    let mut stack:Vec<CqeMapFrame> = Vec::new();
+    let mut next=Some(root);
+    let mut v=cqe_false();
+    let ghost mut p=*root;
+    loop
+        invariant
+            s==*t,s.denominator.view_int()>0,cqe_map_stack(stack@,p,*root,s),
+            match next {Some(x)=>p==*x,None=>cqe_subst_ok(p,v,s)},
+        decreases cqe_map_cost(stack@)+match next {Some(x)=>cqe_size(*x),None=>0nat},
+    {
+        if let Some(node)=next {
+            next=None;
+            match node {
+                CooperQf::Atom(a)=>v=cqe_subst_atom(a,t),
+                CooperQf::Divides{modulus,expr}=>v=cqe_subst_divides(modulus,expr,t),
+                CooperQf::Neg(x)=>{
+                    let f=CqeMapFrame::Neg(x);
+                    proof {lemma_cqe_map_push(stack@,f,**x,*root,s);p=**x;}
+                    stack.push(f);
+                    next=Some(&**x);
+                },
+                CooperQf::Conj(l,r)|CooperQf::Disj(l,r)=>{
+                    let f=CqeMapFrame::Left(matches!(node,CooperQf::Conj(..)),l,r);
+                    proof {lemma_cqe_map_push(stack@,f,**l,*root,s);p=**l;}
+                    stack.push(f);
+                    next=Some(&**l);
+                },
+            }
+        } else {
+            if stack.len()==0 {return v;}
+            let ghost prior=stack@;
+            let f=stack.pop().unwrap();
+            proof {assert(prior =~= stack@.push(f));lemma_cqe_map_push(stack@,f,p,*root,s);}
+            match f {
+                CqeMapFrame::Neg(_x)=>{
+                    proof {p=CooperQf::Neg(Box::new(*_x));}
+                    v=lia_qf_negate(v);
+                },
+                CqeMapFrame::Left(a,l,r)=>{
+                    let g=CqeMapFrame::Right(a,l,r,v);
+                    proof {lemma_cqe_map_push(stack@,g,*r,*root,s);p=*r;}
+                    stack.push(g);
+                    next=Some(r);
+                    v=cqe_false();
+                },
+                CqeMapFrame::Right(a,_l,_r,w)=>{
+                    proof {p=cqe_binary(*_l,*_r,a);}
+                    v=lia_qf_pair(w,v,a);
+                },
+            }
+        }
+    }
+}
+
+spec fn cqe_choice(f:CooperQf,t:CqePoint,e:Seq<int>) -> bool {
+    exists|x:int| #[trigger] cqe_realizes(t,e,x) && lia_qf_eval(f,seq![x]+e)
+}
+
+fn cqe_apply(f:&CooperQf,t:CqePoint) -> (out:CooperQf)
+    requires t.denominator.view_int()>0,
+    ensures forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)==cqe_choice(*f,t,e),
+{
+    let q=cqe_map(f,&t);
+    let out=if t.denominator.eq_int(&ExactInt::one()) {q} else {
+        let guard=CooperQf::Divides{modulus:t.denominator,expr:t.numerator};
+        CooperQf::Conj(Box::new(guard),Box::new(q))
+    };
+    assert forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)==cqe_choice(*f,t,e) by {
+        reveal_with_fuel(lia_qf_eval,2);
+        let m=t.denominator.view_int();
+        let n=presburger_eval_affine(t.numerator,e);
+        lemma_shape_divides(m,n);
+        if lia_qf_eval(out,e) {
+            if m==1 {assert(m*n==n);}
+            assert(shape_divides(m,n));
+            let x=choose|x:int| #[trigger] (m*x)==n;
+            assert(cqe_realizes(t,e,x));
+            assert(lia_qf_eval(*f,seq![x]+e));
+        }
+        if cqe_choice(*f,t,e) {
+            let x=choose|x:int| #[trigger] cqe_realizes(t,e,x) && lia_qf_eval(*f,seq![x]+e);
+            assert(m*x==n);
+            assert(shape_divides(m,n));
+        }
+    }
+    out
+}
+
+spec fn cqe_diff(pair:CqeBound,e:Seq<int>,x:int) -> int {
+    cqe_affine(pair.0,e,x)-cqe_affine(pair.1,e,x)
+}
+
+spec fn cqe_factor(pair:CqeBound) -> int {
+    cqe_slope(pair.0)-cqe_slope(pair.1)
+}
+
+fn cqe_bound_point(pair:(&ConstIntAffineExpr,&ConstIntAffineExpr),coef:&ExactInt,delta:&ExactInt) -> (point:CqePoint)
+    requires coef.view_int()==cqe_factor((*pair.0,*pair.1)),coef.view_int()!=0,
+    ensures point.denominator.view_int()==cqe_abs(coef.view_int()),
+        forall|e:Seq<int>,x:int| #[trigger] cqe_realizes(point,e,x)==(cqe_diff((*pair.0,*pair.1),e,x)==delta.view_int()),
+{
+    let l=cqe_copy_expr(pair.0,true);
+    let r=cqe_copy_expr(pair.1,true);
+    let rest=ConstIntAffineExpr::Sub(Box::new(l),Box::new(r));
+    let offset=ConstIntAffineExpr::Const(delta.clone_int());
+    let numerator=if coef.is_negative() {
+        ConstIntAffineExpr::Sub(Box::new(rest),Box::new(offset))
+    } else {
+        ConstIntAffineExpr::Sub(Box::new(offset),Box::new(rest))
+    };
+    let t=CqePoint{numerator,denominator:coef.abs_int()};
+    assert forall|e:Seq<int>,x:int| #[trigger] cqe_realizes(t,e,x)==(cqe_diff((*pair.0,*pair.1),e,x)==delta.view_int()) by {
+        lemma_cqe_copy(*pair.0,e);lemma_cqe_copy(*pair.1,e);
+        lemma_cqe_shift(*pair.0,e,0,x);lemma_cqe_shift(*pair.1,e,0,x);
+        let a=cqe_slope(*pair.0);
+        let b=cqe_slope(*pair.1);
+        assert((a-b)*x==a*x-b*x && (b-a)*x==b*x-a*x) by (nonlinear_arith);
+        reveal_with_fuel(presburger_eval_affine,3);
+    }
+    t
+}
+
+fn cqe_fixed_point(z:&ExactInt) -> (t:CqePoint)
+    ensures t.denominator.view_int()==1,forall|e:Seq<int>,x:int| #[trigger] cqe_realizes(t,e,x)==(x==z.view_int()),
+{
+    CqePoint{numerator:ConstIntAffineExpr::Const(z.clone_int()),denominator:ExactInt::one()}
+}
+
+struct CqeScan {
+    band:usize,
+    offset:ExactInt,
+}
+
+spec fn cqe_valid(b:Seq<CqeBound>,p:int) -> bool {
+    p>0 && forall|k:int| 0<=k<b.len() ==> cqe_factor(#[trigger] b[k])!=0
+}
+
+spec fn cqe_min(b:Seq<CqeBound>,p:int,k:int) -> int {
+    if k==b.len() {1-p} else {-cqe_abs(cqe_factor(b[k]))*p}
+}
+
+spec fn cqe_max(b:Seq<CqeBound>,p:int,k:int) -> int {
+    if k==b.len() {0} else {cqe_abs(cqe_factor(b[k]))*p}
+}
+
+spec fn cqe_offset(b:Seq<CqeBound>,k:int,e:Seq<int>,x:int) -> int {
+    if k==b.len() {-x} else {cqe_diff(b[k],e,x)}
+}
+
+spec fn cqe_left(b:Seq<CqeBound>,p:int,s:CqeScan,e:Seq<int>,x:int) -> bool {
+    exists|k:int| 0<=k<=s.band && cqe_min(b,p,k)<= #[trigger] cqe_offset(b,k,e,x)
+        <= (if k==s.band {s.offset.view_int()} else {cqe_max(b,p,k)})
+}
+
+spec fn cqe_remaining(f:CooperQf,b:Seq<CqeBound>,p:int,s:CqeScan,e:Seq<int>) -> bool {
+    exists|x:int| #[trigger] cqe_left(b,p,s,e,x) && lia_qf_eval(f,seq![x]+e)
+}
+
+spec fn cqe_exists(f:CooperQf,e:Seq<int>) -> bool {
+    exists|x:int| #![trigger seq![x]] lia_qf_eval(f,seq![x]+e)
+}
+
+proof fn lemma_cqe_begin(f:CooperQf,b:Seq<CqeBound>,p:int,s:CqeScan,e:Seq<int>)
+    requires cqe_valid(b,p),cqe_included(f,b,p),s.band==b.len(),s.offset.view_int()==0,
+    ensures cqe_remaining(f,b,p,s,e)==cqe_exists(f,e),
+{
+    if cqe_exists(f,e) {
+        let x=choose|x:int| #![trigger seq![x]] lia_qf_eval(f,seq![x]+e);
+        let z=lemma_cqe_representative(f,b,e,x,p);
+        if 0<=z<p {
+            assert(cqe_offset(b,b.len() as int,e,z)== -z);
+        } else {
+            let k=choose|k:int| 0<=k<b.len() && cqe_hit((#[trigger] b[k]).0,b[k].1,e,z,p);
+            let d=cqe_offset(b,k,e,z);
+            let a=cqe_abs(cqe_factor(b[k]));
+            assert(cqe_abs(d)<=a*p);
+            assert((-a)*p== -(a*p)) by (nonlinear_arith);
+            assert(cqe_min(b,p,k)<=d<=cqe_max(b,p,k));
+        }
+        assert(cqe_left(b,p,s,e,z));
+    }
+    if cqe_remaining(f,b,p,s,e) {
+        let x=choose|x:int| #[trigger] cqe_left(b,p,s,e,x) && lia_qf_eval(f,seq![x]+e);
+        assert(lia_qf_eval(f,seq![x]+e));
+    }
+}
+
+proof fn lemma_cqe_progress(b:Seq<CqeBound>,p:int,s:CqeScan,next:CqeScan,e:Seq<int>,x:int)
+    requires s.band<=b.len(),next.band==s.band,next.offset.view_int()==s.offset.view_int()-1,
+        s.offset.view_int()>=cqe_min(b,p,s.band as int),
+    ensures cqe_left(b,p,s,e,x)==(cqe_left(b,p,next,e,x) || cqe_offset(b,s.band as int,e,x)==s.offset.view_int()),
+{
+    if cqe_left(b,p,s,e,x) {
+        let k=choose|k:int| 0<=k<=s.band && cqe_min(b,p,k)<= #[trigger] cqe_offset(b,k,e,x)
+            <= (if k==s.band {s.offset.view_int()} else {cqe_max(b,p,k)});
+        if k==s.band {assert(cqe_offset(b,k,e,x)==cqe_offset(b,s.band as int,e,x));}
+    }
+    if cqe_left(b,p,next,e,x) {
+        let k=choose|k:int| 0<=k<=next.band && cqe_min(b,p,k)<= #[trigger] cqe_offset(b,k,e,x)
+            <= (if k==next.band {next.offset.view_int()} else {cqe_max(b,p,k)});
+        assert(cqe_offset(b,k,e,x)<=(if k==s.band {s.offset.view_int()} else {cqe_max(b,p,k)}));
+    }
+}
+
+proof fn lemma_cqe_skip(b:Seq<CqeBound>,p:int,s:CqeScan,next:CqeScan,e:Seq<int>,x:int)
+    requires 0<s.band<=b.len(),next.band+1==s.band,next.offset.view_int()==cqe_max(b,p,next.band as int),
+        s.offset.view_int()<cqe_min(b,p,s.band as int),
+    ensures cqe_left(b,p,s,e,x)==cqe_left(b,p,next,e,x),
+{
+    if cqe_left(b,p,s,e,x) {
+        let k=choose|k:int| 0<=k<=s.band && cqe_min(b,p,k)<= #[trigger] cqe_offset(b,k,e,x)
+            <= (if k==s.band {s.offset.view_int()} else {cqe_max(b,p,k)});
+        assert(k<=next.band);
+    }
+    if cqe_left(b,p,next,e,x) {
+        let k=choose|k:int| 0<=k<=next.band && cqe_min(b,p,k)<= #[trigger] cqe_offset(b,k,e,x)
+            <= (if k==next.band {next.offset.view_int()} else {cqe_max(b,p,k)});
+        assert(k<s.band);
+    }
+}
+
+spec fn cqe_scan_mass(b:Seq<CqeBound>,p:int,s:CqeScan) -> nat {
+    (s.offset.view_int()-cqe_min(b,p,s.band as int)+1) as nat
+}
+
+proof fn lemma_cqe_step(f:CooperQf,b:Seq<CqeBound>,p:int,s:CqeScan,next:CqeScan,t:CqePoint,q:CooperQf,e:Seq<int>)
+    requires s.band<=b.len(),next.band==s.band,next.offset.view_int()==s.offset.view_int()-1,
+        s.offset.view_int()>=cqe_min(b,p,s.band as int),
+        forall|x:int| #[trigger] cqe_realizes(t,e,x)==(cqe_offset(b,s.band as int,e,x)==s.offset.view_int()),
+        lia_qf_eval(q,e)==cqe_choice(f,t,e),
+    ensures cqe_remaining(f,b,p,s,e)==(lia_qf_eval(q,e)||cqe_remaining(f,b,p,next,e)),
+{
+    if cqe_remaining(f,b,p,s,e) {
+        let x=choose|x:int| #[trigger] cqe_left(b,p,s,e,x) && lia_qf_eval(f,seq![x]+e);
+        lemma_cqe_progress(b,p,s,next,e,x);
+        if !cqe_left(b,p,next,e,x) {assert(cqe_realizes(t,e,x));}
+    }
+    if lia_qf_eval(q,e) {
+        let x=choose|x:int| #[trigger] cqe_realizes(t,e,x) && lia_qf_eval(f,seq![x]+e);
+        lemma_cqe_progress(b,p,s,next,e,x);
+    }
+    if cqe_remaining(f,b,p,next,e) {
+        let x=choose|x:int| #[trigger] cqe_left(b,p,next,e,x) && lia_qf_eval(f,seq![x]+e);
+        lemma_cqe_progress(b,p,s,next,e,x);
+    }
+}
+
+proof fn lemma_cqe_end(f:CooperQf,b:Seq<CqeBound>,p:int,s:CqeScan,e:Seq<int>)
+    requires s.band==0,s.offset.view_int()<cqe_min(b,p,0),
+    ensures !cqe_remaining(f,b,p,s,e),
+{
+    if cqe_remaining(f,b,p,s,e) {
+        let x=choose|x:int| #[trigger] cqe_left(b,p,s,e,x) && lia_qf_eval(f,seq![x]+e);
+        let k=choose|k:int| 0<=k<=s.band && cqe_min(b,p,k)<= #[trigger] cqe_offset(b,k,e,x)
+            <= (if k==s.band {s.offset.view_int()} else {cqe_max(b,p,k)});
+        assert(k==0);
+    }
+}
+
+proof fn lemma_cqe_switch(f:CooperQf,b:Seq<CqeBound>,p:int,s:CqeScan,next:CqeScan,e:Seq<int>)
+    requires 0<s.band<=b.len(),next.band+1==s.band,next.offset.view_int()==cqe_max(b,p,next.band as int),
+        s.offset.view_int()<cqe_min(b,p,s.band as int),
+    ensures cqe_remaining(f,b,p,s,e)==cqe_remaining(f,b,p,next,e),
+{
+    if cqe_remaining(f,b,p,s,e) {
+        let x=choose|x:int| #[trigger] cqe_left(b,p,s,e,x) && lia_qf_eval(f,seq![x]+e);
+        lemma_cqe_skip(b,p,s,next,e,x);
+    }
+    if cqe_remaining(f,b,p,next,e) {
+        let x=choose|x:int| #[trigger] cqe_left(b,p,next,e,x) && lia_qf_eval(f,seq![x]+e);
+        lemma_cqe_skip(b,p,s,next,e,x);
+    }
+}
+
+fn cqe_limit(pair:&CqeBound,p:&ExactInt) -> (out:(ExactInt,ExactInt))
+    ensures out.0.view_int()==cqe_factor(*pair),out.1.view_int()==cqe_abs(cqe_factor(*pair))*p.view_int(),
+{
+    let m=cqe_coefficient(&pair.0).sub(&cqe_coefficient(&pair.1));
+    let limit=m.abs_int().mul(p);
+    (m,limit)
+}
+
+#[verifier::spinoff_prover]
+fn cqe_next(f:&CooperQf,b:&[CqeBound],p:&ExactInt,s:CqeScan) -> (out:Option<(CqeScan,CooperQf)>)
+    requires s.band<=b.len(),cqe_valid(b@,p.view_int()),
+    ensures match out {
+        None=>forall|e:Seq<int>| !(#[trigger] cqe_remaining(*f,b@,p.view_int(),s,e)),
+        Some((next,q))=>{
+            &&& next.band<=s.band
+            &&& next.band==s.band ==> cqe_scan_mass(b@,p.view_int(),next)<cqe_scan_mass(b@,p.view_int(),s)
+            &&& forall|e:Seq<int>| #[trigger] cqe_remaining(*f,b@,p.view_int(),s,e)==
+                (lia_qf_eval(q,e)||cqe_remaining(*f,b@,p.view_int(),next,e))
+        }
+    },
+{
+    let (a,low)=if s.band==b.len() {(ExactInt::zero(),ExactInt::one().sub(p))} else {
+        let (coef,m)=cqe_limit(&b[s.band],p);
+        proof {
+            let k=cqe_abs(cqe_factor(b@[s.band as int]));
+            let h=p.view_int();
+            assert((-k)*h== -(k*h)) by (nonlinear_arith);
+        }
+        (coef,m.neg())
+    };
+    assert(low.view_int()==cqe_min(b@,p.view_int(),s.band as int));
+    if s.offset.lt_int(&low) {
+        if s.band==0 {
+            assert forall|e:Seq<int>| !(#[trigger] cqe_remaining(*f,b@,p.view_int(),s,e)) by {
+                lemma_cqe_end(*f,b@,p.view_int(),s,e);
+            }
+            return None;
+        }
+        let k=s.band-1;
+        let (_,m)=cqe_limit(&b[k],p);
+        let next=CqeScan{band:k,offset:m};
+        assert forall|e:Seq<int>| #[trigger] cqe_remaining(*f,b@,p.view_int(),s,e)==
+                cqe_remaining(*f,b@,p.view_int(),next,e) by {
+            lemma_cqe_switch(*f,b@,p.view_int(),s,next,e);
+        }
+        return Some((next,cqe_false()));
+    }
+    let next=CqeScan{band:s.band,offset:s.offset.sub(&ExactInt::one())};
+    let t=if s.band==b.len() {cqe_fixed_point(&s.offset.neg())}
+        else {cqe_bound_point((&b[s.band].0,&b[s.band].1),&a,&s.offset)};
+    let ghost point=t;
+    let q=cqe_apply(f,t);
+    assert forall|e:Seq<int>| #[trigger] cqe_remaining(*f,b@,p.view_int(),s,e)==
+            (lia_qf_eval(q,e)||cqe_remaining(*f,b@,p.view_int(),next,e)) by {
+        assert forall|x:int| #[trigger] cqe_realizes(point,e,x)==(cqe_offset(b@,s.band as int,e,x)==s.offset.view_int()) by {}
+        lemma_cqe_step(*f,b@,p.view_int(),s,next,point,q,e);
+    }
+    Some((next,q))
+}
+
+// An equality required by the conjunction fixes the eliminated variable.
+// A non-integral quotient rejects that branch without enumerating residues.
+spec fn cqe_required(f:CooperQf,q:CooperQf) -> bool {
+    forall|e:Seq<int>| #[trigger] lia_qf_eval(f,e) ==> lia_qf_eval(q,e)
+}
+
+spec fn cqe_forced(root:CooperQf,w:Seq<&CooperQf>) -> bool
+    decreases w.len(),
+{
+    w.len()==0 || cqe_required(root,*w.last()) && cqe_forced(root,w.drop_last())
+}
+
+proof fn lemma_cqe_force(root:CooperQf,w:Seq<&CooperQf>,q:&CooperQf)
+    ensures cqe_forced(root,w.push(q))==(cqe_required(root,*q)&&cqe_forced(root,w)),
+{
+    assert(w.push(q).drop_last() =~= w);
+}
+
+#[verifier::spinoff_prover]
+fn cqe_pivot(f:&CooperQf) -> (out:Option<CooperQf>)
+    ensures out.is_some() ==> forall|e:Seq<int>| #[trigger] lia_qf_eval(out.unwrap(),e)==cqe_exists(*f,e),
+{
+    let mut work=Vec::new();
+    proof { lemma_cqe_pending(work@,f);lemma_cqe_force(*f,work@,f); }
+    work.push(f);
+    while work.len()>0
+        invariant cqe_forced(*f,work@),
+        decreases cqe_pending(work@),
+    {
+        let ghost prior=work@;
+        let a=work.pop().unwrap();
+        proof {assert(prior =~= work@.push(a));lemma_cqe_pending(work@,a);lemma_cqe_force(*f,work@,a);}
+        match a {
+            CooperQf::Conj(p,q)=>{
+                assert forall|e:Seq<int>| #[trigger] lia_qf_eval(*f,e) implies (lia_qf_eval(**p,e)&&lia_qf_eval(**q,e)) by {
+                    assert(lia_qf_eval(*a,e));
+                }
+                proof {lemma_cqe_pending(work@,&**q);lemma_cqe_force(*f,work@,&**q);}
+                work.push(&**q);
+                proof {lemma_cqe_pending(work@,&**p);lemma_cqe_force(*f,work@,&**p);}
+                work.push(&**p);
+            },
+            CooperQf::Atom(ConstIntAtom::Cmp{op:CmpOp::Eq,lhs,rhs})=>{
+                let coef=cqe_coefficient(lhs).sub(&cqe_coefficient(rhs));
+                if !coef.is_zero() {
+                    let t=cqe_bound_point((lhs,rhs),&coef,&ExactInt::zero());
+                    let ghost point=t;
+                    let formula=cqe_apply(f,t);
+                    assert forall|e:Seq<int>| #[trigger] lia_qf_eval(formula,e)==cqe_exists(*f,e) by {
+                        if cqe_exists(*f,e) {
+                            let x=choose|x:int| #![trigger seq![x]] lia_qf_eval(*f,seq![x]+e);
+                            assert(lia_qf_eval(*a,seq![x]+e));
+                            assert(cqe_diff((*lhs,*rhs),e,x)==0);
+                            assert(cqe_realizes(point,e,x));
+                        }
+                        if lia_qf_eval(formula,e) {
+                            let x=choose|x:int| #[trigger] cqe_realizes(point,e,x) && lia_qf_eval(*f,seq![x]+e);
+                            assert(lia_qf_eval(*f,seq![x]+e));
+                        }
+                    }
+                    return Some(formula);
+                }
+            },
+            _=>{},
+        }
+    }
+    None
+}
+
+// Single comparisons and congruences admit closed forms. In particular,
+// projecting a congruence need not visit a machine-sized period.
+proof fn lemma_cqe_fast_comparison(op:CmpOp,l:ConstIntAffineExpr,r:ConstIntAffineExpr,e:Seq<int>)
+    requires op!=CmpOp::Eq,cqe_slope(l)!=cqe_slope(r),
+    ensures cqe_exists(CooperQf::Atom(ConstIntAtom::Cmp{op,lhs:l,rhs:r}),e),
+{
+    let f=CooperQf::Atom(ConstIntAtom::Cmp{op,lhs:l,rhs:r});
+    let a=cqe_slope(l);
+    let b=cqe_slope(r);
+    let c=cqe_affine(l,e,0);
+    let d=cqe_affine(r,e,0);
+    let pos=op==CmpOp::Gt || op==CmpOp::Ge;
+    let k=cqe_abs(c-d)+1;
+    let x=if (a>b)==pos {k} else {-k};
+    assert(if pos {a*x+c>b*x+d} else {a*x+c<b*x+d}) by (nonlinear_arith)
+        requires a!=b,k==cqe_abs(c-d)+1,x==if (a>b)==pos {k} else {-k};
+    lemma_cqe_shift(l,e,0,x);
+    lemma_cqe_shift(r,e,0,x);
+    match op {CmpOp::Eq=>{},CmpOp::Ne=>{},CmpOp::Lt=>{},CmpOp::Le=>{},CmpOp::Gt=>{},CmpOp::Ge=>{}}
+    assert(lia_qf_eval(f,seq![x]+e));
+}
+
+proof fn lemma_cqe_fast_gcd(a:int,b:int,m:int,g:int,u:int,v:int)
+    requires m>0,g>0,shape_divides(g,a),shape_divides(g,m),u*a+v*m==g,
+    ensures b%g==0 ==> (a*(u*(b/g))-b)%m==0,
+{
+    if b%g==0 {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(b,g);
+        let k=b/g;
+        assert(m*(-v*k)==a*(u*k)-b) by (nonlinear_arith)
+            requires u*a+v*m==g,g*k==b;
+        lemma_shape_divides(m,a*(u*k)-b);
+    }
+}
+
+spec fn cqe_fast_mod(f:CooperQf,p:ConstIntAffineExpr,m:int,r:int) -> bool {
+    forall|e:Seq<int>| #[trigger] lia_qf_eval(f,e)==(m>0 && presburger_eval_affine(p,e)%m==r%m)
+}
+
+fn cqe_fast_congr(p:&ConstIntAffineExpr,m:&ExactInt,r:&ExactInt,Ghost(f):Ghost<CooperQf>) -> (out:CooperQf)
+    requires cqe_fast_mod(f,*p,m.view_int(),r.view_int()),
+    ensures forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)==cqe_exists(f,e),
+{
+    if !m.is_positive() {
+        assert forall|e:Seq<int>| !(#[trigger] cqe_exists(f,e)) by {
+            if cqe_exists(f,e) {
+                let x=choose|x:int| #![trigger seq![x]] lia_qf_eval(f,seq![x]+e);
+                assert(!lia_qf_eval(f,seq![x]+e));
+            }
+        }
+        return cqe_false();
+    }
+    let a=cqe_coefficient(p);
+    let (g,_u,_v)=lia_eval_extended_gcd(&a,m);
+    let offset=cqe_copy_expr(p,true);
+    let rhs=ConstIntAffineExpr::Sub(Box::new(ConstIntAffineExpr::Const(r.clone_int())),Box::new(offset));
+    let out=CooperQf::Divides{modulus:g,expr:rhs};
+    assert forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)==cqe_exists(f,e) by {
+        lemma_cqe_copy(*p,e);
+        let b=r.view_int()-cqe_affine(*p,e,0);
+        let d=m.view_int();
+        let k=g.view_int();
+        let c=a.view_int();
+        lemma_shape_divides(k,b);
+        reveal_with_fuel(presburger_eval_affine,2);
+        assert(lia_qf_eval(out,e)==(b%k==0));
+        if b%k==0 {
+            let x=_u.view_int()*(b/k);
+            lemma_cqe_fast_gcd(c,b,d,k,_u.view_int(),_v.view_int());
+            lemma_cqe_shift(*p,e,0,x);
+            lemma_cqe_mod_scale(cqe_affine(*p,e,x),r.view_int(),d,1);
+            assert(cqe_affine(*p,e,x)-r.view_int()==c*x-b);
+            assert(lia_qf_eval(f,seq![x]+e));
+        } else if cqe_exists(f,e) {
+            let x=choose|x:int| #![trigger seq![x]] lia_qf_eval(f,seq![x]+e);
+            lemma_cqe_shift(*p,e,0,x);
+            lemma_cqe_mod_scale(cqe_affine(*p,e,x),r.view_int(),d,1);
+            assert(cqe_affine(*p,e,x)-r.view_int()==c*x-b);
+            lemma_lia_congr_impossible(c,b,d,k,x);
+        }
+    }
+    out
+}
+
+fn cqe_fast(f:&CooperQf) -> (out:Option<CooperQf>)
+    ensures out.is_some() ==> forall|e:Seq<int>| #[trigger] lia_qf_eval(out.unwrap(),e)==cqe_exists(*f,e),
+{
+    match f {
+        CooperQf::Atom(ConstIntAtom::Cmp{op,lhs,rhs})=>{
+            if !matches!(op,CmpOp::Eq) && !cqe_coefficient(lhs).eq_int(&cqe_coefficient(rhs)) {
+                assert forall|e:Seq<int>| #[trigger] cqe_exists(*f,e) by {
+                    lemma_cqe_fast_comparison(*op,*lhs,*rhs,e);
+                }
+                return Some(lia_qf_bool(true));
+            }
+        },
+        CooperQf::Atom(ConstIntAtom::Congr{expr,modulus,rem})=>
+            return Some(cqe_fast_congr(expr,&ExactInt::from_usize(*modulus),rem,Ghost(*f))),
+        CooperQf::Divides{expr,modulus}=>{
+            assert forall|e:Seq<int>| #[trigger] lia_qf_eval(*f,e)==(modulus.view_int()>0 &&
+                presburger_eval_affine(*expr,e)%modulus.view_int()==0int%modulus.view_int()) by {
+                if modulus.view_int()>0 {lemma_shape_divides(modulus.view_int(),0);assert(modulus.view_int()*0==0);}
+            }
+            return Some(cqe_fast_congr(expr,modulus,&ExactInt::zero(),Ghost(*f)));
+        },
+        _=>{},
+    }
+    cqe_pivot(f)
+}
+
+fn cqe_materialize_branch(f:&CooperQf) -> (out:CooperQf)
+    ensures forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)==cqe_exists(*f,e),
+{
+    if let Some(q)=cqe_fast(f) {return q;}
+    let (b,p)=cqe_collect(f);
+    let mut s=CqeScan{band:b.len(),offset:ExactInt::zero()};
+    let mut acc=cqe_false();
+    assert forall|e:Seq<int>| #[trigger] cqe_remaining(*f,b@,p.view_int(),s,e)==cqe_exists(*f,e) by {
+        lemma_cqe_begin(*f,b@,p.view_int(),s,e);
+    }
+    loop
+        invariant
+            s.band<=b.len(),cqe_valid(b@,p.view_int()),
+            forall|e:Seq<int>| #[trigger] cqe_remaining(*f,b@,p.view_int(),s,e)
+                || lia_qf_eval(acc,e) <==> cqe_exists(*f,e),
+        decreases s.band,cqe_scan_mass(b@,p.view_int(),s),
+    {
+        let ghost prior=s;
+        let ghost old=acc;
+        match cqe_next(f,&b,&p,s) {
+            None=>{
+                assert forall|e:Seq<int>| #[trigger] lia_qf_eval(acc,e)==cqe_exists(*f,e) by {
+                    assert(!cqe_remaining(*f,b@,p.view_int(),prior,e));
+                }
+                return acc;
+            },
+            Some((next,q))=>{
+                s=next;
+                acc=lia_qf_pair(acc,q,false);
+                assert forall|e:Seq<int>| #[trigger] cqe_remaining(*f,b@,p.view_int(),s,e)
+                    || lia_qf_eval(acc,e) <==> cqe_exists(*f,e) by {
+                    assert(cqe_remaining(*f,b@,p.view_int(),prior,e)==
+                        (lia_qf_eval(q,e)||cqe_remaining(*f,b@,p.view_int(),s,e)));
+                }
+            },
+        }
+    }
+}
+
+// Quantification distributes over disjunction. Keeping each disjunct's
+// period and comparison boundaries local prevents an unrelated cut from
+// forcing a copy of every branch in an expanded window or active domain.
+spec fn cqe_any(w:Seq<&CooperQf>,e:Seq<int>) -> bool
+    decreases w.len(),
+{
+    w.len()!=0 && (cqe_exists(*w.last(),e)||cqe_any(w.drop_last(),e))
+}
+
+proof fn lemma_cqe_any_push(w:Seq<&CooperQf>,q:&CooperQf)
+    ensures cqe_pending(w.push(q))==cqe_pending(w)+cqe_size(*q),
+        forall|e:Seq<int>| #[trigger] cqe_any(w.push(q),e)==(cqe_exists(*q,e)||cqe_any(w,e)),
+{
+    assert(w.push(q).drop_last() =~= w);
+}
+
+proof fn lemma_cqe_distribute(p:CooperQf,q:CooperQf,e:Seq<int>)
+    ensures cqe_exists(CooperQf::Disj(Box::new(p),Box::new(q)),e)==(cqe_exists(p,e)||cqe_exists(q,e)),
+{
+    let f=CooperQf::Disj(Box::new(p),Box::new(q));
+    if cqe_exists(f,e) {
+        let x=choose|x:int| #![trigger seq![x]] lia_qf_eval(f,seq![x]+e);
+        assert(lia_qf_eval(p,seq![x]+e)||lia_qf_eval(q,seq![x]+e));
+    }
+    if cqe_exists(p,e) {
+        let x=choose|x:int| #![trigger seq![x]] lia_qf_eval(p,seq![x]+e);
+        assert(lia_qf_eval(f,seq![x]+e));
+    }
+    if cqe_exists(q,e) {
+        let x=choose|x:int| #![trigger seq![x]] lia_qf_eval(q,seq![x]+e);
+        assert(lia_qf_eval(f,seq![x]+e));
+    }
+}
+
+#[verifier::spinoff_prover]
+fn cqe_materialize(f:&CooperQf) -> (out:CooperQf)
+    ensures forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)==cqe_exists(*f,e),
+{
+    let mut work=Vec::new();
+    proof {lemma_cqe_any_push(work@,f);}
+    work.push(f);
+    let mut acc=lia_qf_bool(false);
+    while work.len()>0
+        invariant forall|e:Seq<int>| (#[trigger] cqe_any(work@,e)||lia_qf_eval(acc,e))==cqe_exists(*f,e),
+        decreases cqe_pending(work@),
+    {
+        let ghost prior=work@;
+        let ghost old=acc;
+        let q=work.pop().unwrap();
+        proof {assert(prior =~= work@.push(q));lemma_cqe_any_push(work@,q);}
+        match q {
+            CooperQf::Disj(l,r)=>{
+                proof {lemma_cqe_any_push(work@,&**r);}
+                work.push(&**r);
+                proof {lemma_cqe_any_push(work@,&**l);}
+                work.push(&**l);
+            },
+            _=>{
+                let part=cqe_materialize_branch(q);
+                acc=lia_qf_pair(acc,part,false);
+            },
+        }
+        assert forall|e:Seq<int>| (#[trigger] cqe_any(work@,e)||lia_qf_eval(acc,e))==cqe_exists(*f,e) by {
+            assert((cqe_any(prior,e)||lia_qf_eval(old,e))==cqe_exists(*f,e));
+            if let CooperQf::Disj(l,r)=q {lemma_cqe_distribute(**l,**r,e);}
+        }
+    }
+    assert forall|e:Seq<int>| #[trigger] lia_qf_eval(acc,e)==cqe_exists(*f,e) by {assert(!cqe_any(work@,e));}
+    acc
+}
+
+
+fn cooper_eliminate(f:CooperQf) -> (out:CooperQf)
+    ensures forall|e:Seq<int>| #[trigger] lia_qf_eval(out,e)==(exists|z:int| #![trigger seq![z]] lia_qf_eval(f,seq![z]+e)),
+{
+    cqe_materialize(&f)
+}
+
+spec fn cqe_many(f:CooperQf,e:Seq<int>,n:nat) -> bool
+    decreases n,
+{
+    if n==0 {lia_qf_eval(f,e)}
+    else {exists|y:int| #![trigger seq![y]] cqe_many(f,seq![y]+e,(n-1) as nat)}
+}
+
+spec fn cqe_tail(f:CooperQf,b:Seq<CqeBound>,p:int,s:CqeScan,e:Seq<int>,n:nat) -> bool
+    decreases n,
+{
+    if n==0 {cqe_remaining(f,b,p,s,e)}
+    else {exists|y:int| #![trigger seq![y]] cqe_tail(f,b,p,s,seq![y]+e,(n-1) as nat)}
+}
+
+proof fn lemma_cqe_begin_many(f:CooperQf,b:Seq<CqeBound>,p:int,s:CqeScan,e:Seq<int>,n:nat)
+    requires cqe_valid(b,p),cqe_included(f,b,p),s.band==b.len(),s.offset.view_int()==0,
+    ensures cqe_tail(f,b,p,s,e,n)==cqe_many(f,e,n+1),
+    decreases n,
+{
+    if n==0 {
+        lemma_cqe_begin(f,b,p,s,e);
+        reveal_with_fuel(cqe_many,2);
+    } else {
+        assert forall|y:int| #![trigger seq![y]]
+            cqe_tail(f,b,p,s,seq![y]+e,(n-1) as nat)==cqe_many(f,seq![y]+e,n) by {
+            lemma_cqe_begin_many(f,b,p,s,seq![y]+e,(n-1) as nat);
+        }
+    }
+}
+
+proof fn lemma_cqe_step_many(f:CooperQf,b:Seq<CqeBound>,p:int,s:CqeScan,next:CqeScan,q:CooperQf,e:Seq<int>,n:nat)
+    requires forall|u:Seq<int>| #[trigger] cqe_remaining(f,b,p,s,u)==
+        (lia_qf_eval(q,u)||cqe_remaining(f,b,p,next,u)),
+    ensures cqe_tail(f,b,p,s,e,n)==(cqe_many(q,e,n)||cqe_tail(f,b,p,next,e,n)),
+    decreases n,
+{
+    if n>0 {
+        assert forall|y:int| #![trigger seq![y]]
+            cqe_tail(f,b,p,s,seq![y]+e,(n-1) as nat)==
+            (cqe_many(q,seq![y]+e,(n-1) as nat)||cqe_tail(f,b,p,next,seq![y]+e,(n-1) as nat)) by {
+            lemma_cqe_step_many(f,b,p,s,next,q,seq![y]+e,(n-1) as nat);
+        }
+    }
+}
+
+proof fn lemma_cqe_end_many(f:CooperQf,b:Seq<CqeBound>,p:int,s:CqeScan,e:Seq<int>,n:nat)
+    requires forall|u:Seq<int>| !(#[trigger] cqe_remaining(f,b,p,s,u)),
+    ensures !cqe_tail(f,b,p,s,e,n),
+    decreases n,
+{
+    if n>0 {
+        assert forall|y:int| #![trigger seq![y]] !cqe_tail(f,b,p,s,seq![y]+e,(n-1) as nat) by {
+            lemma_cqe_end_many(f,b,p,s,seq![y]+e,(n-1) as nat);
+        }
+    }
+}
+
+proof fn lemma_cqe_reduce_many(f:CooperQf,q:CooperQf,e:Seq<int>,n:nat)
+    requires forall|u:Seq<int>| #[trigger] lia_qf_eval(q,u)==cqe_exists(f,u),
+    ensures cqe_many(f,e,n+1)==cqe_many(q,e,n),
+    decreases n,
+{
+    if n==0 {
+        reveal_with_fuel(cqe_many,2);
+    } else {
+        assert forall|y:int| #![trigger seq![y]]
+            cqe_many(f,seq![y]+e,n)==cqe_many(q,seq![y]+e,(n-1) as nat) by {
+            lemma_cqe_reduce_many(f,q,seq![y]+e,(n-1) as nat);
+        }
+    }
+}
+
+// Represent a bounded-length lexicographic order by a ghost tree.
+// Its children cover a smaller key at this position or a smaller suffix
+// with this key held fixed. Verus uses the child's structural height.
+#[allow(dead_code)] // Only used in the termination proof.
+type CqeRankKey = (nat,nat,nat,nat);
+
+spec fn cqe_key_lt(a:CqeRankKey,b:CqeRankKey) -> bool {
+    a.0<b.0 || a.0==b.0 && (a.1<b.1 || a.1==b.1 &&
+        (a.2<b.2 || a.2==b.2 && a.3<b.3))
+}
+
+#[allow(dead_code)] // Only used in the termination proof.
+enum CqeRankChoice {
+    Lower(CqeRankKey, Seq<CqeRankKey>),
+    Inside(Box<CqeRankChoice>),
+}
+#[allow(dead_code)] // Only used in the termination proof.
+enum CqeRank {
+   Stop,
+   Node(spec_fn(CqeRankChoice)->CqeRank),
+}
+spec fn cqe_rank_extend(lead:CqeRankKey, suffix:CqeRank, suffix_fn:spec_fn(Seq<CqeRankKey>)->CqeRank) -> CqeRank
+    decreases lead.0,lead.1,lead.2,lead.3,suffix,
+{
+    CqeRank::Node(|c:CqeRankChoice| match c {
+        CqeRankChoice::Lower(m,keys) => if cqe_key_lt(m,lead) {cqe_rank_extend(m,suffix_fn(keys),suffix_fn)} else {CqeRank::Stop},
+        CqeRankChoice::Inside(infix) => match suffix {
+            CqeRank::Node(go)=>cqe_rank_extend(lead,go(*infix),suffix_fn),
+            CqeRank::Stop=>CqeRank::Stop,
+        },
+    })
+}
+spec fn cqe_lex_rank(keys:Seq<CqeRankKey>,len:nat) -> CqeRank
+    decreases len,
+{
+    if len==0 {CqeRank::Stop} else {
+        let suffix=|tail:Seq<CqeRankKey>| cqe_lex_rank(tail,(len-1) as nat);
+        cqe_rank_extend(keys.first(),suffix(keys.skip(1)),suffix)
+    }
+}
+spec fn cqe_rank_child(d:CqeRank,c:CqeRankChoice)->CqeRank {
+    match d {
+        CqeRank::Node(go)=>go(c),
+        CqeRank::Stop=>CqeRank::Stop,
+    }
+}
+proof fn lemma_cqe_rank_choose(a:Seq<CqeRankKey>,b:Seq<CqeRankKey>,k:int) -> (c:CqeRankChoice)
+    requires a.len()==b.len(), 0<=k<a.len(), cqe_key_lt(a[k],b[k]),
+        forall|j:int| 0<=j<k ==> #[trigger] a[j]==b[j],
+    ensures cqe_rank_child(cqe_lex_rank(b,b.len()),c)==cqe_lex_rank(a,a.len()),
+    decreases a.len(),
+{
+    let l=a.len();
+    let f=|tail:Seq<CqeRankKey>| cqe_lex_rank(tail,(l-1) as nat);
+    if k==0 {
+        assert(cqe_rank_first_choice(a,b,f));
+        CqeRankChoice::Lower(a.first(),a.skip(1))
+    } else {
+        let c=lemma_cqe_rank_choose(a.skip(1),b.skip(1),k-1);
+        assert(a.first()==b.first());
+        assert(cqe_rank_child(f(b.skip(1)),c)==f(a.skip(1)));
+        assert(cqe_rank_child(cqe_rank_extend(b.first(),f(b.skip(1)),f),CqeRankChoice::Inside(Box::new(c)))==cqe_rank_extend(a.first(),f(a.skip(1)),f));
+        CqeRankChoice::Inside(Box::new(c))
+    }
+}
+spec fn cqe_rank_first_choice(a:Seq<CqeRankKey>,b:Seq<CqeRankKey>,f:spec_fn(Seq<CqeRankKey>)->CqeRank) -> bool {
+    cqe_rank_child(cqe_rank_extend(b.first(),f(b.skip(1)),f),CqeRankChoice::Lower(a.first(),a.skip(1)))==cqe_rank_extend(a.first(),f(a.skip(1)),f)
+}
+
+proof fn lemma_cqe_rank(a:Seq<CqeRankKey>,b:Seq<CqeRankKey>,k:int)
+    requires a.len()==b.len(), 0<=k<a.len(), cqe_key_lt(a[k],b[k]),
+        forall|j:int| 0<=j<k ==> #[trigger] a[j]==b[j],
+    ensures is_smaller_than_lexicographic((cqe_lex_rank(a,a.len()),),(cqe_lex_rank(b,b.len()),)),
+{
+    let c=lemma_cqe_rank_choose(a,b,k);
+    let r=cqe_lex_rank(b,b.len());
+    match r {
+        CqeRank::Node(go)=>{ assert(is_smaller_than_lexicographic((go(c),),(r,))); },
+        CqeRank::Stop=>{ assert(false); },
+    }
+}
+
+enum CqeSearchFormula<'a> {
+    Borrowed(&'a CooperQf),
+    Owned(CooperQf),
+}
+
+impl CqeSearchFormula<'_> {
+    spec fn model(self) -> CooperQf {
+        match self {
+            Self::Borrowed(f)=>*f,
+            Self::Owned(f)=>f,
+        }
+    }
+
+    fn as_formula(&self) -> (out:&CooperQf)
+        ensures *out==self.model(),
+    {
+        match self {
+            Self::Borrowed(f)=>f,
+            Self::Owned(f)=>f,
+        }
+    }
+}
+
+struct CqeSearchFrame<'a> {
+    formula: CqeSearchFormula<'a>,
+    depth: usize,
+    bounds: Vec<CqeBound>,
+    period: ExactInt,
+    scan: CqeScan,
+}
+
+impl CqeSearchFrame<'_> {
+    spec fn valid(self,n:usize) -> bool {
+        self.depth<n && self.scan.band<=self.bounds@.len()
+            && cqe_valid(self.bounds@,self.period.view_int())
+    }
+
+    spec fn remaining(self,e:Seq<int>) -> bool {
+        cqe_tail(self.formula.model(),self.bounds@,self.period.view_int(),self.scan,e,self.depth as nat)
+    }
+}
+
+spec fn cqe_search_stack(work:Seq<CqeSearchFrame>,e:Seq<int>) -> bool
+    decreases work.len(),
+{
+    work.len()>0 && (work.last().remaining(e) || cqe_search_stack(work.drop_last(),e))
+}
+
+proof fn lemma_cqe_search_push(work:Seq<CqeSearchFrame>,x:CqeSearchFrame,e:Seq<int>)
+    ensures cqe_search_stack(work.push(x),e)==(x.remaining(e)||cqe_search_stack(work,e)),
+{
+    assert(work.push(x).drop_last() =~= work);
+}
+
+spec fn cqe_search_pending(pending:Option<(CqeSearchFormula,usize)>,e:Seq<int>) -> bool {
+    match pending {
+        Some((f,d))=>cqe_many(f.model(),e,d as nat),
+        None=>false,
+    }
+}
+
+spec fn cqe_search_key(
+    work:Seq<CqeSearchFrame>,pending:Option<(CqeSearchFormula,usize)>,i:int,
+) -> CqeRankKey {
+    if 0<=i<work.len() {
+        let f=work[i];
+        ((f.depth+2) as nat,0,f.scan.band as nat,cqe_scan_mass(f.bounds@,f.period.view_int(),f.scan))
+    } else if i==work.len() && pending.is_some() {
+        ((pending.unwrap().1+1) as nat,1,0,0)
+    } else {
+        (0,0,0,0)
+    }
+}
+
+spec fn cqe_search_keys(work:Seq<CqeSearchFrame>,pending:Option<(CqeSearchFormula,usize)>,n:usize)
+    -> Seq<CqeRankKey>
+{
+    Seq::new((n+1) as nat,|i:int| cqe_search_key(work,pending,i))
+}
+
+proof fn lemma_cqe_search_order(
+    work:Seq<CqeSearchFrame>,pending:Option<(CqeSearchFormula,usize)>,
+    next:Seq<CqeSearchFrame>,queued:Option<(CqeSearchFormula,usize)>,n:usize,k:int,
+)
+    requires 0<=k<=n, k<=work.len(), k<=next.len(),
+        work.take(k) =~= next.take(k),
+        cqe_key_lt(cqe_search_key(next,queued,k),cqe_search_key(work,pending,k)),
+    ensures is_smaller_than_lexicographic(
+        (cqe_lex_rank(cqe_search_keys(next,queued,n),(n+1) as nat),),
+        (cqe_lex_rank(cqe_search_keys(work,pending,n),(n+1) as nat),)),
+{
+    let a=cqe_search_keys(next,queued,n);
+    let b=cqe_search_keys(work,pending,n);
+    assert forall|i:int| 0<=i<k implies #[trigger] a[i]==b[i] by {
+        assert(next.take(k)[i]==next[i]);
+        assert(work.take(k)[i]==work[i]);
+        assert(next.take(k)[i]==work.take(k)[i]);
+    }
+    lemma_cqe_rank(a,b,k);
+}
+
+// One suspended scan per open binder. A failed candidate is dropped
+// before constructing its successor, including for prefixes deeper
+// than the native call stack budget.
+#[verifier::spinoff_prover]
+fn cqe_decide_many(f:&CooperQf,env:&[ExactInt],n:usize) -> (out:bool)
+    ensures out==cqe_many(*f,axis_values(env@),n as nat),
+{
+    let ghost e=axis_values(env@);
+    let mut pending=Some((CqeSearchFormula::Borrowed(f),n));
+    let mut work:Vec<CqeSearchFrame>=Vec::new();
+    loop
+        invariant
+            e==axis_values(env@),
+            pending.is_some() ==> pending.unwrap().1+work@.len()<=n,
+            work@.len()<=n,
+            forall|i:int| 0<=i<work@.len() ==> (#[trigger] work@[i]).valid(n)
+                && i+work@[i].depth<n,
+            (cqe_search_pending(pending,e)||cqe_search_stack(work@,e))==cqe_many(*f,e,n as nat),
+        decreases cqe_lex_rank(cqe_search_keys(work@,pending,n),(n+1) as nat),
+    {
+        let ghost prior=work@;
+        let ghost prev_pending=pending;
+        if let Some((formula,depth))=pending {
+            pending=None;
+            let source=formula.as_formula();
+            if depth==0 {
+                let yes=cqe_eval(source,env);
+                proof { reveal_with_fuel(cqe_many,2); }
+                if yes {return true;}
+                proof { lemma_cqe_search_order(prior,prev_pending,work@,pending,n,prior.len() as int); }
+                continue;
+            }
+            if depth==1 {
+                if let Some(yes)=lia_cooper_decide_one(source,env) {
+                    proof { reveal_with_fuel(cqe_many,2); }
+                    if yes {return true;}
+                    proof { lemma_cqe_search_order(prior,prev_pending,work@,pending,n,prior.len() as int); }
+                    continue;
+                }
+            }
+            if let Some(q)=cqe_fast(source) {
+                proof {lemma_cqe_reduce_many(*source,q,e,(depth-1) as nat);}
+                pending=Some((CqeSearchFormula::Owned(q),depth-1));
+                proof { lemma_cqe_search_order(prior,prev_pending,work@,pending,n,prior.len() as int); }
+                continue;
+            }
+            let ghost model=formula.model();
+            let (bounds,period)=cqe_collect(source);
+            let scan=CqeScan{band:bounds.len(),offset:ExactInt::zero()};
+            proof {lemma_cqe_begin_many(model,bounds@,period.view_int(),scan,e,(depth-1) as nat);}
+            let frame=CqeSearchFrame{formula,depth:depth-1,bounds,period,scan};
+            assert(frame.valid(n));
+            assert(frame.remaining(e)==cqe_many(model,e,depth as nat));
+            proof {lemma_cqe_search_push(work@,frame,e);}
+            work.push(frame);
+            proof { lemma_cqe_search_order(prior,prev_pending,work@,pending,n,prior.len() as int); }
+        } else if work.len()>0 {
+            let ghost before=work@;
+            let mut frame=work.pop().unwrap();
+            let ghost old=frame;
+            let ghost k=work@.len() as int;
+            proof {
+                assert(before =~= work@.push(old));
+                lemma_cqe_search_push(work@,old,e);
+                assert(old.valid(n));
+            }
+            let source=frame.formula.as_formula();
+            if let Some((scan,q))=cqe_next(source,&frame.bounds,&frame.period,frame.scan) {
+                proof {lemma_cqe_step_many(*source,frame.bounds@,frame.period.view_int(),old.scan,scan,q,e,frame.depth as nat);}
+                frame.scan=scan;
+                assert(frame.valid(n));
+                assert(old.remaining(e)==(cqe_many(q,e,frame.depth as nat)||frame.remaining(e)));
+                pending=Some((CqeSearchFormula::Owned(q),frame.depth));
+                proof {lemma_cqe_search_push(work@,frame,e);}
+                work.push(frame);
+                proof { lemma_cqe_search_order(prior,prev_pending,work@,pending,n,k); }
+            } else {
+                proof {
+                    lemma_cqe_end_many(old.formula.model(),old.bounds@,old.period.view_int(),old.scan,e,old.depth as nat);
+                    lemma_cqe_search_order(prior,prev_pending,work@,pending,n,k);
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+}
+
+fn cqe_decide_alternating(f:&CooperQf,env:&[ExactInt]) -> (out:bool)
+    ensures out==(exists|y:int| #![trigger seq![y]] !cqe_many(*f,seq![y]+axis_values(env@),1)),
+{
+    let ghost e=axis_values(env@);
+    let mut probe=Vec::new();
+    probe.push(ExactInt::zero());
+    let mut i=0;
+    while i<env.len()
+        invariant i<=env.len(),probe@.len()==i+1,e==axis_values(env@),axis_values(probe@) =~= seq![0int]+e.take(i as int),
+        decreases env.len()-i,
+    {
+        let ghost prior=probe@;
+        probe.push(env[i].clone_int());
+        i+=1;
+        assert forall|k:int| 0<=k<=i implies #[trigger] axis_values(probe@)[k]==(seq![0int]+e.take(i as int))[k] by {
+            if k<i {
+                assert(probe@[k]==prior[k]);
+                assert(axis_values(prior)[k]==(seq![0int]+e.take(i-1))[k]);
+            } else {
+                assert(probe@[k]==env@[k-1]);
+                assert(e[k-1]==env@[k-1].view_int());
+            }
+        }
+        assert(axis_values(probe@) =~= seq![0int]+e.take(i as int));
+    }
+    assert(axis_values(probe@) =~= seq![0int]+e);
+    if !cqe_decide_many(f,&probe,1) {
+        assert(!cqe_many(*f,seq![0int]+e,1));
+        return true;
+    }
+    let q=cqe_materialize(f);
+    let neg=CooperQf::Neg(Box::new(q));
+    let answer=cqe_decide_many(&neg,env,1);
+    proof {
+        reveal_with_fuel(cqe_many,2);
+        assert forall|y:int| #![trigger seq![y]] lia_qf_eval(neg,seq![y]+e)==!cqe_many(*f,seq![y]+e,1) by {
+            lemma_cqe_reduce_many(*f,q,seq![y]+e,0);
+        }
+    }
+    answer
+}
+
+} // verus!
+
+#[cfg(test)]
+mod cooper_projection_tests {
+    use super::*;
+    use ConstIntAffineExpr as A;
+    use CooperQf as F;
+
+    fn int(x: i64) -> ExactInt { ExactInt::from_i64(x) }
+    fn lit(x: i64) -> A { A::Const(int(x)) }
+    fn cmp(op: CmpOp, lhs: A, rhs: A) -> F {
+        F::Atom(ConstIntAtom::Cmp { op, lhs, rhs })
+    }
+    fn and(p: F, q: F) -> F { F::Conj(Box::new(p), Box::new(q)) }
+
+    #[test]
+    fn exact_projection_matches_bounded_integer_search() {
+        for a in [-3, -1, 0, 2] {
+            for op in [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge] {
+                let bound = and(cmp(CmpOp::Le,lit(-5),A::Var(0)),cmp(CmpOp::Le,A::Var(0),lit(5)));
+                let lhs = A::Smul(int(a), Box::new(A::Var(0)));
+                let expr = A::Sub(Box::new(A::Var(0)), Box::new(A::Var(1)));
+                let congr = F::Atom(ConstIntAtom::Congr { expr, modulus: 3, rem: int(-1) });
+                let f = and(bound, and(cmp(op, lhs, A::Var(1)), F::Neg(Box::new(congr))));
+                let projected = cooper_eliminate(f.clone());
+                for b in -9..=9 {
+                    let expected = (-5..=5).any(|x| (x-b+1_i64).rem_euclid(3) != 0 && match op {
+                        CmpOp::Eq => a*x==b, CmpOp::Ne => a*x!=b, CmpOp::Lt => a*x<b,
+                        CmpOp::Le => a*x<=b, CmpOp::Gt => a*x>b, CmpOp::Ge => a*x>=b,
+                    });
+                    assert_eq!(cqe_eval(&projected,&[int(b)]),expected,"{a} {op:?} {b}");
+                    assert_eq!(cqe_decide_many(&f,&[int(b)],1),expected);
+                    if b==0 { assert_eq!(cqe_eval(&projected,&[]),expected); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_projection_checks_integrality_before_negation() {
+        let f = cmp(CmpOp::Eq,A::Smul(int(-2),Box::new(A::Var(0))),A::Var(1));
+        assert!(cqe_decide_alternating(&f,&[]));
+        let q = cooper_eliminate(f);
+        for b in -9..=9 { assert_eq!(cqe_eval(&q,&[int(b)]), b%2==0); }
+        let m = ExactInt::from_usize(usize::MAX).add(&ExactInt::one());
+        let d = F::Divides { modulus: m.clone(), expr: A::Var(0) };
+        let point = CqePoint { denominator: int(3), numerator: A::Var(0) };
+        let scaled = cqe_apply(&d, point);
+        assert!(cqe_eval(&scaled,&[m.mul(&int(-3))]));
+        assert!(!cqe_eval(&scaled,&[m]));
+        let invalid = F::Divides { modulus: int(0), expr: A::Var(0) };
+        assert!(!cqe_eval(&cooper_eliminate(invalid),&[]));
+    }
+}
+
+verus! {
+
+proof fn lemma_cqe_eliminator_callable()
+    ensures lia_verified_cooper_project(cooper_eliminate),
+{
+    assert forall|f:CooperQf| #[trigger] call_requires(cooper_eliminate,(f,)) by {}
+    assert forall|f:CooperQf,out:CooperQf|
+        #[trigger] call_ensures(cooper_eliminate,(f,),out) implies lia_projection_refines(f,out) by {}
+}
+
+proof fn lemma_cqe_prefix_layout_size(layout:Seq<Option<ExactInt>>,n:nat)
+    ensures
+        cqe_prefix_subs(layout,n).len()==layout.len()+n,
+        cqe_prefix_subs(layout,n).take(layout.len() as int) =~= layout,
+    decreases n,
+{
+    if n>0 {
+        lemma_cqe_prefix_layout_size(layout,(n-1) as nat);
+        lemma_cqe_prefix_push(layout,(n-1) as nat);
+    }
+}
+
+#[verifier::spinoff_prover]
+fn cqe_eval_instantiated(
+    q:&LiaQueryPlan,t:&IntIndexedTrace,i:usize,subs:&mut Vec<Option<ExactInt>>,
+) -> (out:bool)
+    requires
+        t.wf_spec(), i<t.ts_spec().len(), lia_inst_intervals_wf(*q),
+        lia_verified_cooper_project(cooper_eliminate),
+    ensures
+        final(subs)@==old(subs)@,
+        out==lia_instantiate_eval(*q,*t,i as int,lia_inst_env(old(subs)@,Seq::empty())),
+{
+    let ghost initial=subs@;
+    let residual_env:&[ExactInt]=&[];
+    if let LiaQueryPlan::Project(a)=q {
+        if let LiaQueryPlan::Neg(b)=&**a {
+            if let LiaQueryPlan::Project(body)=&**b {
+                proof {
+                    assert(lia_inst_intervals_wf(**a));
+                    assert(lia_inst_intervals_wf(**b));
+                    assert(lia_inst_intervals_wf(**body));
+                }
+                proof { lemma_cqe_prefix_push(initial,0); lemma_cqe_prefix_push(initial,1); }
+                subs.push(None);
+                subs.push(None);
+                assert(subs@==cqe_prefix_subs(initial,2));
+                let term=lia_instantiate_affine(body,t,i,subs,&cooper_eliminate);
+                proof { assert(cqe_instantiates(**body,term,*t,i as int,cqe_prefix_subs(initial,2))); }
+                let answer=cqe_decide_alternating(&term,residual_env);
+                proof {
+                    let e=axis_values(residual_env@);
+                    assert(e =~= Seq::<int>::empty());
+                    lemma_cqe_alternating_correct(**body,*t,i as int,term,initial,e);
+                }
+                proof { assert(subs@.take(initial.len() as int) =~= initial); }
+                subs.pop();
+                subs.pop();
+                assert(subs@ =~= initial);
+                return answer;
+            }
+        }
+    }
+
+    let (body,n)=cqe_take_project_prefix(q,subs);
+    let ghost layout=subs@;
+    let term=lia_instantiate_affine(body,t,i,subs,&cooper_eliminate);
+    let answer=if n==0 {
+        cqe_eval(&term,residual_env)
+    } else {
+        cqe_decide_many(&term,residual_env,n)
+    };
+    proof {
+        let e=axis_values(residual_env@);
+        assert(e =~= Seq::<int>::empty());
+        assert(layout==cqe_prefix_subs(initial,n as nat));
+        assert(cqe_instantiates(*body,term,*t,i as int,layout));
+        lemma_cqe_prefix_correct(*q,*body,*t,i as int,term,initial,e,n as nat);
+    }
+    proof { lemma_cqe_prefix_layout_size(initial,n as nat); }
+    let saved=subs.len()-n;
+    while subs.len()>saved
+        invariant saved==initial.len(),saved<=subs@.len(),
+            subs@.take(saved as int) =~= initial,
+        decreases subs@.len()-saved,
+    {
+        subs.pop();
+    }
+    assert(subs@ =~= initial);
+    answer
+}
+
+spec fn cqe_closed_scope(
+    r:LiaInstExpansion,k:nat,t:IntIndexedTrace,domain:Seq<ExactInt>,layout:Seq<Option<ExactInt>>,
+) -> bool {
+    lia_inst_task_sem(
+        lia_inst_recipe_child(r,k),t,lia_inst_env(lia_inst_scoped_env(r,k,domain,layout),Seq::empty()),
+    )
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_cqe_closed_fold(
+    r:LiaInstExpansion,t:IntIndexedTrace,domain:Seq<ExactInt>,layout:Seq<Option<ExactInt>>,ok:bool,
+)
+    requires
+        t.wf_spec(),lia_inst_domain_valid(t,domain),
+        !matches!(r,LiaInstExpansion::Leaf(..)|LiaInstExpansion::False
+            |LiaInstExpansion::Unary(LiaInstUnary::Not|LiaInstUnary::Copy|LiaInstUnary::Project,_)),
+        ok==(if lia_inst_recipe_and(r) {
+            forall|k:nat| k<lia_inst_child_count(r,domain) ==> #[trigger] cqe_closed_scope(r,k,t,domain,layout)
+        } else {
+            exists|k:nat| k<lia_inst_child_count(r,domain) && #[trigger] cqe_closed_scope(r,k,t,domain,layout)
+        }),
+    ensures ok==lia_inst_recipe_sem(r,t,lia_inst_env(layout,Seq::empty())),
+{
+    let e=Seq::<int>::empty();
+    let outer=lia_inst_env(layout,e);
+    let hi=t.ts_spec().len() as int;
+    if let LiaInstExpansion::Unary(LiaInstUnary::Adom,p)=r {
+        if ok {
+            let k=choose|k:nat| k<domain.len() && #[trigger] cqe_closed_scope(r,k,t,domain,layout);
+            let d=domain[k as int];
+            let z=d.view_int();
+            lemma_lia_inst_subs_extended(layout,Some(d),e,z);
+            assert(lia_inst_recipe_child(r,k)==p);
+            assert(lia_domain_has(domain,z));
+            assert(presburger_value_in_window(t,0,hi,z));
+            assert(lia_inst_task_sem(p,t,seq![z]+outer));
+            assert(lia_inst_recipe_sem(r,t,outer));
+        }
+        if lia_inst_recipe_sem(r,t,outer) {
+            let z=choose|z:int| #![trigger seq![z]]
+                presburger_value_in_window(t,0,hi,z) && lia_inst_task_sem(p,t,seq![z]+outer);
+            assert(lia_domain_has(domain,z));
+            let k=choose|k:int| 0<=k<domain.len() && (#[trigger] domain[k]).view_int()==z;
+            lemma_lia_inst_subs_extended(layout,Some(domain[k]),e,z);
+            assert(lia_inst_recipe_child(r,k as nat)==p);
+            assert(cqe_closed_scope(r,k as nat,t,domain,layout));
+            assert(ok);
+        }
+    } else {
+        assert(lia_inst_child_count(r,domain)==lia_inst_recipe_count(r));
+        assert forall|k:nat| k<lia_inst_recipe_count(r) implies #[trigger] cqe_closed_scope(r,k,t,domain,layout)
+            == #[trigger] lia_inst_task_sem(lia_inst_recipe_child(r,k),t,outer) by {
+            assert(lia_inst_scoped_env(r,k,domain,layout)==layout);
+        }
+        if lia_inst_recipe_and(r) {
+            if ok {
+                assert forall|k:nat| k<lia_inst_recipe_count(r) implies
+                    #[trigger] lia_inst_task_sem(lia_inst_recipe_child(r,k),t,outer) by {
+                    assert(cqe_closed_scope(r,k,t,domain,layout));
+                }
+                assert(lia_inst_recipe_sem(r,t,outer));
+            }
+            if lia_inst_recipe_sem(r,t,outer) {
+                assert forall|k:nat| k<lia_inst_child_count(r,domain) implies
+                    #[trigger] cqe_closed_scope(r,k,t,domain,layout) by {
+                    assert(lia_inst_task_sem(lia_inst_recipe_child(r,k),t,outer));
+                }
+                assert(ok);
+            }
+        } else {
+            if ok {
+                let k=choose|k:nat| k<lia_inst_recipe_count(r) && #[trigger] cqe_closed_scope(r,k,t,domain,layout);
+                assert(lia_inst_task_sem(lia_inst_recipe_child(r,k),t,outer));
+                assert(lia_inst_recipe_sem(r,t,outer));
+            }
+            if lia_inst_recipe_sem(r,t,outer) {
+                let k=choose|k:nat| k<lia_inst_recipe_count(r) && #[trigger] lia_inst_task_sem(lia_inst_recipe_child(r,k),t,outer);
+                assert(cqe_closed_scope(r,k,t,domain,layout));
+                assert(ok);
+            }
+        }
+    }
+}
+
+// Evaluate in the fixed environment until a projection needs a symbolic formula.
+// Bound recursive evaluation independently of user AST depth.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(45)]
+fn cqe_eval_closed_task(
+    task:LiaInstTask,t:&IntIndexedTrace,subs:&mut Vec<Option<ExactInt>>,domain:&[ExactInt],depth:usize,
+) -> (out:bool)
+    requires
+        t.wf_spec(), lia_inst_task_wf(task,*t),lia_inst_domain_valid(*t,domain@),
+        lia_verified_cooper_project(cooper_eliminate),depth<=24,
+    ensures
+        final(subs)@==old(subs)@,
+        out==lia_inst_task_sem(task,*t,lia_inst_env(old(subs)@,Seq::empty())),
+    decreases depth, if task is Witness { 1nat } else { 0nat },
+{
+    if let LiaInstTask::At(q,i)=task {
+        if depth==0 || matches!(q,LiaQueryPlan::Project(_)) {
+            return cqe_eval_instantiated(q,t,i,subs);
+        }
+    }
+    let next_depth=if matches!(task,LiaInstTask::At(..)) { depth-1 } else { depth };
+    let r=lia_inst_expand(task,t);
+    let ghost layout=subs@;
+    let ghost e=Seq::<int>::empty();
+    let ghost outer=lia_inst_env(layout,e);
+    assert(lia_inst_recipe_sem(r,*t,outer)==lia_inst_task_sem(task,*t,outer));
+    let answer=match r {
+        LiaInstExpansion::False=>{
+            assert(!lia_inst_task_sem(task,*t,outer));
+            false
+        },
+        LiaInstExpansion::Leaf(..)=>{
+            let term=lia_inst_assemble(r,Ghost(task),t,Vec::new(),subs,domain,&cooper_eliminate);
+            let residual_env:&[ExactInt]=&[];
+            let out=cqe_eval(&term,residual_env);
+            assert(axis_values(residual_env@) =~= e);
+            assert(out==lia_inst_task_sem(task,*t,outer));
+            out
+        },
+        LiaInstExpansion::Unary(LiaInstUnary::Copy|LiaInstUnary::Not,p)=>{
+            proof {
+                assert(lia_inst_recipe_child(r,0)==p);
+                lemma_lia_inst_child_properties(r,task,*t,domain@,0);
+                assert(task is At);
+            }
+            let out=cqe_eval_closed_task(p,t,subs,domain,next_depth);
+            let neg=matches!(r,LiaInstExpansion::Unary(LiaInstUnary::Not,_));
+            let value=if neg {!out} else {out};
+            assert(value==lia_inst_task_sem(task,*t,outer));
+            value
+        },
+        LiaInstExpansion::Unary(LiaInstUnary::Project,_)=>{
+            proof { assert(task is At); }
+            let LiaInstTask::At(q,i)=task else { unreachable!() };
+            let value=cqe_eval_instantiated(q,t,i,subs);
+            assert(value==lia_inst_task_sem(task,*t,outer));
+            value
+        },
+        _=>{
+            let count=lia_inst_count_with_domain(r,domain);
+            let and=matches!(r,LiaInstExpansion::Binary(true,_,_)|LiaInstExpansion::Between{..});
+            assert(and==lia_inst_recipe_and(r));
+            let mut k=0;
+            while k<count
+                invariant
+                    count==lia_inst_child_count(r,domain@), k<=count,
+                    subs@==layout,layout==old(subs)@,
+                    lia_inst_recipe_sem(r,*t,outer)==lia_inst_task_sem(task,*t,outer),
+                    t.wf_spec(),lia_inst_domain_valid(*t,domain@),
+                    lia_inst_task_wf(task,*t),lia_inst_recipe_valid(r,task,*t),
+                    lia_verified_cooper_project(cooper_eliminate),
+                    next_depth<=24, (task is At ==> next_depth<depth),
+                    (task is Witness ==> r is Between && next_depth==depth),
+                    !matches!(r,LiaInstExpansion::Leaf(..)|LiaInstExpansion::False
+                        |LiaInstExpansion::Unary(LiaInstUnary::Not|LiaInstUnary::Copy|LiaInstUnary::Project,_)),
+                    and==lia_inst_recipe_and(r),e==Seq::<int>::empty(),outer==lia_inst_env(layout,e),
+                    forall|j:nat| j<k ==> #[trigger] cqe_closed_scope(r,j,*t,domain@,layout)==and,
+                decreases count-k,
+            {
+                let (p,binding)=lia_inst_select_child(r,k,domain);
+                let has_binding=binding.is_some();
+                if let Some(local)=binding {subs.push(local);}
+                proof {
+                    lemma_lia_inst_child_properties(r,task,*t,domain@,k as nat);
+                    assert(subs@==lia_inst_scoped_env(r,k as nat,domain@,layout));
+                    if task is Witness { assert(p is At); }
+                }
+                let out=cqe_eval_closed_task(p,t,subs,domain,next_depth);
+                assert(out==cqe_closed_scope(r,k as nat,*t,domain@,layout));
+                if has_binding {subs.pop();}
+                assert(subs@ =~= layout);
+                if out!=and {
+                    proof { lemma_cqe_closed_fold(r,*t,domain@,layout,out); }
+                    return out;
+                }
+                k+=1;
+            }
+            proof { lemma_cqe_closed_fold(r,*t,domain@,layout,and); }
+            assert(and==lia_inst_task_sem(task,*t,outer));
+            and
+        },
+    };
+    assert(answer==lia_inst_task_sem(task,*t,outer));
+    answer
+}
+
+#[verifier::spinoff_prover]
+fn lia_eval_affine_query(
+    q:&LiaQueryPlan,t:&IntIndexedTrace,i:usize,env:&[ExactInt],
+) -> (out:Result<bool,LiaCompileError>)
+    requires
+        t.wf_spec(), i<t.ts_spec().len(),
+        affine_summary(*q,Seq::empty()).ok,
+        presburger_query_env_len(0,*q)<=env@.len(),
+    ensures out==Ok(presburger_eval_affine_query(*q,*t,i as int,0,t.ts_spec().len() as int,axis_values(env@))),
+{
+    proof {
+        lemma_cqe_admitted_intervals(*q,Seq::empty());
+        lemma_cqe_eliminator_callable();
+    }
+    let mut subs=lia_inst_initial_env(env);
+    if matches!(q,LiaQueryPlan::Project(_)) {
+        return Ok(cqe_eval_instantiated(q,t,i,&mut subs));
+    }
+    let domain=lia_eval_trace_domain(t);
+    Ok(cqe_eval_closed_task(LiaInstTask::At(q,i),t,&mut subs,&domain,24))
+}
+
+proof fn lemma_cqe_affine_callable<'a>()
+    ensures lia_mixed_affine_callback(lia_eval_affine_query),
+{
+    assert forall|q:&'a LiaQueryPlan,t:&IntIndexedTrace,i:usize,env:&[ExactInt]|
+        t.wf_spec() && i<t.ts_spec().len() && affine_summary(*q,Seq::empty()).ok
+        && presburger_query_env_len(0,*q)<=env@.len() implies
+        #[trigger] call_requires(lia_eval_affine_query,(q,t,i,env)) by {}
+    assert forall|q:&'a LiaQueryPlan,t:&IntIndexedTrace,i:usize,env:&[ExactInt],out:Result<bool,LiaCompileError>|
+        t.wf_spec() && i<t.ts_spec().len() && affine_summary(*q,Seq::empty()).ok
+        && presburger_query_env_len(0,*q)<=env@.len()
+        && #[trigger] call_ensures(lia_eval_affine_query,(q,t,i,env),out) implies out==Ok(
+            presburger_eval_affine_query(*q,*t,i as int,0,t.ts_spec().len() as int,lia_mixed_int_env(env@))) by {
+        assert(lia_mixed_int_env(env@)==axis_values(env@));
+    }
+}
+
+fn eval_lia_program(
+    exec:&LiaExecutableQuery,trace:&IntIndexedTrace,i:usize,env:&[ExactInt],
+) -> (out:Result<bool,LiaCompileError>)
+    requires trace.wf_spec(), i<trace.ts_spec().len(), lia_query_wf_spec(*exec),
+        lia_query_min_env_spec(*exec)<=env@.len(),
+    ensures out==Ok(lia_mixed_truth(*exec,*trace,i as int,lia_mixed_int_env(env@))),
+{
+    proof { lemma_cqe_affine_callable(); }
+    lia_mixed_program(exec,trace,i,env,lia_eval_affine_query)
+}
+
+} // verus!

@@ -14,7 +14,8 @@ import binding
 from baseline import (EXTERNAL_562408C, EXTERNAL_C3886FD, ORIGINAL_EXTERNAL,
                       ORIGINAL_OPAQUE, PRIVATE_EXEC, TRUSTED_EXEC)
 from lean_build import HERE, build_imports
-from test_source import check_fallible_change, check_model_change, check_order_change, check_sort_change
+from test_source import (check_fallible_change, check_model_change, check_order_change,
+                         check_projection_dispatch, check_sort_change)
 
 ROOT = HERE.parents[1]
 SRC = ROOT / "crv-rust/crates/crv-core/src"
@@ -296,6 +297,7 @@ def main():
         check_order_change(records, WORK)
         check_sort_change(records, WORK)
         check_fallible_change(records, WORK)
+        check_projection_dispatch(WORK)
         subprocess.run(["cargo", "test", "--locked", "--manifest-path", INDEX], check=True)
         subprocess.run([sys.executable, "-B", HERE / "test_binding.py"], check=True)
     if args.action == "verify":

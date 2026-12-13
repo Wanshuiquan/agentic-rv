@@ -2712,6 +2712,67 @@ spec fn common_real_root(a: UniPolyRat, b: UniPolyRat, z: real) -> bool {
     real_polynomial_root(a,z) && real_polynomial_root(b,z)
 }
 
+proof fn lemma_root_search_trimmed(coeffs:Seq<ExactRat>)
+    requires trimmed_wf(coeffs),coeffs.len()>0,
+    ensures crate::nra_interval_filter::nra_trim_coeffs_spec(coeffs) =~= coeffs,
+    decreases coeffs.len(),
+{
+    use crate::nra_interval_filter::nra_trim_coeffs_spec;
+    reveal_with_fuel(nra_trim_coeffs_spec,2);
+    let tail=coeffs.drop_first();
+    let last=coeffs.last();
+    assert(last==coeffs[coeffs.len() as int-1] && last.wf());
+    lemma_affine_rat_zero(last);
+    if tail.len()>0 {
+        assert(tail.last()==last);
+        assert forall|i:int| 0<=i<tail.len() implies (#[trigger] tail[i]).wf() by {
+            assert(tail[i]==coeffs[i+1]);
+        }
+        lemma_root_search_trimmed(tail);
+    } else {
+        assert(coeffs[0]==last);
+    }
+    assert(Seq::empty().push(coeffs[0])+tail =~= coeffs);
+}
+
+/// Exact Cauchy bounds for a trimmed nonconstant polynomial.
+#[verifier::spinoff_prover]
+fn checked_root_search_bounds(p:&UniPolyRat) -> (bounds:(ExactRat,ExactRat))
+    requires trimmed_wf(p.coeffs@),p.coeffs@.len()>=2,
+    ensures bounds.0.wf(),bounds.1.wf(),real_value(bounds.0)<0real,0real<real_value(bounds.1),
+        forall|z:real| #[trigger] real_polynomial_root(*p,z) ==>
+            real_value(bounds.0)<z<real_value(bounds.1),
+{
+    let hi=p.cauchy_bound();
+    let lo=hi.neg();
+    proof {
+        lemma_affine_rat_eq(lo.view_rat(),rat_neg(hi.view_rat()));
+        assert(lra_rat_value(rat_neg(hi.view_rat()))==-real_value(hi)) by (nonlinear_arith)
+            requires hi.wf();
+        let cs=p.coeffs@;
+        lemma_root_search_trimmed(cs);
+        assert(cs.last()==cs[cs.len() as int-1] && cs.last().wf());
+        lemma_affine_rat_zero(cs.last());
+        let leading=sign_of_rat_spec(cs.last().view_rat());
+        assert(leading!=Sign3::Zero);
+        assert forall|z:real| #[trigger] real_polynomial_root(*p,z) implies
+            real_value(lo)<z<real_value(hi) by {
+            if z<=real_value(lo) || z>=real_value(hi) {
+                let v=nra_eval_poly_spec(cs,z);
+                let tail=crate::nra_interval_filter::nra_tail_sign_poly_spec(cs,z>0real);
+                assert(v==0real && tail==Sign3::Zero);
+                if z>0real || (cs.len()-1)%2==0 {
+                    assert(tail==leading);
+                } else {
+                    assert(tail==neg_sign_spec(leading) && neg_sign_spec(leading)!=Sign3::Zero);
+                }
+            }
+        }
+    }
+    (lo,hi)
+}
+
+
 /// Remove a known rational root and make the quotient monic.
 #[verifier::spinoff_prover]
 fn checked_peel_root(poly: &UniPolyRat, root: &ExactRat) -> (quotient: UniPolyRat)
@@ -3963,14 +4024,463 @@ pub fn bool_nra_is_wf(phi: &BoolNRA) -> (b: bool)
     phi.is_wf()
 }
 
+// If all nonzero terms have the same coefficient sign and degree parity,
+// their values have the same sign at every nonzero point.
+spec fn coefficient_sign_profile(coeffs: Seq<ExactRat>, sign: Sign3, parity: int) -> bool {
+    forall|i: int| 0 <= i < coeffs.len() && #[trigger] real_value(coeffs[i]) != 0real ==>
+        real_sign(real_value(coeffs[i])) == sign && i % 2 == parity
+}
+
+spec fn profiled_poly(coeffs: Seq<ExactRat>) -> bool {
+    exists|sign: Sign3, parity: int| #[trigger] coefficient_sign_profile(coeffs, sign, parity)
+        && sign != Sign3::Zero && 0 <= parity < 2
+}
+
+fn has_coefficient_sign_profile(coeffs: &[ExactRat]) -> (ok: bool)
+    requires root_values_wf(coeffs@),
+    ensures ok ==> profiled_poly(coeffs@),
+{
+    let mut sign = Sign3::Zero;
+    let mut parity = 0usize;
+    let mut i = 0;
+    while i < coeffs.len()
+        invariant i <= coeffs@.len(), root_values_wf(coeffs@), parity < 2,
+            coefficient_sign_profile(coeffs@.take(i as int), sign, parity as int),
+        decreases coeffs@.len() - i,
+    {
+        let ghost prior_sign = sign;
+        let ghost prior_parity = parity;
+        let c = real_sign_of_rat(&coeffs[i]);
+        if !matches!(c, Sign3::Zero) {
+            match (sign, c) {
+                (Sign3::Zero, _) => {
+                    sign = c;
+                    parity = i % 2;
+                },
+                (Sign3::Pos, Sign3::Pos) | (Sign3::Neg, Sign3::Neg) => {
+                    if i % 2 != parity { return false; }
+                },
+                _ => return false,
+            }
+        }
+        proof {
+            let old = coeffs@.take(i as int);
+            let new = coeffs@.take(i as int+1);
+            assert forall|j: int| 0 <= j < new.len() && #[trigger] real_value(new[j]) != 0real
+                implies real_sign(real_value(new[j])) == sign && j % 2 == parity by {
+                if j < i {
+                    assert(new[j] == old[j]);
+                    assert(real_sign(real_value(new[j])) == prior_sign && j % 2 == prior_parity);
+                    assert(prior_sign != Sign3::Zero);
+                }
+            }
+        }
+        i += 1;
+    }
+    proof {
+        assert(coeffs@.take(i as int) =~= coeffs@);
+        if sign == Sign3::Zero {
+            assert(coefficients_all_real_zero(coeffs@)) by {
+                assert forall|j: int| 0 <= j < coeffs@.len()
+                    implies #[trigger] real_value(coeffs@[j]) == 0real by {
+                    if real_value(coeffs@[j]) != 0real {
+                        assert(real_sign(real_value(coeffs@[j])) == Sign3::Zero);
+                    }
+                }
+            };
+            assert(coefficient_sign_profile(coeffs@, Sign3::Pos, 0));
+        } else {
+            assert(coefficient_sign_profile(coeffs@, sign, parity as int));
+        }
+    }
+    true
+}
+
+spec fn coefficients_all_real_zero(coeffs: Seq<ExactRat>) -> bool {
+    forall|i: int| 0 <= i < coeffs.len() ==> #[trigger] real_value(coeffs[i]) == 0real
+}
+
+spec fn expected_profile_sign(sign: Sign3, parity: int, negative: bool) -> Sign3 {
+    if negative && parity == 1 { neg_sign_spec(sign) } else { sign }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_profile_sign(coeffs: Seq<ExactRat>, sign: Sign3, parity: int, z: real)
+    requires
+        sign != Sign3::Zero, 0 <= parity < 2, z != 0real,
+        coefficient_sign_profile(coeffs, sign, parity),
+    ensures
+        real_sign(nra_eval_poly_spec(coeffs, z)) ==
+            if coefficients_all_real_zero(coeffs) { Sign3::Zero }
+            else { expected_profile_sign(sign, parity, z < 0real) },
+    decreases coeffs.len(),
+{
+    if coeffs.len() > 0 {
+        let tail = coeffs.drop_first();
+        let k = 1 - parity;
+        assert forall|i: int| 0 <= i < tail.len() && #[trigger] real_value(tail[i]) != 0real
+            implies real_sign(real_value(tail[i])) == sign && i % 2 == k by {
+            assert(tail[i] == coeffs[i+1]);
+            assert((i+1) % 2 == parity);
+            assert(i % 2 == 1 - parity) by (nonlinear_arith)
+                requires i >= 0, (i+1) % 2 == parity, 0 <= parity < 2;
+        }
+        lemma_profile_sign(tail,sign,k,z);
+        let x = real_value(coeffs[0]);
+        let y = z * nra_eval_poly_spec(tail,z);
+        let target = expected_profile_sign(sign,parity,z < 0real);
+        lemma_sign_real_product(z,nra_eval_poly_spec(tail,z));
+        assert(real_sign(y) == if coefficients_all_real_zero(tail) { Sign3::Zero } else { target });
+        assert(real_sign(x) == Sign3::Zero || real_sign(x) == target);
+        assert(coefficients_all_real_zero(coeffs) == (x == 0real && coefficients_all_real_zero(tail))) by {
+            if coefficients_all_real_zero(coeffs) {
+                assert forall|i: int| 0 <= i < tail.len() implies #[trigger] real_value(tail[i]) == 0real by {
+                    assert(tail[i] == coeffs[i+1]);
+                }
+            }
+            if x == 0real && coefficients_all_real_zero(tail) {
+                assert forall|i: int| 0 <= i < coeffs.len() implies #[trigger] real_value(coeffs[i]) == 0real by {
+                    if i > 0 { assert(coeffs[i] == tail[i-1]); }
+                }
+            }
+        };
+        if target == Sign3::Pos {
+            assert(x + y > 0real <==> (x != 0real || y != 0real));
+        } else {
+            assert(x + y < 0real <==> (x != 0real || y != 0real));
+        }
+        assert(nra_eval_poly_spec(coeffs,z) == x + y);
+    }
+}
+
+spec fn profiled_formula(phi: BoolNRA) -> bool
+    decreases phi,
+{
+    match phi {
+        BoolNRA::Guard(_) => true,
+        BoolNRA::Atom { poly, .. } => profiled_poly(poly.coeffs@),
+        BoolNRA::Neg(p) => profiled_formula(*p),
+        BoolNRA::Conj(p,q) | BoolNRA::Disj(p,q) => profiled_formula(*p) && profiled_formula(*q),
+    }
+}
+
+spec fn pending_profiles(nodes: Seq<&BoolNRA>) -> bool
+    decreases nodes.len(),
+{
+    nodes.len() == 0 || (profiled_formula(*nodes.last()) && pending_profiles(nodes.drop_last()))
+}
+
+proof fn lemma_push_pending_profile(nodes: Seq<&BoolNRA>, node: &BoolNRA)
+    ensures pending_profiles(nodes.push(node)) == (pending_profiles(nodes) && profiled_formula(*node)),
+{
+    assert(nodes.push(node).drop_last() =~= nodes && nodes.push(node).last() == node);
+}
+
+#[verifier::spinoff_prover]
+fn has_coefficient_profiles(phi: &BoolNRA) -> (ok: bool)
+    requires bool_nra_wf_spec(*phi),
+    ensures ok ==> profiled_formula(*phi),
+{
+    let mut pending = Vec::new();
+    pending.push(phi);
+    proof {
+        pending_nra_wf_push(Seq::empty(),phi);
+        lemma_push_pending_profile(Seq::empty(),phi);
+    }
+    while pending.len() > 0
+        invariant pending_nra_wf(pending@), pending_profiles(pending@) == profiled_formula(*phi),
+        decreases pending_nra_weight(pending@),
+    {
+        let ghost before = pending@;
+        let node = pending.pop().unwrap();
+        assert(pending_profiles(before) == (pending_profiles(pending@) && profiled_formula(*node)));
+        match node {
+            BoolNRA::Guard(_) => {},
+            BoolNRA::Atom { poly, .. } => {
+                if !has_coefficient_sign_profile(poly.coeffs.as_slice()) { return false; }
+            },
+            BoolNRA::Neg(p) => {
+                proof { pending_nra_wf_push(pending@,p); lemma_push_pending_profile(pending@,p); }
+                pending.push(p);
+            },
+            BoolNRA::Conj(p,q) | BoolNRA::Disj(p,q) => {
+                proof { pending_nra_wf_push(pending@,q); lemma_push_pending_profile(pending@,q); }
+                pending.push(q);
+                proof { pending_nra_wf_push(pending@,p); lemma_push_pending_profile(pending@,p); }
+                pending.push(p);
+            },
+        }
+    }
+    true
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_profiled_formula_sign(phi: BoolNRA, z: real, w: real)
+    requires profiled_formula(phi), real_sign(z) == real_sign(w),
+    ensures bool_nra_eval_spec(phi,z) == bool_nra_eval_spec(phi,w),
+    decreases phi,
+{
+    if z == 0real {
+        assert(w == z);
+        return;
+    }
+    match phi {
+        BoolNRA::Guard(_) => {},
+        BoolNRA::Atom { poly, op: _ } => {
+            let (sign, parity) = choose|sign: Sign3, parity: int|
+                #[trigger] coefficient_sign_profile(poly.coeffs@,sign,parity)
+                && sign != Sign3::Zero && 0 <= parity < 2;
+            lemma_profile_sign(poly.coeffs@,sign,parity,z);
+            lemma_profile_sign(poly.coeffs@,sign,parity,w);
+            assert((z < 0real) == (w < 0real));
+        },
+        BoolNRA::Neg(p) => lemma_profiled_formula_sign(*p,z,w),
+        BoolNRA::Conj(p,q) | BoolNRA::Disj(p,q) => {
+            lemma_profiled_formula_sign(*p,z,w);
+            lemma_profiled_formula_sign(*q,z,w);
+        },
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_quadratic_value(coeffs: Seq<ExactRat>, z: real)
+    requires coeffs.len() == 3,
+    ensures nra_eval_poly_spec(coeffs,z) ==
+        real_value(coeffs[0]) + real_value(coeffs[1])*z + real_value(coeffs[2])*z*z,
+{
+    let t = coeffs.drop_first();
+    let u = t.drop_first();
+    assert(t.len() == 2 && u.len() == 1 && u.drop_first().len() == 0);
+    assert(t[0] == coeffs[1] && u[0] == coeffs[2]);
+    assert(nra_eval_poly_spec(u.drop_first(),z) == 0real);
+    assert(nra_eval_poly_spec(u,z) == real_value(coeffs[2]));
+    assert(nra_eval_poly_spec(t,z) == real_value(coeffs[1]) + z*real_value(coeffs[2]));
+    let a = real_value(coeffs[2]);
+    let b = real_value(coeffs[1]);
+    let c = real_value(coeffs[0]);
+    assert(c+z*(b+z*a) == c+b*z+a*z*z) by (nonlinear_arith);
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_quadratic_completed_square(coeffs: Seq<ExactRat>, z: real, d: real)
+    requires coeffs.len() == 3,
+        d == real_value(coeffs[1])*real_value(coeffs[1])
+            - 4real*real_value(coeffs[2])*real_value(coeffs[0]),
+    ensures
+        4real * real_value(coeffs[2]) * nra_eval_poly_spec(coeffs,z) ==
+        (2real*real_value(coeffs[2])*z + real_value(coeffs[1]))
+            *(2real*real_value(coeffs[2])*z + real_value(coeffs[1])) - d,
+{
+    lemma_quadratic_value(coeffs,z);
+    let a = real_value(coeffs[2]);
+    let b = real_value(coeffs[1]);
+    let c = real_value(coeffs[0]);
+    assert(4real*a*(c+b*z+a*z*z) == (2real*a*z+b)*(2real*a*z+b) - d)
+        by (nonlinear_arith) requires d == b*b-4real*a*c;
+}
+
+// Completing the square decides a single quadratic comparison except for
+// equality with a positive discriminant that has no rational square root.
+#[verifier::spinoff_prover]
+#[allow(non_shorthand_field_patterns)] // Verus expands the shorthand in the let-else pattern.
+fn try_decide_quadratic_by_discriminant(phi: &BoolNRA) -> (answer: Option<bool>)
+    requires bool_nra_wf_spec(*phi),
+    ensures answer.is_some() ==> answer.unwrap() == nra_decide_1_spec(*phi),
+{
+    let BoolNRA::Atom { poly, op } = phi else { return None; };
+    if poly.coeffs.len() != 3 { return None; }
+    let a = &poly.coeffs[2];
+    let b = &poly.coeffs[1];
+    let c = &poly.coeffs[0];
+    let leading = real_sign_of_rat(a);
+    if matches!(leading, Sign3::Zero) { return None; }
+    let four = ExactRat::from_i64(4);
+    let bb = b.mul(b);
+    let fa = four.mul(a);
+    let fac = fa.mul(c);
+    let d = bb.sub(&fac);
+    let sign_d = real_sign_of_rat(&d);
+    proof {
+        lemma_real_product(*b,*b,bb);
+        lemma_real_product(four,*a,fa);
+        lemma_real_product(fa,*c,fac);
+        lemma_real_subtraction(bb,fac,d);
+        let va = real_value(*a);
+        let vb = real_value(*b);
+        let vc = real_value(*c);
+        let vf = real_value(four);
+        assert(vf == lra_rat_value((4int,1int)));
+        assert(lra_rat_value((4int,1int)) == 4real) by (nonlinear_arith);
+        assert(real_value(d) == vb*vb-4real*va*vc) by (nonlinear_arith)
+            requires vf == 4real, real_value(bb) == vb*vb, real_value(fa) == vf*va,
+                real_value(fac) == real_value(fa)*vc, real_value(d) == real_value(bb)-real_value(fac);
+    }
+    if matches!(sign_d, Sign3::Pos) {
+        if matches!(op, CmpOp::Eq) {
+            let _root = d.exact_sqrt()?;
+            proof {
+                assert(rat_eq(d.view_rat(),rat_mul(_root.view_rat(),_root.view_rat())));
+                lemma_real_product(_root,_root,d);
+                let av = real_value(*a);
+                let bv = real_value(*b);
+                let sv = real_value(_root);
+                let dv = real_value(d);
+                let witness = (sv-bv)/(2real*av);
+                lemma_quadratic_completed_square(poly.coeffs@,witness,dv);
+                let f = nra_eval_poly_spec(poly.coeffs@,witness);
+                let t = 2real*av*witness+bv;
+                assert(f == 0real) by (nonlinear_arith)
+                    requires av != 0real, sv*sv == dv, witness == (sv-bv)/(2real*av),
+                        t == 2real*av*witness+bv, 4real*av*f == t*t-dv;
+                assert(bool_nra_eval_spec(*phi,witness));
+            }
+            return Some(true);
+        }
+        proof {
+            let cs = poly.coeffs@;
+            let av = real_value(*a);
+            let bv = real_value(*b);
+            let dv = real_value(d);
+            let vertex = -bv / (2real*av);
+            let outside = (dv + 1real - bv) / (2real*av);
+            lemma_quadratic_completed_square(cs,vertex,dv);
+            lemma_quadratic_completed_square(cs,outside,dv);
+            let fv = nra_eval_poly_spec(cs,vertex);
+            let fo = nra_eval_poly_spec(cs,outside);
+            assert(4real*av*fv == -dv && 4real*av*fo == (dv+1real)*(dv+1real)-dv)
+                by (nonlinear_arith) requires av != 0real, vertex == -bv/(2real*av),
+                    outside == (dv+1real-bv)/(2real*av),
+                    4real*av*fv == (2real*av*vertex+bv)*(2real*av*vertex+bv)-dv,
+                    4real*av*fo == (2real*av*outside+bv)*(2real*av*outside+bv)-dv;
+            assert(real_sign(fv) == neg_sign_spec(leading) && real_sign(fo) == leading)
+                by (nonlinear_arith) requires av != 0real, dv > 0real, leading == real_sign(av),
+                    4real*av*fv == -dv, 4real*av*fo == (dv+1real)*(dv+1real)-dv;
+            assert(bool_nra_eval_spec(*phi,vertex) || bool_nra_eval_spec(*phi,outside));
+        }
+        return Some(true);
+    }
+    let leading_satisfies = cmp_holds_sign(*op,leading);
+    let has_double_root = matches!(sign_d, Sign3::Zero);
+    let zero_satisfies = has_double_root && cmp_holds_sign(*op,Sign3::Zero);
+    proof {
+        let cs = poly.coeffs@;
+        let av = real_value(*a);
+        let bv = real_value(*b);
+        let dv = real_value(d);
+        assert(av != 0real && dv <= 0real && has_double_root == (dv == 0real));
+        assert forall|z: real| #[trigger] bool_nra_eval_spec(*phi,z) implies
+            leading_satisfies || zero_satisfies by {
+            lemma_quadratic_completed_square(cs,z,dv);
+            let f = nra_eval_poly_spec(cs,z);
+            let t = 2real*av*z+bv;
+            assert(4real*av*f >= 0real && (f == 0real ==> dv == 0real))
+                by (nonlinear_arith) requires 4real*av*f == t*t-dv, dv <= 0real;
+            assert(real_sign(f) == Sign3::Zero || real_sign(f) == leading)
+                by (nonlinear_arith) requires av != 0real, 4real*av*f >= 0real, leading == real_sign(av);
+        }
+        let vertex = -bv / (2real*av);
+        let sample = vertex + 1real;
+        if zero_satisfies {
+            lemma_quadratic_completed_square(cs,vertex,dv);
+            let f = nra_eval_poly_spec(cs,vertex);
+            assert(f == 0real) by (nonlinear_arith)
+                requires av != 0real, vertex == -bv/(2real*av), dv == 0real,
+                    4real*av*f == (2real*av*vertex+bv)*(2real*av*vertex+bv)-dv;
+            assert(bool_nra_eval_spec(*phi,vertex));
+        }
+        if leading_satisfies {
+            lemma_quadratic_completed_square(cs,sample,dv);
+            let f = nra_eval_poly_spec(cs,sample);
+            assert(real_sign(f) == leading)
+                by (nonlinear_arith) requires av != 0real, sample == vertex+1real,
+                vertex == -bv/(2real*av), dv <= 0real, leading == real_sign(av),
+                4real*av*f == (2real*av*sample+bv)*(2real*av*sample+bv)-dv;
+            assert(bool_nra_eval_spec(*phi,sample));
+        }
+        if nra_decide_1_spec(*phi) {
+            let z = choose|z: real| bool_nra_eval_spec(*phi,z);
+            assert(leading_satisfies || zero_satisfies);
+        }
+    }
+    Some(leading_satisfies || zero_satisfies)
+}
+
 /// Complete 1D real-algebraic decision procedure (`CRV.nraDecide1`, `CRV.nraDecide1_sound`).
-#[verifier::external_body]
+#[verifier::spinoff_prover]
 pub fn nra_decide_1(phi: &BoolNRA) -> (res: Result<bool, NraEvalError>)
     ensures
         bool_nra_wf_spec(*phi) ==> res == Ok(nra_decide_1_spec(*phi)),
 {
-    nra_decide_1_impl(phi)
+    if !bool_nra_is_wf(phi) {
+        return Err(NraEvalError::Compile(CompileError::MalformedInterval));
+    }
+    if let Some(decided) = try_decide_affine_nra(phi) {
+        return Ok(decided);
+    }
+    if crate::nra_interval_filter::has_tail_witness(phi) {
+        return Ok(true);
+    }
+    let mut trial = 0usize;
+    while trial < 3
+        invariant
+            trial <= 3, bool_nra_wf_spec(*phi),
+            trial > 0 ==> !bool_nra_eval_spec(*phi, 0real),
+            trial > 1 ==> !bool_nra_eval_spec(*phi, 1real),
+            trial > 2 ==> !bool_nra_eval_spec(*phi, -1real),
+        decreases 3 - trial,
+    {
+        let witness = match trial {
+            0 => ExactRat::zero(),
+            1 => ExactRat::one(),
+            _ => ExactRat::from_i64(-1),
+        };
+        proof {
+            let n = if trial == 0 { 0int } else if trial == 1 { 1int } else { -1int };
+            assert(real_value(witness) == n as real) by (nonlinear_arith)
+                requires witness.view_rat() == (n,1int);
+        }
+        if phi.eval_rat_wf(&witness) {
+            assert(nra_decide_1_spec(*phi));
+            return Ok(true);
+        }
+        trial += 1;
+    }
+    if let Some(decided) = try_decide_quadratic_by_discriminant(phi) {
+        return Ok(decided);
+    }
+    if has_coefficient_profiles(phi) {
+        proof {
+            if nra_decide_1_spec(*phi) {
+                let z = choose|z: real| bool_nra_eval_spec(*phi,z);
+                let witness = if z == 0real { 0real } else if z > 0real { 1real } else { -1real };
+                lemma_profiled_formula_sign(*phi,z,witness);
+                assert(!bool_nra_eval_spec(*phi,witness));
+                assert(false);
+            }
+        }
+        return Ok(false);
+    }
+    proof {
+        if bool_nra_linear_spec(*phi) { lemma_linear_is_affine(*phi); }
+    }
+    decide_sturm_residual(phi)
 }
+
+#[verifier::external_body]
+pub(crate) fn decide_sturm_residual(phi: &BoolNRA) -> (res: Result<bool, NraEvalError>)
+    requires
+        bool_nra_wf_spec(*phi),
+        !bool_nra_linear_spec(*phi),
+        !bool_nra_eval_spec(*phi, 0real),
+        !bool_nra_eval_spec(*phi, 1real),
+        !bool_nra_eval_spec(*phi, -1real),
+        !crate::nra_interval_filter::tail_sign_spec(*phi, true),
+        !crate::nra_interval_filter::tail_sign_spec(*phi, false),
+    ensures res == Ok(nra_decide_1_spec(*phi)),
+{
+    nra_decide_1_sturm(phi).ok_or(NraEvalError::Compile(CompileError::MalformedInterval))
+}
+
 
 } // verus!
 
@@ -4938,9 +5448,7 @@ pub fn try_isolate_ordered_real_roots(p: &UniPolyRat) -> Option<Vec<AlgebraicRoo
             exact_roots.push(r);
             break;
         }
-        let bound = sq.cauchy_bound();
-        let lo = bound.neg();
-        let hi = bound;
+        let (lo, hi) = checked_root_search_bounds(&sq);
         let chain = sq.sturm_chain();
         let va = sturm_variations(&chain, &lo)?;
         let vb = sturm_variations(&chain, &hi)?;
@@ -5612,19 +6120,82 @@ fn nra_decide_1_sturm(phi: &BoolNRA) -> Option<bool> {
     Some(false)
 }
 
-fn nra_decide_1_impl(phi: &BoolNRA) -> Result<bool, NraEvalError> {
-    if !phi.is_wf() {
-        return Err(NraEvalError::Compile(CompileError::MalformedInterval));
-    }
-    if let Some(decided) = try_decide_affine_nra(phi) {
-        return Ok(decided);
-    }
-    nra_decide_1_sturm(phi).ok_or(NraEvalError::Compile(CompileError::MalformedInterval))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_witness_uses_one_direction_for_the_entire_formula() {
+        let c = ExactRat::from_i64;
+        let atom = |coeffs: [i64; 4]| BoolNRA::Atom {
+            poly: UniPolyRat { coeffs: coeffs.into_iter().map(c).collect() },
+            op: CmpOp::Gt,
+        };
+        let positive_tail = BoolNRA::Conj(
+            Box::new(atom([-100, 0, 0, 1])),
+            Box::new(atom([-1000, -5, 0, 3])),
+        );
+        let negative_tail = BoolNRA::Conj(
+            Box::new(atom([-100, 0, 0, -1])),
+            Box::new(BoolNRA::Disj(
+                Box::new(atom([-1000, 5, 0, -3])),
+                Box::new(BoolNRA::Guard(false)),
+            )),
+        );
+        let incompatible_tails = BoolNRA::Conj(
+            Box::new(atom([-100, 0, 0, 1])),
+            Box::new(atom([-100, 0, 0, -1])),
+        );
+        for formula in [&positive_tail, &negative_tail] {
+            for z in [c(-1), c(0), c(1)] {
+                assert!(!formula.eval_rat_wf(&z));
+            }
+            assert!(crate::nra_interval_filter::has_tail_witness(formula));
+            assert_eq!(nra_decide_1(formula), Ok(true));
+        }
+        assert!(!crate::nra_interval_filter::has_tail_witness(&incompatible_tails));
+        assert_eq!(nra_decide_1(&incompatible_tails), Ok(false));
+    }
+
+    #[test]
+    fn quadratic_decision_exercises_discriminant_and_rational_roots() {
+        let quadratic = |coeffs: [i64; 3], op| BoolNRA::Atom {
+            poly: UniPolyRat { coeffs: coeffs.into_iter().map(ExactRat::from_i64).collect() },
+            op,
+        };
+        for (coeffs, op, expected) in [
+            ([1, -2, 2], CmpOp::Eq, false),
+            ([-1, 2, -2], CmpOp::Lt, true),
+            ([9, -6, 1], CmpOp::Eq, true),
+            ([9, -6, 1], CmpOp::Lt, false),
+            ([-9, 6, -1], CmpOp::Lt, true),
+            ([-9, 6, -1], CmpOp::Gt, false),
+            ([-2, 0, 1], CmpOp::Gt, true),
+            ([2, 0, -1], CmpOp::Gt, true),
+        ] {
+            let formula = quadratic(coeffs, op);
+            assert_eq!(try_decide_quadratic_by_discriminant(&formula), Some(expected));
+            assert_eq!(nra_decide_1(&formula), Ok(expected));
+        }
+        // A noninteger rational root and a root requiring arbitrary precision both
+        // use the checked path. Neither formula is true at 0, 1, or -1.
+        let rational_roots = quadratic([2, -11, 12], CmpOp::Eq);
+        assert_eq!(try_decide_quadratic_by_discriminant(&rational_roots), Some(true));
+        let big = ExactRat::from_i128(i128::MAX);
+        let big_square = big.mul(&big);
+        let big_roots = BoolNRA::Atom {
+            poly: UniPolyRat { coeffs: vec![big_square.neg(), ExactRat::zero(), ExactRat::one()] },
+            op: CmpOp::Eq,
+        };
+        assert_eq!(try_decide_quadratic_by_discriminant(&big_roots), Some(true));
+        assert_eq!(nra_decide_1(&big_roots), Ok(true));
+        let unreduced = ExactRat::Small { num: 18, den: 8 };
+        let sqrt = unreduced.exact_sqrt().unwrap();
+        assert!(sqrt.eq_rat(&ExactRat::new(3, 2)));
+        let two_roots = quadratic([-2, 0, 1], CmpOp::Eq);
+        assert_eq!(try_decide_quadratic_by_discriminant(&two_roots), None);
+        assert_eq!(nra_decide_1(&two_roots), Ok(true));
+    }
 
     #[test]
     fn affine_boolean_cells_include_roots_open_intervals_and_tails() {

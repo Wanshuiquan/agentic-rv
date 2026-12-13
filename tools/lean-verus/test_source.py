@@ -97,3 +97,20 @@ def check_fallible_change(records, work):
     if expected == original or actual[key]["code"] != expected:
         raise binding.BindingError("the Lean result split did not reach the generated LRA contract")
     print("Lean environment split change propagated to verified LRA contract")
+
+
+def check_projection_dispatch(work):
+    """Treating an existential over the reals as a closed node must break the proof."""
+    source = HERE / "NraPlan.lean"
+    body = source.read_text()
+    arm = "| _, .exR _ => false"
+    if body.count(arm) != 1:
+        raise binding.BindingError("NRA projection dispatch mutation no longer matches")
+    with tempfile.TemporaryDirectory(dir=work) as folder:
+        (Path(folder) / source.name).write_text(body.replace(arm, "| _, .exR _ => true"))
+        run = subprocess.run(["lean", source.name], cwd=folder, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if run.returncode == 0 or "case exR" not in run.stdout or "unsolved goals" not in run.stdout:
+        raise binding.BindingError("expected the ExR case of projectionFree_eq to fail\n"
+                                   + run.stdout[:1000])
+    print("Lean rejected projection-free dispatch for a real existential")
