@@ -210,13 +210,13 @@ sed -i '/^fn project_on_zero_slice(/,/^}/s/^    found$/    Some(false)/' "$proje
 expect_rejection lia_compiler 'found.is_some() ==> forall|t: IntIndexedTrace' zero-slice project_on_zero_slice
 cp "$mutant/pristine/lia_compiler.rs" "$project"
 
-for kind in lra nra; do
-    if [[ $kind == lra ]]; then module=compiler; else module=nra_compiler; fi
-    file="$mutant/crates/crv-core/src/$module.rs"
-    sed -i "/^pub fn ${kind}_query_is_wf(/,/^}/s/^    true$/    false/" "$file"
-    expect_rejection "$module" "b == ${kind}_query_wf_spec(*q)" "$kind-query" "${kind}_query_is_wf"
-    cp "$mutant/pristine/$module.rs" "$file"
-done
+sed -i '/^pub fn lra_query_is_wf(/,/^}/s/^    true$/    false/' "$compiler"
+expect_rejection compiler 'b == lra_query_wf_spec(*q)' lra-query lra_query_is_wf
+cp "$mutant/pristine/compiler.rs" "$compiler"
+
+sed -i '/^pub fn nra_query_is_wf(/,/^}/s/^    nra_query_validate(q).is_some()$/    nra_query_validate(q).is_none()/' "$nra"
+expect_rejection nra_compiler 'b == nra_query_wf_spec(*q)' nra-query nra_query_is_wf
+cp "$mutant/pristine/nra_compiler.rs" "$nra"
 
 filter="$mutant/crates/crv-core/src/nra_interval_filter.rs"
 sed -i '/^pub fn tail_sign_at_inf(/,/^}/s/Ok(eval_tail(phi, positive_inf))/Ok(eval_tail(phi, !positive_inf))/' "$filter"
