@@ -1,5 +1,7 @@
 # 从 Lean 生成 crv-core 的 Verus 接口与规格
 
+[原型状态与未完成工作](STATUS.md) 记录剩余两项 NRA 证明、规格翻译的可信边界，以及与主分支实现和复杂度结论对照时需要补充的证据。
+
 编译器读取 Lean 检查过的定义和定理类型，按登记的 Rust 类型、方法和借用规则生成 Verus 声明。它能生成完整的 `spec fn` 和带有合约的 `exec`、`proof fn` 接口。Rust 实现、Verus 证明体和循环不变量留在 [crv-core](../../crv-rust/crates/crv-core/src) 中。Cargo 和 Verus 共用同一份可执行代码。规格翻译只用本地规则，不调用 LLM 或外部服务。
 
 [覆盖清单](COVERAGE.md) 给出每个已接入符号的 Lean 来源，以及逐模块的分母。普通 Rust 函数、已有 `external_body` 和无解释规格单独计数。主表只统计公开与受限公开声明。外部函数变动表另计私有执行函数。索引器不展开其他宏。七个私有执行合约在 [baseline.py](baseline.py) 中逐名登记，绑定器会拒绝其他私有目标、可见性变化，以及将已登记函数改回外部实现。
