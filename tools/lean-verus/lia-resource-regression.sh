@@ -65,4 +65,4 @@ PY
         lia_compiler::resource_regression:: \
         --test-threads=1
 ) 2>&1 | tee run.log
-grep -Fq 'test result: ok. 5 passed;' run.log
+grep -Fq 'test result: ok. 6 passed;' run.log

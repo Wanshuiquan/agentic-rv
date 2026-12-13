@@ -18,6 +18,7 @@ pub mod iter_json;
 pub mod lia_compiler;
 pub mod lia_rqc;
 pub mod lia_rqc_philly;
+mod locality;
 pub mod lra_rqc_philly;
 pub mod nra_compiler;
 pub mod nra_interval_filter;

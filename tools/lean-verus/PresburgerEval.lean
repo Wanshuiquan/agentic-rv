@@ -45,7 +45,7 @@ private def call (name : String) (values : List String) : String :=
 
 private def wrapped (s : String) : String := "(" ++ s ++ ")"
 
-private def inDomain (ix : String) : String := "lo <= " ++ ix ++ " < hi"
+private def inDomain (ix : String) : String := "#[trigger] presburger_int_range(" ++ ix ++ ",lo,hi)"
 
 private def metaIsFin (e : Expr) : Bool := e.isAppOfArity ``Fin 1
 
@@ -132,7 +132,10 @@ private partial def lower (env : Env) (raw : Expr) : MetaM String := do
       if metaIsFin tp || tp.isConstOf ``Int then
         let key := (← xs[0]!.fvarId!.getDecl).userName.getString!
         let value ← lower (← bind env xs[0]! key) body
-        let guard := if metaIsFin tp then inDomain key ++ " && " else ""
+        let guard := if metaIsFin tp then inDomain key ++ " && "
+          else if value.contains ("seq![" ++ key ++ "]") then
+            "#![trigger Seq::<int>::empty().push(" ++ key ++ ")] "
+          else ""
         return wrapped ("exists|" ++ key ++ ": int| " ++ guard ++ value)
       if ← isProp tp then
         -- A proof witness only supplies the bound for Fin.mk. The underlying
@@ -545,6 +548,24 @@ private def emitSliceContracts : MetaM Unit := do
        "    ensures found.is_some() ==> forall|t: IntIndexedTrace, i: int, lo: int, hi: int|\n" ++
        "        #[trigger] presburger_eval_affine_query(*f,t,i,lo,hi,axis_values(env@)),")
 
+private def emitRebase (s : Slot) (name : String) : MetaM Unit := do
+  let ev := s.target
+  LeanVerus.emit "lia_compiler" "" name "proof" (``compiledBounds_rebase).toString
+    ("pub(crate) proof fn " ++ name ++ "(
+    f: " ++ s.type.getString! ++ ", t: IntIndexedTrace, w: IntIndexedTrace, i: int, lo: int, hi: int, env: Seq<int>,
+)
+    requires
+        t.wf_spec(),
+        w.wf_spec(),
+        0 <= lo <= i < hi <= t.ts_spec().len(),
+        w.base_idx_spec() == t.base_idx_spec() + lo,
+        w.ts_spec() == t.ts_spec().subrange(lo, hi),
+        w.snapshots_spec() == t.snapshots_spec().subrange(lo, hi),
+    ensures
+        " ++ ev ++ "(f, t, i, lo, hi, env)
+            == " ++ ev ++ "(f, w, i - lo, 0, hi - lo, env),
+    decreases f,")
+
 run_meta do
   let accepted := [``propext, ``Classical.choice, ``Quot.sound]
   for n in [``compiledBounds_rebase, ``compiledSat_iff, ``planSat_iff, ``planSat_sound, ``planEvalResult_iff,
@@ -557,7 +578,28 @@ run_meta do
       ``liaStreamOuterSamples_length] do
     let axioms := (← Lean.collectAxioms n).filter fun a => !accepted.contains a
     unless axioms.isEmpty do throwError "unexpected axioms in {n}: {axioms}"
+  emit "presburger_int_range" (``compiledBounds_rebase).toString
+    "(i: int, lo: int, hi: int) -> bool {\n    lo <= i < hi\n}"
   slots.forM emitSemantics
+  for s in slots do
+    if s.type == ``CRV.IntFormula then emitRebase s "lemma_int_formula_rebase"
+    if s.type == ``CRV.LiaQueryPlan then emitRebase s "lemma_lia_affine_query_rebase"
+    if s.type == ``CRV.LiaExecutableQuery then emitRebase s "lemma_lia_executable_query_rebase"
+  LeanVerus.emit "locality" "" "lemma_int_formula_window_local" "proof" (``CRV.IntFormula.int_horizon_locality).toString
+    "pub(crate) proof fn lemma_int_formula_window_local(
+    f: IntFormula, t: IntIndexedTrace, i: usize, env: Seq<ExactInt>,
+    past: ExactRat, future: ExactRat, lo: int, hi: int,
+)
+    requires
+        int_formula_intervals_wf_spec(f), int_formula_guarded_adom_spec(f),
+        t.wf_spec(), i < t.ts_spec().len(), past.wf(), future.wf(),
+        presburger_horizon(f).0.is_some(), presburger_horizon(f).1.is_some(),
+        rat_eq(presburger_horizon(f).0.unwrap(),past.view_rat()),
+        rat_eq(presburger_horizon(f).1.unwrap(),future.view_rat()),
+        window_bounds(t.ts_spec(),i as int,past,future,lo,hi),
+    ensures
+        presburger_eval_formula(f,t,i as int,lo,hi,env.map_values(|v: ExactInt| v.view_int()))
+            == eval_lia_spec(f,t,i,env),"
   emitSlope
   emitEnvAt
   emitRowsFor
@@ -569,5 +611,47 @@ run_meta do
   emitTryEvalContract
   emitUnitElimination
   emitSliceContracts
+  LeanVerus.emit "lia_compiler" "" "clone_int_poly" "exec" (``CRV.IntPoly).toString
+    "pub(crate) fn clone_int_poly(p: &IntPoly) -> (out: IntPoly)
+    ensures out == *p,"
+  LeanVerus.emit "lia_rqc_philly" "" "check_lia_source" "exec" (``CRV.compileLIA).toString
+    "pub(crate) fn check_lia_source(f: &IntFormula) -> (res: Result<(ExactRat, ExactRat, usize), LiaCompileError>)
+    ensures
+        if !int_formula_intervals_wf_spec(*f) {
+            res == Err(LiaCompileError::MalformedInterval)
+        } else if !int_formula_moduli_valid_spec(*f) {
+            res == Err(LiaCompileError::InvalidModulus)
+        } else if !int_formula_guarded_adom_spec(*f) {
+            res == Err(LiaCompileError::UnguardedAdom)
+        } else if !presburger_horizon(*f).0.is_some() || !presburger_horizon(*f).1.is_some() {
+            res == Err(LiaCompileError::UnboundedHorizon)
+        } else {
+            res.is_ok()
+        },
+        match res {
+            Ok((past, future, need)) => past.wf() && future.wf()
+                && rat_le(rat_zero(), past.view_rat())
+                && rat_le(rat_zero(), future.view_rat())
+                && (match presburger_horizon(*f) {
+                    (Some(p), Some(q)) => rat_eq(p, past.view_rat()) && rat_eq(q, future.view_rat()),
+                    _ => false,
+                })
+                && int_formula_intervals_wf_spec(*f)
+                && int_formula_moduli_valid_spec(*f)
+                && int_formula_guarded_adom_spec(*f)
+                && need as nat == int_formula_min_env_spec(*f),
+            Err(_) => true,
+        },"
+  LeanVerus.emit "lia_rqc_philly" "" "compile_lia_leaf" "exec" (``CRV.compileLIA).toString
+    "pub(crate) fn compile_lia_leaf(f: &IntFormula) -> (out: Result<Option<LiaQueryPlan>, LiaCompileError>)
+    requires
+        *f is Tp || *f is Rel || *f is Atom,
+        int_formula_moduli_valid_spec(*f),
+    ensures
+        match out {
+            Ok(Some(q)) => forall|t: IntIndexedTrace, i: int, lo: int, hi: int, env: Seq<int>|
+                #[trigger] presburger_eval_affine_query(q,t,i,lo,hi,env) == presburger_eval_formula(*f,t,i,lo,hi,env),
+            _ => true,
+        },"
 
 end LeanVerus.Presburger

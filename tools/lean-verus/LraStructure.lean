@@ -453,5 +453,14 @@ run_meta do
   emitHorizonHelper "lra_horizon_max" ``CRV.Horizon.max
   emitUpperSpan
   emitPolyConstant
+  LeanVerus.emit "formula" "CoreFormula" "horizon_wf" "exec" (``CRV.horizon).toString
+    "pub(crate) fn horizon_wf(&self) -> (out: HorizonPair)
+    requires core_formula_all_wf_spec(*self),
+    ensures
+        out.wf(),
+        match out.past { Some(p) => Some(lra_rat_value(p.view_rat())), None => None }
+            == lra_formula_horizon(lra_formula_view(*self)).0,
+        match out.future { Some(f) => Some(lra_rat_value(f.view_rat())), None => None }
+            == lra_formula_horizon(lra_formula_view(*self)).1,"
 
 end LeanVerus.LraStructure

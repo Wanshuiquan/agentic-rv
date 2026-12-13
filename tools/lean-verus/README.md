@@ -2,7 +2,7 @@
 
 编译器读取 Lean 检查过的定义和定理类型，按登记的 Rust 类型、方法和借用规则生成 Verus 声明。它能生成完整的 `spec fn` 和带有合约的 `exec`、`proof fn` 接口。Rust 实现、Verus 证明体和循环不变量留在 [crv-core](../../crv-rust/crates/crv-core/src) 中。Cargo 和 Verus 共用同一份可执行代码。规格翻译只用本地规则，不调用 LLM 或外部服务。
 
-[覆盖清单](COVERAGE.md) 给出每个已接入符号的 Lean 来源，以及逐模块的分母。普通 Rust 函数、已有 `external_body` 和无解释规格单独计数。主表只统计公开与受限公开声明。外部函数变动表另计私有执行函数。索引器不展开其他宏。八个私有执行合约在 [baseline.py](baseline.py) 中逐名登记，绑定器会拒绝其他私有目标、可见性变化，以及将已登记函数改回外部实现。
+[覆盖清单](COVERAGE.md) 给出每个已接入符号的 Lean 来源，以及逐模块的分母。普通 Rust 函数、已有 `external_body` 和无解释规格单独计数。主表只统计公开与受限公开声明。外部函数变动表另计私有执行函数。索引器不展开其他宏。七个私有执行合约在 [baseline.py](baseline.py) 中逐名登记，绑定器会拒绝其他私有目标、可见性变化，以及将已登记函数改回外部实现。
 
 目前覆盖所有已索引的公开和受限公开 Verus 规格、执行函数合约、证明函数合约和外部函数合约。登记的直接来源分为原工程、工具内的 Lean 模型与定理、Lean 库声明。工具内的模型负责表示约定、错误优先级等工程语义。每一类都可能用到手写的翻译规则。
 
@@ -44,14 +44,18 @@
 
 ## 查询、投影和区间滤波
 
-与 `c3886fd` 相比，24 个外部函数中有 10 个原函数改由 Verus 检查，另有两个只负责构造原生数值的私有函数已删除。当前 12 个外部函数均有 Lean 生成合约。绑定器按字节只读核对这些合约，连 `write` 也不能改写。检查还会拒绝新增外部函数、丢失原有公开接口、把接口移到普通 Rust，或漏掉已登记的生成来源。删除的私有函数不计入实现证明。
+相对 `065fd7f`，5 个编译入口、两个 Philly 折叠和 LRA 求值入口的执行体通过 Verus，剩余 4 个外部函数都有 Lean 生成合约。绑定器按字节只读核对这些合约，连 `write` 也不能改写。检查还会拒绝新增外部函数、丢失原有公开接口、把接口移到普通 Rust，或漏掉已登记的生成来源。
 
 | 运行路径 | 已检查的性质 | 仍需验证的实现 |
 |---|---|---|
-| LRA | 查询结构、系数良构、`eval_plan` 封装 | `compile_lra`、`try_eval_plan` |
-| LIA | 参数矩阵的周期和样本数限制、查询工作栈的单步转换、单侧单位不等式与零切片的整数见证、`eval_lia_plan` 封装 | `lia_query_is_wf` 中的仿射形状分析、`compile_lia`、`try_eval_lia_plan` |
-| 两类 Philly | 线性检查、绑定作用域、求值入口的错误顺序和每个事件的快照条件。LRA 还检查了线性原子提取 | 两个 `rqc_collapse_*` 和两个 `compile_*_philly_rqc`。求值复用各自下层计划求值合约 |
-| NRA | 查询良构、环境长度、执行前的窗口切片、精确有理点采样、区间滤波的确定结论 | `compile_nra`、`eval_nra_plan`、`nra_decide_1`，涉及符号消元和实根隔离 |
+| LRA | `compile_lra`、仿射与参数矩阵的语义、查询良构、环境宽度、时间窗、求值前置检查、参数矩阵的实例化和一维实数判定、`try_eval_plan` 的一般仿射查询实例化、虚拟代入和时序执行 | 批量入口的调度 |
+| LIA | `compile_lia`、仿射与参数矩阵、互补上下界、参数周期与样本数、单侧单位不等式和零切片见证、求值前置检查、有界周期的一维切点判定 | `lia_query_is_wf` 的一般仿射摘要和投影、`try_eval_lia_plan` 的 Cooper 消元与执行 |
+| 两类 Philly | `compile_lra_philly_rqc`、`compile_lia_philly_rqc`、输入检查、窗口内语义和错误顺序。两条折叠路径均已证明变量分离、候选完备性、代入、嵌套消元和错误条件。整数路径还证明了缩放和整除约束 | 编译后的通用求值入口，见 LRA、LIA 两行 |
+| NRA | `compile_nra`、查询良构、环境长度、有理多项式与原子求值、布尔短路、精确有理点采样、区间滤波的确定结论、稠密多项式加减乘、Horner 求值、有理根剥离、部分 Sturm 与多项式除法步骤 | `eval_nra_plan` 的嵌套消元和执行、`nra_decide_1` 的一般实根隔离及覆盖 |
+
+[locality.rs](../../crv-rust/crates/crv-core/src/locality.rs) 证明按过去和未来跨度截取窗口后，锚点处的语义保持不变。实数与整数两条路径都覆盖活动域量词、相同时间戳、双向时序算子和切片中的全局事件编号。批量入口和普通 Rust 方法不自动继承单锚点的 Verus 证明。
+
+通用编译器在显式工作栈上构造计划。LRA 和 LIA 直接保留投影，NRA 保留实数量词。旧的作用域收紧与部分编译期消元不再是这些入口的必经路径。LIA 在编译时折叠相同表达式上的互补非严格不等式，并为消掉的自由变量补足环境需求。NRA 的求值器对单个原子中统一的高次幂按奇偶性降次。小型 NRA 计划在首次通过校验后可缓存与环境和轨迹无关的符号投影，降次与缓存仍依赖求值入口的可信合约。推迟消元可能改变重复求值成本、计划的形状以及 LIA 周期预算的判定时机。生成的通用编译合约约束成功结果，未证明所有输入的接受集合或资源成本与旧版相同。
 
 [PresburgerEvalModel.lean](PresburgerEvalModel.lean) 证明，对缩放后只含同向单位不等式与不等关系的合取或析取，任意正周期都有一个满足公式的整数倍。Verus 证明 `unit_has_unbounded_solution` 成功时，每个环境都有这样的倍数。未命中该充分条件时仍走通用投影逻辑。原实现对两个嵌套投影下的 256 条同向约束预留 8,405,248 项，在 192 MiB 地址空间限制下返回 `ModulusPeriodOverflow`。现在该查询直接得到真值。
 
@@ -79,7 +83,7 @@ Lean 的 `liaStreamTwo_exists` 证明两层存在量词的等价变换。`liaStr
 | `./tools/lean-verus/run.sh check` | 生成、解析并比较生产声明及覆盖清单。出现差异时输出 diff 并返回非零。 |
 | `./tools/lean-verus/run.sh write` | 通过签名和范围检查后，原位更新受管理的声明和清单。保留执行体与证明体。 |
 | `./tools/lean-verus/run.sh test` | 运行 check、覆盖完整性检查、Lean 输入变更测试、Rust 解析测试和 Python 绑定测试。 |
-| `./tools/lean-verus/run.sh verify` | 运行 test、`cargo verus verify -p crv-core`、23 个错误实现的反例测试和 `cargo test -p crv-core`。 |
+| `./tools/lean-verus/run.sh verify` | 运行 test、`cargo verus verify -p crv-core`、31 个错误实现的反例测试和 `cargo test -p crv-core`。 |
 | `./tools/lean-verus/lia-resource-regression.sh` | 在 Linux 上独立复核受限内存的整数投影样例。 |
 
 Linux 环境需要 Bash、Python 3.10+、Elan、[项目指定的 Lean](../../formalization/crv-lean/lean-toolchain)、Rust 2024 工具链、Cargo 和仓库的共享 Mathlib 构建缓存。先按根目录 [AGENTS.md](../../AGENTS.md) 准备 `formalization/.lake/packages`。Rust 索引器有独立的 [Cargo.lock](index/Cargo.lock)，首次构建可能需要下载依赖。已有缓存时可以设 `CARGO_NET_OFFLINE=true`。验证还需仓库 [Rust 环境](../../crv-rust/README.md) 的 Verus、Z3 和路径依赖。脚本优先使用 `dependency/verus-0.2026.09.20-x86-linux`。
@@ -98,7 +102,7 @@ ensures
 
 系数为零时，常量判定必须与比较结果一致。非零时，比较方向取决于系数的符号，阈值必须等于 B/A。规格通过整数交叉乘积表示等式，允许同一有理数使用不同分母。[NumericSignSplitModel.lean](NumericSignSplitModel.lean) 在正分母前提下证明了该关系的 Lean 模型等价于原函数，并复用了原有实数语义定理。这个证明没有覆盖生成的 Rust 文本或 `BigRat` 的实际内存表示。
 
-[test_source.py](test_source.py) 在隔离副本中把 Lean 模型 `Interval.wf` 中左右边界判定的 `∧` 改为 `∨`，重新编译这个模块，并要求生成的 Verus 表达式从 `&&` 变成 `||`。另一项测试在 Lean 中把有理数比较的“小于”分支改写为交换左右参数的“大于”，并检查生成合约中对应分支的运算符及投影下标。交换 Lean 排序成员等价式的左右两侧时，整数和有理数的两条包含断言也必须交换顺序。交换 Lean 环境长度判定的两个分支时，生成的只读 LRA 执行合约也要交换这两项。各 Lean 入口还在编译时检查不支持的实例、缺少的构造器、布尔优先级等情况。
+[test_source.py](test_source.py) 在隔离副本中把 Lean 模型 `Interval.wf` 中左右边界判定的 `∧` 改为 `∨`，重新编译这个模块，并要求生成的 Verus 表达式从 `&&` 变成 `||`。另一项测试在 Lean 中把有理数比较的“小于”分支改写为交换左右参数的“大于”，并检查生成合约中对应分支的运算符及投影下标。交换 Lean 排序成员等价式的左右两侧时，整数和有理数的两条包含断言也必须交换顺序。交换 Lean 环境长度判定的两个分支时，生成的LRA 执行合约也要交换这两项。各 Lean 入口还在编译时检查不支持的实例、缺少的构造器、布尔优先级等情况。
 
 [verify.sh](verify.sh) 在临时工作区注入错误实现，涵盖算术、归并、快照、变量作用域、查询和线性判定、事件时间检查、整数投影、无穷远方向和网格缺口。每个变体都必须在指定的生成后置条件处被 Verus 拒绝。编译失败或其他错误不能代替该检查。日志保存在 `verify.log`、`mutant-*.log` 和 `tests.log`。
 

@@ -506,5 +506,9 @@ run_meta do
       ``separateRel_clamp, ``argsContain_index, ``replaceArgument_index] ++ records.map (·.source) do
     checkAxioms source
   for record in records do record.print
+  LeanVerus.emit "compiler" "" "lra_source_guarded" "exec" wrapper.source.toString
+    "pub(crate) fn lra_source_guarded(formula: &CoreFormula) -> (ok: bool)
+    ensures
+        ok == core_formula_guarded_adom_spec(*formula),"
 
 end LeanVerus.LraSeparation

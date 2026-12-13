@@ -212,6 +212,15 @@ private def emitPhilly (layout : PhillyLayout) : MetaM Unit := do
 
 run_meta do
   plans.forM emitPlan
+  for layout in plans do
+    if layout.leanPlan != ``CRV.NraCTRAPlan then
+      let name := if layout.leanPlan == ``CRV.CTRAPlan then "build_lra_ctra" else "build_lia_ctra"
+      let fields := planFields layout.query
+      let inputs := fields.map fun x => x.rustName ++ ": " ++ x.rustType
+      let posts := fields.map fun x => "        out." ++ x.specName ++ "() == " ++ x.rustName ++ ","
+      LeanVerus.emit layout.moduleName "" name "exec" (``Plan.mk).toString
+        ("pub(crate) fn " ++ name ++ "(" ++ String.intercalate ", " inputs ++ ")\n" ++
+          "    -> (out: " ++ layout.owner ++ ")\n    ensures\n" ++ String.intercalate "\n" posts)
   philly.forM emitPhilly
 
 end LeanVerus.Plans

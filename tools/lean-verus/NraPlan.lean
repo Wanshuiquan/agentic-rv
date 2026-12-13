@@ -1,4 +1,5 @@
 import Emit
+import NumericModel
 import RealEnv
 import CrvBlock6.RqcNRA
 
@@ -262,7 +263,7 @@ private def checkCompiledSemantics : MetaM Unit := do
     for actual in sat, expected in #[xs[0]!, xs[1]!, xs[5]!, xs[6]!, xs[7]!, xs[2]!] do
       same actual expected
 
-private def externalCompile : MetaM Unit := do
+private def emitCompile : MetaM Unit := do
   checkCompiledSemantics
   let .defnInfo info ← getConstInfo ``compileObservation | throwError "missing compile observation"
   lambdaTelescope info.value fun xs goal => do
@@ -402,15 +403,181 @@ private def emitRuntimeDemand : MetaM Unit := do
 
 run_meta do
   let allowed := [``propext, ``Classical.choice, ``Quot.sound]
-  for decl in [``qfFormula_sat, ``queryFormula_sat, ``queryWf_iff, ``evalNraPlan_slice, ``compileNRA_sound] do
+  for decl in [``qfFormula_sat, ``queryFormula_sat, ``queryWf_iff, ``evalNraPlan_slice, ``compileNRA_sound, ``CRV.horizon_locality] do
     let unexpected := (← Lean.collectAxioms decl).filter fun axiomName => !allowed.contains axiomName
     unless unexpected.isEmpty do throwError "unexpected axioms in {decl}: {unexpected}"
   emitProjection true
   emitProjection false
   emitAdapters
   emitEvaluation
-  externalCompile
+  emitCompile
   externalEval
   emitRuntimeDemand
+  LeanVerus.emit "nra_compiler" "" "clone_poly" "exec" (``RV.Poly).toString
+    "pub(crate) fn clone_poly(p: &Poly) -> (out: Poly)
+    ensures out == *p,"
+  LeanVerus.emit "locality" "" "lemma_core_formula_window_local" "proof"
+    (``CRV.horizon_locality).toString
+    "pub(crate) proof fn lemma_core_formula_window_local(
+    f: CoreFormula, t: IndexedTrace, i: usize, env: Seq<ExactRat>,
+    past: ExactRat, future: ExactRat, lo: int, hi: int,
+)
+    requires
+        core_formula_all_wf_spec(f),
+        crate::lra_rqc_philly::core_formula_guarded_adom_spec(f),
+        t.wf_spec(), i < t.ts_spec().len(), past.wf(), future.wf(),
+        lra_formula_horizon(lra_formula_view(f)) ==
+            (Some(lra_rat_value(past.view_rat())), Some(lra_rat_value(future.view_rat()))),
+        window_bounds(t.ts_spec(), i as int, past, future, lo, hi),
+    ensures
+        eval_lra_formula_bounds(lra_formula_view(f), t, i as int, core_lra_real_env(env), lo, hi)
+            == eval_lra_spec(f, t, i, env),"
+  LeanVerus.emit "locality" "" "lemma_core_horizon" "proof" (``CRV.horizon).toString
+    "pub(crate) proof fn lemma_core_horizon(f: CoreFormula, dm: ExactRat, dp: ExactRat)
+    requires
+        core_formula_all_wf_spec(f), dm.wf(), dp.wf(),
+        lra_formula_horizon(lra_formula_view(f)) ==
+            (Some(lra_rat_value(dm.view_rat())), Some(lra_rat_value(dp.view_rat()))),
+    ensures rat_le(rat_zero(),dm.view_rat()), rat_le(rat_zero(),dp.view_rat()),"
+
+
+private theorem rational_order_model {a b : LeanVerus.Numeric.Pair}
+    (ha : LeanVerus.Numeric.rat_wf a) (hb : LeanVerus.Numeric.rat_wf b) :
+    (LeanVerus.Numeric.rat_le a b ↔ (LeanVerus.Numeric.value a : ℝ) ≤ LeanVerus.Numeric.value b) ∧
+    (LeanVerus.Numeric.rat_lt a b ↔ (LeanVerus.Numeric.value a : ℝ) < LeanVerus.Numeric.value b) ∧
+    (LeanVerus.Numeric.rat_eq a b ↔ (LeanVerus.Numeric.value a : ℝ) = LeanVerus.Numeric.value b) := by
+  constructor
+  · rw [LeanVerus.Numeric.rat_le_iff ha hb]
+    exact Rat.cast_le.symm
+  constructor
+  · rw [LeanVerus.Numeric.rat_lt_iff ha hb]
+    exact Rat.cast_lt.symm
+  · rw [LeanVerus.Numeric.rat_eq_iff ha hb]
+    exact Rat.cast_inj.symm
+
+private theorem rational_shift_model {a b : LeanVerus.Numeric.Pair}
+    (ha : LeanVerus.Numeric.rat_wf a) (hb : LeanVerus.Numeric.rat_wf b) :
+    (LeanVerus.Numeric.value (LeanVerus.Numeric.rat_add a b) : ℝ) =
+      LeanVerus.Numeric.value a + LeanVerus.Numeric.value b ∧
+    (LeanVerus.Numeric.value (LeanVerus.Numeric.rat_sub a b) : ℝ) =
+      LeanVerus.Numeric.value a - LeanVerus.Numeric.value b := by
+  rw [LeanVerus.Numeric.value_add ha hb, LeanVerus.Numeric.value_sub ha hb]
+  push_cast
+  exact ⟨rfl, rfl⟩
+
+private theorem rational_product_model {a b : LeanVerus.Numeric.Pair}
+    (ha : LeanVerus.Numeric.rat_wf a) (hb : LeanVerus.Numeric.rat_wf b) :
+    (LeanVerus.Numeric.value (LeanVerus.Numeric.rat_mul a b) : ℝ) =
+      LeanVerus.Numeric.value a * LeanVerus.Numeric.value b ∧
+    (LeanVerus.Numeric.value (LeanVerus.Numeric.rat_add a b) : ℝ) =
+      LeanVerus.Numeric.value a + LeanVerus.Numeric.value b := by
+  rw [LeanVerus.Numeric.value_mul, LeanVerus.Numeric.value_add ha hb]
+  push_cast
+  exact ⟨rfl, rfl⟩
+
+run_meta do
+  let allowed := [``propext, ``Classical.choice, ``Quot.sound]
+  for decl in [``CRV.polyEvalQ_cast, ``CRV.arithAtomEvalQ_iff, ``rational_order_model,
+      ``rational_shift_model, ``rational_product_model] do
+    let unexpected := (← Lean.collectAxioms decl).filter fun axiomName => !allowed.contains axiomName
+    unless unexpected.isEmpty do throwError "unexpected axioms in {decl}: {unexpected}"
+  LeanVerus.emit "formula" "" "poly_eval_model" "spec" (``CRV.polyEvalQ_cast).toString
+    "pub(crate) open spec fn poly_eval_model(p: Poly, env: Seq<ExactRat>) -> Option<real> {
+    crate::compiler::lra_real_poly_eval(lra_poly_view(p), crate::compiler::core_lra_real_env(env))
+}"
+  LeanVerus.emit "formula" "Poly" "eval_rat_wf" "exec" (``CRV.polyEvalQ_cast).toString
+    "pub(crate) fn eval_rat_wf(&self, env: &[ExactRat]) -> (out: Option<ExactRat>)
+        requires lra_poly_wf(lra_poly_view(*self)), crate::compiler::env_rat_wf(env@),
+        ensures
+            match out {
+                Some(q) => q.wf() && poly_eval_model(*self, env@) == Some(lra_rat_value(q.view_rat())),
+                None => poly_eval_model(*self, env@).is_none(),
+            },"
+  LeanVerus.emit "formula" "ArithAtom" "eval_rat_wf" "exec" (``CRV.arithAtomEvalQ_iff).toString
+    "pub(crate) fn eval_rat_wf(&self, env: &[ExactRat]) -> (out: Option<bool>)
+        requires
+            lra_poly_wf(lra_poly_view(self.lhs)), lra_poly_wf(lra_poly_view(self.rhs)),
+            crate::compiler::env_rat_wf(env@),
+        ensures out == match (poly_eval_model(self.lhs, env@), poly_eval_model(self.rhs, env@)) {
+            (Some(l), Some(r)) => Some(crate::compiler::lra_real_cmp(self.op, l, r)),
+            _ => None,
+        },"
+  LeanVerus.emit "locality" "" "lemma_real_fraction_order" "proof" (``rational_order_model).toString
+    "pub(crate) proof fn lemma_real_fraction_order(a: (int, int), b: (int, int))
+    requires a.1 > 0, b.1 > 0,
+    ensures
+        rat_le(a,b) == (lra_rat_value(a) <= lra_rat_value(b)),
+        rat_lt(a,b) == (lra_rat_value(a) < lra_rat_value(b)),
+        rat_eq(a,b) == (lra_rat_value(a) == lra_rat_value(b)),"
+  LeanVerus.emit "locality" "" "lemma_time_shift" "proof" (``rational_shift_model).toString
+    "pub(crate) proof fn lemma_time_shift(a: (int,int), d: (int,int))
+    requires a.1 > 0, d.1 > 0,
+    ensures
+        rat_add(a,d).1 > 0, rat_sub(a,d).1 > 0,
+        lra_rat_value(rat_add(a,d)) == lra_rat_value(a) + lra_rat_value(d),
+        lra_rat_value(rat_sub(a,d)) == lra_rat_value(a) - lra_rat_value(d),"
+  LeanVerus.emit "nra_interval_filter" "" "lemma_fraction_arith" "proof" (``rational_product_model).toString
+    "pub(crate) proof fn lemma_fraction_arith(a: (int,int), b: (int,int))
+    requires a.1 > 0, b.1 > 0,
+    ensures
+        rat_mul(a,b).1 > 0, rat_add(a,b).1 > 0,
+        lra_rat_value(rat_mul(a,b)) == lra_rat_value(a) * lra_rat_value(b),
+        lra_rat_value(rat_add(a,b)) == lra_rat_value(a) + lra_rat_value(b),"
+
+run_meta do
+  let src := ``CRV.QFPolyFormula.evalQ_iff
+  for ax in ← Lean.collectAxioms src do
+    unless #[``propext, ``Classical.choice, ``Quot.sound].contains ax do
+      throwError "unexpected axiom {ax} in {src}"
+  LeanVerus.emit "nra_compiler" "" "nra_qf_eval_model" "spec" src.toString
+    "pub(crate) open spec fn nra_qf_eval_model(f: QFPolyFormula, env: Seq<ExactRat>) -> Option<bool>
+    decreases f,
+{
+    match f {
+        QFPolyFormula::Atom(a) => match (crate::formula::poly_eval_model(a.lhs, env), crate::formula::poly_eval_model(a.rhs, env)) {
+            (Some(l), Some(r)) => Some(crate::compiler::lra_real_cmp(a.op, l, r)),
+            _ => None,
+        },
+        QFPolyFormula::Neg(p) => match nra_qf_eval_model(*p, env) {
+            Some(b) => Some(!b), None => None,
+        },
+        QFPolyFormula::Conj(p, q) => match nra_qf_eval_model(*p, env) {
+            Some(true) => nra_qf_eval_model(*q, env), val => val,
+        },
+        QFPolyFormula::Disj(p, q) => match nra_qf_eval_model(*p, env) {
+            Some(false) => nra_qf_eval_model(*q, env), val => val,
+        },
+    }
+}"
+  LeanVerus.emit "nra_compiler" "QFPolyFormula" "eval_rat_wf" "exec" src.toString
+    "pub(crate) fn eval_rat_wf(&self, env: &[ExactRat]) -> (out: Option<bool>)
+        requires
+            crate::lra_rqc_philly::lra_formula_wf(lra_formula_view(nra_qf_formula_spec(*self))),
+            env_rat_wf(env@),
+        ensures out == nra_qf_eval_model(*self, env@),"
+
+run_meta do
+  let src := ``CRV.evalParam_ofPolyOption
+  let allowed := #[``propext, ``Classical.choice, ``Quot.sound]
+  for ax in ← Lean.collectAxioms src do
+    unless allowed.contains ax do
+      throwError "unexpected axiom {ax} in {src}"
+  forallTelescope (← getConstInfo src).type fun args body => do
+    unless args.size == 4 && body.isAppOfArity ``Eq 3 do
+      throwError "univariate interpretation shape changed in {src}"
+    let pieces := body.getAppArgs
+    let expectedLeft ← mkAppM ``CRV.evalParam #[args[1]!, args[2]!, ← mkAppM ``CRV.ofPolyOption #[args[3]!]]
+    let expectedEnv ← mkAppM ``RV.extend #[args[1]!, args[2]!]
+    let expectedRight ← mkAppM ``RV.Poly.eval #[expectedEnv, args[3]!]
+    unless (← isDefEq pieces[1]! expectedLeft) && (← isDefEq pieces[2]! expectedRight) do
+      throwError "univariate interpretation changed in {src}"
+  LeanVerus.emit "nra_rqc" "" "checked_univariate" "exec" src.toString
+    "pub(crate) fn checked_univariate(p: &crate::formula::Poly) -> (out: Option<UniPolyRat>)
+    requires crate::lra_rqc_philly::lra_poly_wf(crate::lra_rqc_philly::lra_poly_view(*p)),
+    ensures
+        out.is_some() ==> crate::compiler::env_rat_wf(out.unwrap().coeffs@),
+        out.is_some() ==> forall|z: real| #[trigger]
+            crate::compiler::lra_real_poly_eval(crate::lra_rqc_philly::lra_poly_view(*p), Seq::empty().push(z))
+                == Some(nra_eval_poly_spec(out.unwrap().coeffs@, z)),"
 
 end LeanVerus.NraPlan

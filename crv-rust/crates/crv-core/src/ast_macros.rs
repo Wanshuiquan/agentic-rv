@@ -6,6 +6,205 @@ use crate::interval::{Interval, RightBound};
 use crate::num::ExactRat;
 use crate::trace::exact_rat_is_wf;
 
+use vstd::prelude::*;
+
+verus! {
+
+spec fn time_partition_pred(q: ExactRat, limit: ExactRat, inclusive: bool) -> bool {
+    if inclusive { crate::num::rat_le(q.view_rat(), limit.view_rat()) }
+    else { crate::num::rat_lt(q.view_rat(), limit.view_rat()) }
+}
+
+proof fn lemma_time_partition_order(
+    ts: Seq<ExactRat>, a: int, b: int, limit: ExactRat, inclusive: bool,
+)
+    requires crate::trace::monotone_times_spec(ts), 0 <= a <= b < ts.len(), limit.wf(),
+        time_partition_pred(ts[b], limit, inclusive),
+    ensures time_partition_pred(ts[a], limit, inclusive),
+{
+    let x = ts[a].view_rat();
+    let y = ts[b].view_rat();
+    let z = limit.view_rat();
+    if inclusive {
+        ExactRat::lemma_rat_le_trans(x, y, z);
+    } else {
+        ExactRat::lemma_rat_le_lt_trans(x, y, z);
+    }
+}
+
+fn time_partition(
+    ts: &[ExactRat], start: usize, end: usize, limit: &ExactRat, inclusive: bool,
+) -> (cut: usize)
+    requires crate::trace::monotone_times_spec(ts@), start <= end <= ts@.len(), limit.wf(),
+    ensures start <= cut <= end,
+        forall|j: int| start <= j < end ==> (j < cut) == time_partition_pred(#[trigger] ts@[j], *limit, inclusive),
+{
+    let mut lo = start;
+    let mut hi = end;
+    while lo < hi
+        invariant
+            crate::trace::monotone_times_spec(ts@), limit.wf(),
+            start <= lo <= hi <= end <= ts@.len(),
+            forall|j: int| start <= j < lo ==> time_partition_pred(#[trigger] ts@[j], *limit, inclusive),
+            forall|j: int| hi <= j < end ==> !time_partition_pred(#[trigger] ts@[j], *limit, inclusive),
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2;
+        let x = &ts[mid];
+        let before = if inclusive { x.le_rat(limit) } else { x.lt_rat(limit) };
+        if before {
+            assert forall|j: int| start <= j <= mid implies time_partition_pred(#[trigger] ts@[j], *limit, inclusive) by {
+                lemma_time_partition_order(ts@, j, mid as int, *limit, inclusive);
+            }
+            lo = mid + 1;
+        } else {
+            assert forall|j: int| mid <= j < end implies !time_partition_pred(#[trigger] ts@[j], *limit, inclusive) by {
+                if time_partition_pred(ts@[j], *limit, inclusive) {
+                    lemma_time_partition_order(ts@, mid as int, j, *limit, inclusive);
+                }
+            }
+            hi = mid;
+        }
+    }
+    lo
+}
+
+spec fn time_real(q: ExactRat) -> real {
+    crate::lra_rqc_philly::lra_rat_value(q.view_rat())
+}
+
+proof fn lemma_time_partition_pred(q: ExactRat, limit: ExactRat, inclusive: bool)
+    requires q.wf(), limit.wf(),
+    ensures time_partition_pred(q, limit, inclusive) ==
+        (if inclusive { time_real(q) <= time_real(limit) } else { time_real(q) < time_real(limit) }),
+{
+    crate::locality::lemma_real_fraction_order(q.view_rat(), limit.view_rat());
+}
+
+proof fn lemma_time_offset(t: ExactRat, d: ExactRat, r: ExactRat, past: bool)
+    requires t.wf(), d.wf(), r.wf(),
+        crate::num::rat_eq(r.view_rat(),
+            if past { crate::num::rat_sub(t.view_rat(), d.view_rat()) }
+                else { crate::num::rat_add(t.view_rat(), d.view_rat()) }),
+    ensures time_real(r) == if past { time_real(t) - time_real(d) }
+        else { time_real(t) + time_real(d) },
+{
+    let a = t.view_rat();
+    let b = d.view_rat();
+    crate::locality::lemma_time_shift(a, b);
+    crate::locality::lemma_real_fraction_order(r.view_rat(),
+        if past { crate::num::rat_sub(a, b) } else { crate::num::rat_add(a, b) });
+}
+
+pub(crate) open spec fn time_window_member(ts: Seq<ExactRat>, iv: Interval, i: int, j: int, past: bool) -> bool {
+    if past {
+        j <= i && crate::compiler::lra_real_interval(iv, crate::lra_rqc_philly::lra_rat_value(ts[i].view_rat()) - crate::lra_rqc_philly::lra_rat_value(ts[j].view_rat()))
+    } else {
+        i <= j && crate::compiler::lra_real_interval(iv, crate::lra_rqc_philly::lra_rat_value(ts[j].view_rat()) - crate::lra_rqc_philly::lra_rat_value(ts[i].view_rat()))
+    }
+}
+
+/// Rational interval membership agrees with the real timestamp specification.
+pub(crate) proof fn lemma_time_window_member_rat(ts: Seq<ExactRat>, iv: Interval, i: int, j: int, past: bool)
+    requires
+        0 <= i < ts.len(), 0 <= j < ts.len(), ts[i].wf(), ts[j].wf(), iv.wf(),
+    ensures
+        time_window_member(ts, iv, i, j, past) == if past {
+            j <= i && iv.contains_rat_spec(crate::num::rat_sub(ts[i].view_rat(), ts[j].view_rat()))
+        } else {
+            i <= j && iv.contains_rat_spec(crate::num::rat_sub(ts[j].view_rat(), ts[i].view_rat()))
+        },
+{
+    let a = if past { ts[i].view_rat() } else { ts[j].view_rat() };
+    let b = if past { ts[j].view_rat() } else { ts[i].view_rat() };
+    let d = crate::num::rat_sub(a, b);
+    crate::locality::lemma_time_shift(a, b);
+    crate::locality::lemma_real_fraction_order(iv.left.view_rat(), d);
+    if let RightBound::Finite(q) = iv.right {
+        crate::locality::lemma_real_fraction_order(d, q.view_rat());
+    }
+}
+
+#[verifier::spinoff_prover]
+pub(crate) fn verified_past_window_range(ts: &[ExactRat], iv: &Interval, anchor: usize) -> (r: std::ops::Range<usize>)
+    requires crate::trace::monotone_times_spec(ts@), anchor < ts@.len(), iv.wf(),
+    ensures
+        r.start <= r.end <= anchor + 1,
+        forall|j: int| 0 <= j < ts@.len() ==> (r.start <= j < r.end) ==
+            #[trigger] time_window_member(ts@, *iv, anchor as int, j, true),
+{
+    let t = &ts[anchor];
+    let (lo, _min) = match &iv.right {
+        RightBound::Infinite => (0, None),
+        RightBound::Finite(u) => {
+            let b = t.sub(u);
+            let cut = time_partition(ts, 0, anchor + 1, &b, iv.right_open);
+            proof { lemma_time_offset(*t, *u, b, true); }
+            (cut, Some(b))
+        },
+    };
+    let _max = t.sub(&iv.left);
+    let hi = time_partition(ts, lo, anchor + 1, &_max, !iv.left_open);
+    proof {
+        lemma_time_offset(*t, iv.left, _max, true);
+        assert forall|j: int| 0 <= j < ts@.len() implies (lo <= j < hi) ==
+            #[trigger] time_window_member(ts@, *iv, anchor as int, j, true) by {
+            if j <= anchor {
+                if let Some(b) = _min {
+                    lemma_time_partition_pred(ts@[j], b, iv.right_open);
+                    assert((j < lo) == time_partition_pred(ts@[j], b, iv.right_open));
+                }
+                if lo <= j {
+                    lemma_time_partition_pred(ts@[j], _max, !iv.left_open);
+                    assert((j < hi) == time_partition_pred(ts@[j], _max, !iv.left_open));
+                }
+            }
+        }
+    }
+    lo..hi
+}
+
+#[verifier::spinoff_prover]
+pub(crate) fn verified_future_window_range(ts: &[ExactRat], iv: &Interval, anchor: usize) -> (r: std::ops::Range<usize>)
+    requires crate::trace::monotone_times_spec(ts@), anchor < ts@.len(), iv.wf(),
+    ensures
+        anchor <= r.start <= r.end <= ts@.len(),
+        forall|j: int| 0 <= j < ts@.len() ==> (r.start <= j < r.end) ==
+            #[trigger] time_window_member(ts@, *iv, anchor as int, j, false),
+{
+    let t = &ts[anchor];
+    let _min = t.add(&iv.left);
+    let lo = time_partition(ts, anchor, ts.len(), &_min, iv.left_open);
+    let (hi, _max) = match &iv.right {
+        RightBound::Infinite => (ts.len(), None),
+        RightBound::Finite(u) => {
+            let b = t.add(u);
+            let cut = time_partition(ts, lo, ts.len(), &b, !iv.right_open);
+            proof { lemma_time_offset(*t, *u, b, false); }
+            (cut, Some(b))
+        },
+    };
+    proof {
+        lemma_time_offset(*t, iv.left, _min, false);
+        assert forall|j: int| 0 <= j < ts@.len() implies (lo <= j < hi) ==
+            #[trigger] time_window_member(ts@, *iv, anchor as int, j, false) by {
+            if anchor <= j {
+                lemma_time_partition_pred(ts@[j], _min, iv.left_open);
+                assert((j < lo) == time_partition_pred(ts@[j], _min, iv.left_open));
+                if lo <= j {
+                    if let Some(b) = _max {
+                        lemma_time_partition_pred(ts@[j], b, !iv.right_open);
+                        assert((j < hi) == time_partition_pred(ts@[j], b, !iv.right_open));
+                    }
+                }
+            }
+        }
+    }
+    lo..hi
+}
+
+} // verus!
+
 pub(crate) fn past_window_range(
     ts: &[ExactRat],
     iv: &Interval,

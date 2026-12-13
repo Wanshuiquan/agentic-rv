@@ -254,7 +254,7 @@ private partial def formulaCheckTerm (indices : Bool) (fields : Fields)
     unless max == some args[2]! && encode == some args[3]! &&
         (← field fields args[4]!) == "args" do
       throwError "unsupported relation index predicate {e}"
-    return "forall|i: int| 0 <= i < args.len() ==> 0 <= #[trigger] args[i] <= usize::MAX"
+    return "lra_rel_indices_fit(args)"
   if indices && e.isAppOfArity ``Eq 3 && args[2]!.isConstOf ``Bool.true &&
       args[1]!.isAppOfArity ``indexFits 2 then
     let range := args[1]!.getAppArgs
@@ -338,8 +338,16 @@ run_meta do
   emitRuntimePolyWf
   polyOperation true
   emitFormulaCheck false
+  LeanVerus.emit "lra_rqc_philly" "" "lra_rel_indices_fit" "spec" (``formulaIndicesFit).toString
+    "pub open spec fn lra_rel_indices_fit(args: Seq<int>) -> bool {
+    forall|i: int| 0 <= i < args.len() ==> 0 <= (#[trigger] args[i]) <= usize::MAX
+}"
   emitFormulaCheck true
   emitProjection "core_formula_all_wf_spec" ``CRV.wellFormedQ "(f: CoreFormula) -> bool"
     "lra_formula_wf(lra_formula_view(f))"
+  LeanVerus.emit "compiler" "" "lra_source_is_wf" "exec" (``CRV.wellFormedQ).toString
+    "pub(crate) fn lra_source_is_wf(formula: &CoreFormula) -> (ok: bool)
+    ensures
+        ok == core_formula_all_wf_spec(*formula),"
 
 end LeanVerus.LraViews

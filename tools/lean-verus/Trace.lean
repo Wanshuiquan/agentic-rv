@@ -152,7 +152,15 @@ private def emitProjections (layout : Layout) : MetaM Unit := do
         let body ← lower env (mkApp2 (mkConst f.leanName) s t)
         let name := f.rustField ++ "_spec"
         let sig := "pub closed spec fn " ++ name ++ "(&self) -> " ++ specType
-        emitSpec layout name f.leanName sig body
+        -- Both columns use the same validated backing interval. A malformed
+        -- or absent interval denotes the original columns in their entirety.
+        let projection := if f.hasSeq then
+            "match self.range {\n" ++
+            "    Some((lo, hi)) if lo <= hi && hi <= self.ts@.len() && hi <= self.snapshots@.len() =>\n" ++
+            "        " ++ body ++ ".subrange(lo as int, hi as int),\n" ++
+            "    _ => " ++ body ++ ",\n}"
+          else body
+        emitSpec layout name f.leanName sig projection
         let execSig := "pub fn " ++ f.rustField ++ "(&self) -> (res: " ++ execType ++ ")"
         let res := if f.hasSeq then "res@" else "res"
         emitExec layout f.rustField f.leanName (ensure execSig (res ++ " == " ++ call name "self"))

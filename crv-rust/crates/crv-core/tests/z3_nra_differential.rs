@@ -566,6 +566,154 @@ fn z3_nra_1d_roots_sturm_and_60_random_bool_nra() {
 }
 
 #[test]
+fn z3_nra_deferred_quantifier_reduces_only_one_power_of_its_binder() {
+    fn power(var: usize, n: usize) -> Poly {
+        (1..n).fold(Poly::var(var), |p, _| p.mul(Poly::var(var)))
+    }
+    let ex = |body| CoreFormula::ExR(Box::new(body));
+    let eq = |lhs, rhs| CoreFormula::Atom(ArithAtom::new(CmpOp::Eq, lhs, rhs));
+    let plan = |source| compile_nra(&source).unwrap();
+    let zero = Poly::constant(ExactRat::zero());
+    let odd = plan(ex(eq(power(0, 5), Poly::var(1))));
+    let even = plan(ex(eq(power(0, 4), Poly::var(1))));
+    let mixed = plan(ex(eq(power(0, 4).sub(power(0, 2)), Poly::var(1))));
+    let free_power = plan(ex(eq(power(0, 4), power(1, 3))));
+    let parameter = plan(ex(eq(
+        Poly::var(1)
+            .mul(power(0, 4))
+            .add(Poly::var(2).mul(power(0, 4))),
+        Poly::var(3),
+    )));
+    // This inner binder is instantiated while the outer binder is still
+    // symbolic. Variable two denotes the caller's free parameter in the body.
+    let nested = plan(ex(ex(CoreFormula::Conj(
+        Box::new(eq(power(0, 2), Poly::var(1))),
+        Box::new(eq(Poly::var(1), Poly::var(2))),
+    ))));
+    // A canceled free variable still occupies its original environment slot.
+    let canceled = plan(ex(eq(power(0, 3).add(Poly::var(1).sub(Poly::var(1))), zero)));
+
+    let fixture = IndexedTrace::try_new(vec![ExactRat::zero()], vec![Snapshot::new()], 0).unwrap();
+    let cases = [
+        (
+            "odd negative image",
+            &odd,
+            vec![ExactRat::from_i64(-32)],
+            "(exists ((x Real)) (= (* x x x x x) (- 32)))",
+            true,
+        ),
+        (
+            "even negative image",
+            &even,
+            vec![ExactRat::from_i64(-16)],
+            "(exists ((x Real)) (= (* x x x x) (- 16)))",
+            false,
+        ),
+        (
+            "even positive image",
+            &even,
+            vec![ExactRat::from_i64(16)],
+            "(exists ((x Real)) (= (* x x x x) 16))",
+            true,
+        ),
+        (
+            "even zero image",
+            &even,
+            vec![ExactRat::zero()],
+            "(exists ((x Real)) (= (* x x x x) 0))",
+            true,
+        ),
+        (
+            "mixed lower endpoint",
+            &mixed,
+            vec![ExactRat::new(-1, 4)],
+            "(exists ((x Real)) (= (- (* x x x x) (* x x)) (- (/ 1 4))))",
+            true,
+        ),
+        (
+            "mixed below lower endpoint",
+            &mixed,
+            vec![ExactRat::from_i64(-1)],
+            "(exists ((x Real)) (= (- (* x x x x) (* x x)) (- 1)))",
+            false,
+        ),
+        (
+            "negative free power",
+            &free_power,
+            vec![ExactRat::from_i64(-2)],
+            "(exists ((x Real)) (let ((a (- 2))) (= (* x x x x) (* a a a))))",
+            false,
+        ),
+        (
+            "positive free power",
+            &free_power,
+            vec![ExactRat::from_i64(2)],
+            "(exists ((x Real)) (let ((a 2)) (= (* x x x x) (* a a a))))",
+            true,
+        ),
+        (
+            "negative total coefficient",
+            &parameter,
+            vec![
+                ExactRat::from_i64(-2),
+                ExactRat::one(),
+                ExactRat::from_i64(-16),
+            ],
+            "(exists ((x Real)) (= (+ (* (- 2) x x x x) (* x x x x)) (- 16)))",
+            true,
+        ),
+        (
+            "zero total coefficient",
+            &parameter,
+            vec![ExactRat::from_i64(-1), ExactRat::one(), ExactRat::one()],
+            "(exists ((x Real)) (= (+ (* (- 1) x x x x) (* x x x x)) 1))",
+            false,
+        ),
+        (
+            "nested negative target",
+            &nested,
+            vec![ExactRat::from_i64(-1)],
+            "(exists ((y Real)) (exists ((x Real)) (and (= (* x x) y) (= y (- 1)))))",
+            false,
+        ),
+        (
+            "nested positive target",
+            &nested,
+            vec![ExactRat::from_i64(2)],
+            "(exists ((y Real)) (exists ((x Real)) (and (= (* x x) y) (= y 2))))",
+            true,
+        ),
+        (
+            "cancelled free value",
+            &canceled,
+            vec![ExactRat::from_i64(-9)],
+            "(exists ((x Real)) (let ((a (- 9))) (= (+ (* x x x) (- a a)) 0)))",
+            true,
+        ),
+    ];
+    let mut script = String::from("(set-logic NRA)\n(set-option :timeout 5000)\n");
+    for (_, _, _, formula, _) in &cases {
+        script.push_str(&format!(
+            "(push 1)\n(assert {formula})\n(check-sat)\n(pop 1)\n"
+        ));
+    }
+    let z3 = run_z3_lines(&script);
+    assert_eq!(z3.len(), cases.len());
+    for ((name, plan, environment, _, expected), answer) in cases.into_iter().zip(z3) {
+        assert_eq!(
+            eval_nra_plan(plan, &fixture, 0, &environment),
+            Ok(expected),
+            "{name}"
+        );
+        assert_eq!(answer, if expected { "sat" } else { "unsat" }, "{name}");
+    }
+    assert_eq!(
+        eval_nra_plan(&canceled, &fixture, 0, &[]),
+        Err(NraEvalError::MalformedEnv),
+    );
+}
+
+#[test]
 fn z3_nra_open_param_symbolic_elim_equiv() {
     let mut queries: Vec<(Vec<String>, String, String)> = Vec::new();
 

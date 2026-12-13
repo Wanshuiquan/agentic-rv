@@ -126,7 +126,7 @@ private def compileSort (rat : Bool) : MetaM Unit := do
     let pre := if rat then contract "requires"
         #["forall|i: int| 0 <= i < roots@.len() ==> (#[trigger] roots@[i]).wf()"] else ""
     LeanVerus.emit mod "" name "exec" (``sortFacts).toString
-      ("fn " ++ name ++ "(" ++ input ++ ": &[" ++ ty ++ "]) -> (res: Vec<" ++ ty ++ ">)" ++
+      ((if rat then "fn " else "pub(crate) fn ") ++ name ++ "(" ++ input ++ ": &[" ++ ty ++ "]) -> (res: Vec<" ++ ty ++ ">)" ++
        pre ++ contract "ensures" (#["res@.len() <= " ++ src ++ ".len()", order ++ "(res@)"] ++ coverage))
 
 private def compileSortedRootIndices : MetaM Unit := do

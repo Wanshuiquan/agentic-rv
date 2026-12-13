@@ -129,8 +129,8 @@ EXTERNAL_8D7D766 = frozenset(
     k for k in EXTERNAL_562408C if not k.startswith(("int_num::", "num::"))
 ) | {"int_num::native_from_digits", "num::native_ratio"}
 
-# Private Verus exec slots managed by Lean. Registration never changes visibility.
-PRIVATE_EXEC = _ORIGINAL_PRIVATE | {
+# Private Verus exec slots managed by Lean.
+PRIVATE_EXEC = (_ORIGINAL_PRIVATE - {"lia_rqc::sort_and_dedup_ints"}) | {
     "lia_compiler::unit_ray",
     "lia_compiler::unit_has_unbounded_solution",
     "lia_compiler::affine_axis",
@@ -149,16 +149,8 @@ EXTERNAL_C3886FD = EXTERNAL_8D7D766 - _ORIGINAL_PRIVATE - {
 # each contract read-only. Shrinking this set does not require updating the
 # historical baselines. Moving a body out of Verus fails the migration gate.
 TRUSTED_EXEC = frozenset({
-    "compiler::compile_lra",
-    "compiler::try_eval_plan",
-    "lia_compiler::compile_lia",
     "lia_compiler::lia_query_is_wf",
     "lia_compiler::try_eval_lia_plan",
-    "lia_rqc_philly::compile_lia_philly_rqc",
-    "lia_rqc_philly::rqc_collapse_lia_philly",
-    "lra_rqc_philly::compile_lra_philly_rqc",
-    "lra_rqc_philly::rqc_collapse_lra_philly",
-    "nra_compiler::compile_nra",
     "nra_compiler::eval_nra_plan",
     "nra_rqc::nra_decide_1",
 })

@@ -332,22 +332,32 @@ private theorem liaStream_elim_sat (p : CRV.QFIntFormula (Option V)) (ν : V →
   · rintro ⟨t, ht, h⟩
     exact ⟨_, ⟨t, ht, rfl⟩, h⟩
 
+/-- The parameter of the outer existential may encode a tuple of any length.
+A search can process one inner Cooper candidate at a time for the entire
+positive existential block. -/
+theorem liaStreamBlock_exists {Assignments : Type}
+    (p : CRV.QFIntFormula (Option V)) (env : Assignments → V → Int) :
+    (∃ t ∈ liaStreamCandidates (liaStreamUnit p).cuts (liaStreamUnit p).period,
+      ∃ outer : Assignments, ((liaStreamUnit p).subst t).sat (env outer)) ↔
+    ∃ (outer : Assignments) (inner : Int), p.sat (CRV.intExtend (env outer) inner) := by
+  constructor
+  · rintro ⟨t, ht, outer, h⟩
+    have hh := (liaStream_elim_sat p (env outer)).mpr ⟨t, ht, h⟩
+    obtain ⟨inner, hInner⟩ := (CRV.QFIntFormula.symbolicElimLia1_sound p _).mp hh
+    exact ⟨outer, inner, hInner⟩
+  · rintro ⟨outer, inner, h⟩
+    have hh := (CRV.QFIntFormula.symbolicElimLia1_sound p (env outer)).mpr ⟨inner, h⟩
+    obtain ⟨t, ht, hOuter⟩ := (liaStream_elim_sat p _).mp hh
+    exact ⟨t, ht, outer, hOuter⟩
+
 /-- Two consecutive existential projections commute with the finite
     disjunction of first-layer Cooper candidates. Each iteration substitutes
     one candidate and tests for an outer witness in the resulting formula. -/
 theorem liaStreamTwo_exists (p : CRV.QFIntFormula (Option (Option V))) (ν : V → Int) :
     (∃ t ∈ liaStreamCandidates (liaStreamUnit p).cuts (liaStreamUnit p).period,
       ∃ outer : Int, ((liaStreamUnit p).subst t).sat (CRV.intExtend ν outer)) ↔
-    ∃ outer inner : Int, p.sat (CRV.intExtend (CRV.intExtend ν outer) inner) := by
-  constructor
-  · rintro ⟨t, ht, outer, h⟩
-    have hh := (liaStream_elim_sat p (CRV.intExtend ν outer)).mpr ⟨t, ht, h⟩
-    obtain ⟨inner, hInner⟩ := (CRV.QFIntFormula.symbolicElimLia1_sound p _).mp hh
-    exact ⟨outer, inner, hInner⟩
-  · rintro ⟨outer, inner, h⟩
-    have hh := (CRV.QFIntFormula.symbolicElimLia1_sound p (CRV.intExtend ν outer)).mpr ⟨inner, h⟩
-    obtain ⟨t, ht, hOuter⟩ := (liaStream_elim_sat p _).mp hh
-    exact ⟨t, ht, outer, hOuter⟩
+    ∃ outer inner : Int, p.sat (CRV.intExtend (CRV.intExtend ν outer) inner) :=
+  liaStreamBlock_exists p (CRV.intExtend ν)
 
 /-- A short-circuiting Boolean scan can use any correct one-variable decision
     on each substituted formula. The premise is over every enumerated

@@ -108,6 +108,7 @@ fn resource_witness(case: ProjectionCase) -> (result: Result<bool, LiaEvalError>
 {
     let snapshot = IntSnapshot { relations: Arc::new(Vec::new()) };
     let trace = IntIndexedTrace {
+        range: None,
         ts: vec![ExactRat::zero()],
         snapshots: vec![snapshot],
         base_idx: 0,
@@ -220,6 +221,30 @@ mod resource_regression {
     #[test]
     fn alternating_projection_succeeds_under_memory_limit() {
         assert_eq!(resource_witness(ProjectionCase::Alternating), Ok(true));
+    }
+
+    #[test]
+    fn longer_existential_blocks_succeed_under_memory_limit() {
+        let trace =
+            IntIndexedTrace::try_new(vec![ExactRat::zero()], vec![IntSnapshot::default()], 0).unwrap();
+        let literal = |x| IntPoly::Const(ExactInt::from_i64(x));
+        for variables in [3, 4, 8] {
+            let lhs = (1..variables).fold(literal(16_384).mul(IntPoly::Var(0)),
+                |lhs, v| lhs.add(IntPoly::Var(v)));
+            let clauses = (0..256).map(|bound| {
+                let (op, threshold) =
+                    if bound == 255 { (CmpOp::Le, 16_383) } else { (CmpOp::Ge, bound) };
+                IntFormula::Atom(IntArithAtom::Cmp {
+                    op, lhs: lhs.clone(), rhs: literal(threshold),
+                })
+            });
+            let body = clauses.reduce(|p, q| IntFormula::Conj(Box::new(p), Box::new(q))).unwrap();
+            let formula = (0..variables).fold(body, |body, _| IntFormula::ExZ(Box::new(body)));
+            let plan = compile_lia(&formula).unwrap();
+            // The assignment z=0, y=254 and all other coordinates zero
+            // satisfies these inequalities. Every variable occurs syntactically.
+            assert_eq!(try_eval_lia_plan(&plan, &trace, 0, &[]), Ok(true));
+        }
     }
 
     #[test]

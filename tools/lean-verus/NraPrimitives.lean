@@ -102,29 +102,33 @@ private def emitTailPoly : MetaM Unit := do
   LeanVerus.emit "nra_interval_filter" "" "nra_tail_sign_poly_spec" "spec" (``tailModel_eq).toString sign
 
 private inductive Mode where
-  | eval | pos | neg | wf
+  | eval | pos | neg | wf | linear
   deriving BEq
 
 private def Mode.source : Mode → Name
   | .eval => ``CRV.BoolNRA.eval
   | .pos => ``evalTailSignPos
   | .neg => ``evalTailSignNeg
-  | .wf => ``CRV.BoolNRA.polysOf
+  | .wf | .linear => ``CRV.BoolNRA.polysOf
 
 private def Mode.rustName : Mode → String
   | .eval => "bool_nra_eval_spec"
   | .pos | .neg => "tail_sign_spec"
   | .wf => "bool_nra_wf_spec"
+  | .linear => "bool_nra_linear_spec"
+
+-- Both restrictions quantify over exactly the atoms collected by polysOf.
+private def Mode.onPolys (m : Mode) : Bool := m == .wf || m == .linear
 
 private def Mode.param : Mode → String
   | .eval => ", z: real"
   | .pos | .neg => ", positive_inf: bool"
-  | .wf => ""
+  | .wf | .linear => ""
 
 private def Mode.argument : Mode → String
   | .eval => ", z"
   | .pos | .neg => ", positive_inf"
-  | .wf => ""
+  | .wf | .linear => ""
 
 private def Mode.call (m : Mode) (f : String) : String := s!"{m.rustName}(*{f}{m.argument})"
 
@@ -149,16 +153,18 @@ private def constructorArm (mode : Mode) (eqn : Name) : MetaM (Name × String) :
         let actual ← application result ``Eq 3
         same actual[1]! fields[0]!
         same actual[2]! (mkConst ``Bool.true)
-      else if mode == .wf then
+      else if mode.onPolys then
         let _ ← application result ``List.nil 1
       else
         same result fields[0]!
-      return (ctor, if mode == .wf then "        BoolNRA::Guard(_) => true," else "        BoolNRA::Guard(b) => b,")
+      return (ctor, if mode.onPolys then "        BoolNRA::Guard(_) => true," else "        BoolNRA::Guard(b) => b,")
     if ctor == ``CRV.BoolNRA.atom && fields.size == 2 then
-      if mode == .wf then
+      if mode.onPolys then
         let item ← application result ``List.cons 3
         same item[1]! fields[0]!
         let _ ← application item[2]! ``List.nil 1
+        if mode == .linear then
+          return (ctor, "        BoolNRA::Atom { poly, .. } => poly.coeffs@.len() <= 2,")
         return (ctor, "        BoolNRA::Atom { poly, .. } =>\n" ++
           "            forall|i: int| 0 <= i < poly.coeffs@.len() ==> (#[trigger] poly.coeffs@[i]).wf(),")
       if mode == .eval then
@@ -181,24 +187,24 @@ private def constructorArm (mode : Mode) (eqn : Name) : MetaM (Name × String) :
       same sign[0]! fields[0]!
       return (ctor, "        BoolNRA::Atom { poly, op } => cmp_holds_sign_spec(op, nra_tail_sign_poly_spec(poly.coeffs@, positive_inf)),")
     if ctor == ``CRV.BoolNRA.neg && fields.size == 1 then
-      let inner ← if mode == .wf then pure result else do
+      let inner ← if mode.onPolys then pure result else do
         let head := if mode == .eval then ``Not else ``Bool.not
         pure (← application result head 1)[0]!
       recursive mode tag fields[0]! inner
-      let negation := if mode == .wf then "" else "!"
+      let negation := if mode.onPolys then "" else "!"
       return (ctor, s!"        BoolNRA::Neg(p) => {negation}{mode.call "p"},")
     if (ctor == ``CRV.BoolNRA.conj || ctor == ``CRV.BoolNRA.disj) && fields.size == 2 then
       let isConj := ctor == ``CRV.BoolNRA.conj
-      let source := if mode == .wf then ``HAppend.hAppend else if mode == .eval then
+      let source := if mode.onPolys then ``HAppend.hAppend else if mode == .eval then
         (if isConj then ``And else ``Or) else if isConj then ``Bool.and else ``Bool.or
-      let recursiveArgs ← application result source (if mode == .wf then 6 else 2)
-      if mode == .wf then
+      let recursiveArgs ← application result source (if mode.onPolys then 6 else 2)
+      if mode.onPolys then
         let expected ← mkAppM ``HAppend.hAppend #[recursiveArgs[4]!, recursiveArgs[5]!]
         same result expected
       recursive mode tag fields[0]! recursiveArgs[recursiveArgs.size - 2]!
       recursive mode tag fields[1]! recursiveArgs.back!
       let rustCtor := if isConj then "Conj" else "Disj"
-      let op := if isConj || mode == .wf then "&&" else "||"
+      let op := if isConj || mode.onPolys then "&&" else "||"
       return (ctor, s!"        BoolNRA::{rustCtor}(p, q) => {mode.call "p"} {op} {mode.call "q"},")
     throwError "unsupported formula equation {goal}"
 
@@ -215,8 +221,9 @@ private def emitFormula (mode : Mode) : MetaM Unit := do
   let rows ← nraArms mode
   if mode == .pos then
     unless rows == (← nraArms .neg) do throwError "positive and negative tails do not share control flow"
+  let vis := if mode == .linear then "pub(crate)" else "pub"
   let code := String.intercalate "\n" ([
-    s!"pub open spec fn {mode.rustName}(phi: BoolNRA{mode.param}) -> bool",
+    s!"{vis} open spec fn {mode.rustName}(phi: BoolNRA{mode.param}) -> bool",
     "    decreases phi,", "{", "    match phi {"] ++ rows ++ ["    }", "}"])
   LeanVerus.emit (if mode == .pos then "nra_interval_filter" else "nra_rqc") "" mode.rustName "spec"
     mode.source.toString code
@@ -244,6 +251,15 @@ private def emitDecision : MetaM Unit := do
       "pub fn nra_decide_1(phi: &BoolNRA) -> (res: Result<bool, NraEvalError>)",
       "    ensures",
       "        bool_nra_wf_spec(*phi) ==> res == Ok(nra_decide_1_spec(*phi)),"])
+
+  LeanVerus.emit "nra_rqc" "" "decide_linear_1" "exec" src.toString
+    (String.intercalate "\n" [
+      "pub(crate) fn decide_linear_1(phi: &BoolNRA) -> (res: bool)",
+      "    requires",
+      "        bool_nra_wf_spec(*phi),",
+      "        bool_nra_linear_spec(*phi),",
+      "    ensures",
+      "        res == nra_decide_1_spec(*phi),"])
 
 private def emitWfContracts : IO Unit := do
   let ensures := "\n    ensures\n        b == bool_nra_wf_spec("
@@ -355,6 +371,7 @@ run_meta do
   emitFormula .eval
   emitFormula .pos
   emitFormula .wf
+  emitFormula .linear
   emitWfContracts
   emitDecision
   emitSamples

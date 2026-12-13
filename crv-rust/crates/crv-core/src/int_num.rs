@@ -648,7 +648,7 @@ impl SignedLimbs {
         }
     }
 
-    fn try_to_i128(&self) -> (res: Option<i128>)
+    pub(crate) fn try_to_i128(&self) -> (res: Option<i128>)
         ensures
             match res {
                 Some(v) => v as int == self.value(),
@@ -1679,9 +1679,13 @@ impl ExactInt {
         (quotient as u32, rem)
     }
 
-    fn compare_verified(&self, rhs: &Self) -> (o: Ordering)
+    pub(crate) fn compare_verified(&self, rhs: &Self) -> (o: Ordering)
         ensures
-            compare_view(o, self.view_int(), rhs.view_int()),
+            match o {
+                Ordering::Less => self.view_int() < rhs.view_int(),
+                Ordering::Equal => self.view_int() == rhs.view_int(),
+                Ordering::Greater => self.view_int() > rhs.view_int(),
+            },
     {
         match (self, rhs) {
             (ExactInt::Small(a), ExactInt::Small(b)) => {

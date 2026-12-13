@@ -53,7 +53,6 @@ private structure Context where
   lhs : Array Expr
   fields : Array Expr
   scope : List (FVarId × String)
-  quantified : Bool := false
 
 private def Context.len (ctx : Context) : Expr :=
   mkApp2 (mkConst ``CRV.IndexedTrace.len) ctx.lhs[0]! ctx.lhs[2]!
@@ -68,7 +67,7 @@ private def Context.lookup (ctx : Context) (e : Expr) : MetaM String := do
 
 private def Context.bind (ctx : Context) (e : Expr) (name : String) : MetaM Context := do
   if ctx.scope.any (·.2 == name) then throwError "nested quantifier shadows {name}"
-  return { ctx with scope := (e.fvarId!, name) :: ctx.scope, quantified := true }
+  return { ctx with scope := (e.fvarId!, name) :: ctx.scope }
 
 private def realType := mkConst ``Real
 private def natType := mkConst ``Nat
@@ -143,7 +142,7 @@ private partial def lower (ctx : Context) (raw : Expr) : MetaM String := do
     return ← withLocalDeclD name ty fun binder => do
       if ← isDefEq ty ctx.fin then
         let childCtx ← ctx.bind binder "k"
-        return "(forall|k: int| 0 <= k < hi && lo <= k ==> " ++
+        return "(forall|k: int| #[trigger] lra_eval_in_range(k, lo, hi) ==> " ++
           (← lower childCtx (body.instantiate1 binder)) ++ ")"
       unless ← isProp ty do throwError "unsupported universal domain {ty}"
       return "(" ++ (← lower ctx ty) ++ " ==> " ++ (← lower ctx (body.instantiate1 binder)) ++ ")"
@@ -161,10 +160,10 @@ private partial def lower (ctx : Context) (raw : Expr) : MetaM String := do
       let v := formals[0]!
       if ← isDefEq ty ctx.fin then
         let childCtx ← ctx.bind v "j"
-        return "(exists|j: int| lo <= j < hi && " ++ (← lower childCtx body) ++ ")"
+        return "(exists|j: int| #![trigger ts[j]] lo <= j < hi && " ++ (← lower childCtx body) ++ ")"
       if ← isDefEq ty realType then
         let childCtx ← ctx.bind v "a"
-        return "(exists|a: real| " ++ (← lower childCtx body) ++ ")"
+        return "(exists|a: real| #![trigger Seq::<real>::empty().push(a)] " ++ (← lower childCtx body) ++ ")"
       unless ← isProp ty do throwError "unsupported existential domain {ty}"
       return "(" ++ (← witnessCondition ctx ty) ++ " && " ++ (← emit body) ++ ")"
   if e.isAppOfArity ``CRV.CoreFormula.sat 6 then
@@ -174,8 +173,7 @@ private partial def lower (ctx : Context) (raw : Expr) : MetaM String := do
     let valuation ← environment ctx args[4]!
     let child ← ctx.lookup args[5]!
     unless child == "p" || child == "q" do throwError "satisfaction must recurse on a child"
-    let mark := if ctx.quantified then "#[trigger] " else ""
-    return mark ++ s!"lra_eval_tree(*{child}, t, {index}, {valuation}, lo, hi)"
+    return s!"lra_eval_tree(*{child}, t, {index}, {valuation}, lo, hi)"
   if e.isAppOfArity ``RV.Interval.Contains 2 then
     expected args[0]! ctx.fields[0]!
     let delta ← appArgs args[1]! ``HSub.hSub 6
@@ -252,6 +250,12 @@ private def compileSemantic : MetaM Unit := do
     String.join arms ++
     "        LraEvalTree::Matrix(m) => exists|z: real| lra_real_matrix(m, env, z),
     }
+}"
+  -- Trigger on indices and singleton environments. A trigger on a recursive
+  -- child carries Verus's private fuel and cannot be instantiated by callers.
+  emitSpec "lra_eval_in_range" source
+    "(k: int, lo: int, hi: int) -> bool {
+    0 <= k < hi && lo <= k
 }"
   emitSpec "lra_eval_tree" source code
   emitSpec "eval_lra_formula_bounds" source
@@ -458,5 +462,20 @@ run_meta do
   compilePlan
   compileFallible
   compileSuccess
+  LeanVerus.emit "compiler" "" "lemma_lra_tree_rebase" "proof" (``rebaseIndex).toString
+    "pub(crate) proof fn lemma_lra_tree_rebase(
+    f: LraEvalTree, t: IndexedTrace, w: IndexedTrace, i: int, lo: int, hi: int, env: Seq<real>,
+)
+    requires
+        t.wf_spec(),
+        w.wf_spec(),
+        0 <= lo <= i < hi <= t.ts_spec().len(),
+        w.base_idx_spec() == t.base_idx_spec() + lo,
+        w.ts_spec() == t.ts_spec().subrange(lo, hi),
+        w.snapshots_spec() == t.snapshots_spec().subrange(lo, hi),
+    ensures
+        lra_eval_tree(f, t, i, env, lo, hi)
+            == lra_eval_tree(f, w, i - lo, env, 0, hi - lo),
+    decreases f,"
 
 end LeanVerus.RealEval

@@ -95,5 +95,5 @@ def check_fallible_change(records, work):
     header, success, failure = original.split("\n        (plan.wf()")
     expected = "\n        (plan.wf()".join((header, failure, success))
     if expected == original or actual[key]["code"] != expected:
-        raise binding.BindingError("the Lean result split did not reach the external contract")
-    print("Lean environment split change propagated to read-only LRA contract")
+        raise binding.BindingError("the Lean result split did not reach the generated LRA contract")
+    print("Lean environment split change propagated to verified LRA contract")

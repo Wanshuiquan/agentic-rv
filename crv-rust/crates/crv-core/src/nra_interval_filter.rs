@@ -744,7 +744,7 @@ proof fn cast_product(x: int, y: int)
     assert((x*y) as real == (x as real)*(y as real)) by (nonlinear_arith);
 }
 
-proof fn lemma_fraction_arith(a: (int,int), b: (int,int))
+pub(crate) proof fn lemma_fraction_arith(a: (int,int), b: (int,int))
     requires a.1 > 0, b.1 > 0,
     ensures
         rat_mul(a,b).1 > 0, rat_add(a,b).1 > 0,

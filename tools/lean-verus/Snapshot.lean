@@ -231,4 +231,59 @@ run_meta do
   LeanVerus.emit "trace" "Snapshot" "relations" "exec" proj
     "pub fn relations(&self) -> (out: &[(String, Vec<Vec<ExactRat>>)])\n    ensures\n        out@ == self.relations_spec(),"
 
+
+run_meta do
+  for ax in ← Lean.collectAxioms ``holds do
+    unless #[``propext, ``Classical.choice, ``Quot.sound].contains ax do
+      throwError "unexpected axiom {ax} in snapshot holds"
+  LeanVerus.emit "trace" "Snapshot" "holds_wf" "exec" (``holds).toString
+    "pub(crate) fn holds_wf(&self, rel: &str, tuple: &[ExactRat]) -> (out: bool)
+        requires snapshot_wf_spec(*self), crate::compiler::env_rat_wf(tuple@),
+        ensures out == snapshot_holds_spec(*self, rel@, crate::compiler::core_lra_real_env(tuple@)),"
+
+private def namedIndex (s : Store) (rel : List Char) (i : Nat) : Prop :=
+  ∃ h : i < s.relations.length, (s.relations.get ⟨i, h⟩).1 = rel
+
+private noncomputable def lookupRows (s : Store) (rel : List Char) : Rows := by
+  classical
+  exact if h : ∃ i, namedIndex s rel i then
+    (s.relations.get ⟨Nat.find h, (Nat.find_spec h).choose⟩).2
+  else []
+
+private theorem lookupRows_firstNamed (s : Store) (rel : List Char) :
+    ((∃ i : Fin s.relations.length, (s.relations.get i).1 = rel) →
+      ∃ i : Fin s.relations.length, firstNamed s rel i ∧ lookupRows s rel = (s.relations.get i).2) ∧
+    ((∀ i : Fin s.relations.length, (s.relations.get i).1 ≠ rel) → lookupRows s rel = []) := by
+  classical
+  constructor
+  · intro ⟨i, hi⟩
+    have hex : ∃ j, namedIndex s rel j := ⟨i.val, i.isLt, hi⟩
+    let j : Fin s.relations.length := ⟨Nat.find hex, (Nat.find_spec hex).choose⟩
+    refine ⟨j, ⟨(Nat.find_spec hex).choose_spec, ?_⟩, ?_⟩
+    · intro k hk he
+      exact Nat.find_min hex hk ⟨k.isLt, he⟩
+    · simp [lookupRows, hex, j]
+  · intro hn
+    have h : ¬ ∃ i, namedIndex s rel i := by
+      intro ⟨i, hi, he⟩
+      exact hn ⟨i, hi⟩ he
+    simp [lookupRows, h]
+
+run_meta do
+  for ax in ← Lean.collectAxioms ``lookupRows_firstNamed do
+    unless #[``propext, ``Classical.choice, ``Quot.sound].contains ax do
+      throwError "unexpected axiom {ax} in first relation lookup"
+  LeanVerus.emit "trace" "Snapshot" "tuples_for" "exec" (``lookupRows_firstNamed).toString
+    (String.intercalate "\n" [
+      "pub fn tuples_for(&self, rel: &str) -> (out: &[Vec<ExactRat>])",
+      "    ensures",
+      "        (exists|i: int| 0 <= i < self.relations_spec().len()",
+      "            && #[trigger] self.relations_spec()[i].0@ == rel@)",
+      "        ==> (exists|i: int| 0 <= i < self.relations_spec().len()",
+      "            && #[trigger] self.relations_spec()[i].0@ == rel@",
+      "            && (forall|j: int| 0 <= j < i ==> #[trigger] self.relations_spec()[j].0@ != rel@)",
+      "            && out@ == self.relations_spec()[i].1@),",
+      "        (forall|i: int| 0 <= i < self.relations_spec().len()",
+      "            ==> #[trigger] self.relations_spec()[i].0@ != rel@) ==> out@.len() == 0,"])
+
 end LeanVerus.Snapshot

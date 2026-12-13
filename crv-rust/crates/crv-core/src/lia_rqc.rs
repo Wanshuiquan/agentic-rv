@@ -4,8 +4,8 @@
 //! - Tier 3: `build_lia_sample_points` (`O(|cuts| * (M + 1))`, zero pairwise midpoints) &
 //!   `tiered_lia_decide_1` (`CrvBlock5/LiaCutSampling.lean`)
 
+#[cfg(test)]
 use num_bigint::BigInt;
-use num_traits::{Signed, Zero};
 use vstd::prelude::*;
 
 use crate::int_num::{ExactInt, lcm_checked_usize};
@@ -1173,7 +1173,7 @@ fn descending_int_indices(cuts: &[ExactInt]) -> (result: Option<Vec<usize>>)
     Some(order)
 }
 
-fn sort_and_dedup_ints(cuts: &[ExactInt]) -> (res: Vec<ExactInt>)
+pub(crate) fn sort_and_dedup_ints(cuts: &[ExactInt]) -> (res: Vec<ExactInt>)
     ensures
         res@.len() <= cuts@.len(),
         strictly_increasing_int_spec(res@),
@@ -1273,6 +1273,173 @@ fn sort_and_dedup_ints(cuts: &[ExactInt]) -> (res: Vec<ExactInt>)
     out
 }
 
+/// Equality and strict-order tests against every cut agree at both points.
+pub open spec fn lia_same_cut_order(cuts:Seq<ExactInt>,x:int,y:int) -> bool {
+    forall|i:int| 0<=i<cuts.len() ==> {
+        let c=(#[trigger] cuts[i]).view_int();
+        (x < c <==> y < c) && (x == c <==> y == c)
+    }
+}
+
+/// A sample in each intersection of a cell and a residue class.
+pub open spec fn lia_cut_has_sample(cuts:Seq<ExactInt>,samples:Seq<ExactInt>,period:int,x:int) -> bool {
+    exists|y:int| #[trigger] contains_int_elem(samples,y) && y % period == x % period
+        && lia_same_cut_order(cuts,x,y)
+}
+
+spec fn lia_sample_block(samples:Seq<ExactInt>,start:int,count:int) -> bool {
+    forall|v:int| start<=v<start+count ==> #[trigger] contains_int_elem(samples,v)
+}
+
+spec fn lia_block_len(cuts:Seq<ExactInt>,i:int,p:int) -> int {
+    if i+1<cuts.len() && cuts[i+1].view_int()-cuts[i].view_int()<p+1 {
+        cuts[i+1].view_int()-cuts[i].view_int()
+    } else {
+        p+1
+    }
+}
+
+spec fn lia_all_blocks(samples:Seq<ExactInt>,cuts:Seq<ExactInt>,p:int,stop:int) -> bool {
+    forall|i:int| 0<=i<stop ==> #[trigger] lia_sample_block(samples,cuts[i].view_int(),lia_block_len(cuts,i,p))
+}
+
+proof fn lemma_sample_block_push(samples:Seq<ExactInt>,v:ExactInt,start:int,count:int)
+    ensures
+        lia_sample_block(samples,start,count) ==> lia_sample_block(samples.push(v),start,count),
+        lia_sample_block(samples,start,count) && v.view_int()==start+count
+            ==> lia_sample_block(samples.push(v),start,count+1),
+{
+    let next=samples.push(v);
+    assert forall|w:int| #[trigger] contains_int_elem(samples,w)
+        implies contains_int_elem(next,w) by {
+        let i=choose|i:int| 0<=i<samples.len() && (#[trigger] samples[i]).view_int()==w;
+        assert(next[i]==samples[i]);
+    }
+    assert(next[samples.len() as int]==v);
+    assert(contains_int_elem(next,v.view_int()));
+    if lia_sample_block(samples,start,count) {
+        assert forall|w:int| start<=w<start+count
+            implies #[trigger] contains_int_elem(next,w) by {
+            assert(contains_int_elem(samples,w));
+        }
+        if v.view_int()==start+count {
+            assert forall|w:int| start<=w<start+count+1
+                implies #[trigger] contains_int_elem(next,w) by {
+                if w<start+count { assert(contains_int_elem(samples,w)); }
+                else { assert(w==v.view_int()); }
+            }
+        }
+    }
+}
+
+proof fn lemma_old_blocks_push(samples:Seq<ExactInt>,v:ExactInt,cuts:Seq<ExactInt>,p:int,stop:int)
+    requires lia_all_blocks(samples,cuts,p,stop),
+    ensures lia_all_blocks(samples.push(v),cuts,p,stop),
+{
+    assert forall|i:int| 0<=i<stop implies
+        #[trigger] lia_sample_block(samples.push(v),cuts[i].view_int(),lia_block_len(cuts,i,p)) by {
+        lemma_sample_block_push(samples,v,cuts[i].view_int(),lia_block_len(cuts,i,p));
+    }
+}
+
+proof fn lemma_next_sample_block(samples:Seq<ExactInt>,cuts:Seq<ExactInt>,p:int,stop:int)
+    requires
+        lia_all_blocks(samples,cuts,p,stop),
+        lia_sample_block(samples,cuts[stop].view_int(),lia_block_len(cuts,stop,p)),
+    ensures lia_all_blocks(samples,cuts,p,stop+1),
+{
+    assert forall|i:int| 0<=i<stop+1 implies
+        #[trigger] lia_sample_block(samples,cuts[i].view_int(),lia_block_len(cuts,i,p)) by {}
+}
+
+proof fn lemma_lia_representative(start:int,p:int,x:int) -> (y:int)
+    requires p>0,
+    ensures start<=y<start+p, y%p==x%p, start<=x ==> y<=x,
+{
+    use vstd::arithmetic::div_mod::*;
+    let d=x-start;
+    let q=d/p;
+    let r=d%p;
+    let y=start+r;
+    lemma_fundamental_div_mod(d,p);
+    lemma_mod_bound(d,p);
+    assert(x-y==p*q);
+    lemma_fundamental_div_mod_converse_mod(x-y,p,q,0);
+    lemma_mod_equivalence(x,y,p);
+    if x>=start {
+        if q<0 {
+            assert(p*q<=-p) by (nonlinear_arith) requires q<0, p>0;
+        }
+    }
+    y
+}
+
+proof fn lemma_lia_least_cut_above(cuts:Seq<ExactInt>,i:int,x:int) -> (j:int)
+    requires
+        0<=i<=cuts.len(),
+        forall|k:int| 0<=k<i ==> (#[trigger] cuts[k]).view_int()<=x,
+    ensures
+        i<=j<=cuts.len(),
+        forall|k:int| 0<=k<j ==> (#[trigger] cuts[k]).view_int()<=x,
+        j<cuts.len() ==> x<cuts[j].view_int(),
+    decreases cuts.len()-i,
+{
+    if i == cuts.len() || x<cuts[i].view_int() {
+        i
+    } else {
+        lemma_lia_least_cut_above(cuts,i+1,x)
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn lemma_lia_sample_cover(
+    cuts:Seq<ExactInt>,ordered:Seq<ExactInt>,samples:Seq<ExactInt>,p:int,x:int,
+)
+    requires
+        p>0,
+        strictly_increasing_int_spec(ordered),
+        forall|i:int| 0<=i<cuts.len() ==> contains_int_elem(ordered,(#[trigger] cuts[i]).view_int()),
+        lia_all_blocks(samples,ordered,p,ordered.len() as int),
+        lia_sample_block(samples,if ordered.len()==0 {0} else {ordered[0].view_int()-p},p),
+    ensures lia_cut_has_sample(cuts,samples,p,x),
+{
+    let i=lemma_lia_least_cut_above(ordered,0,x);
+    let y=if ordered.len()==0 {
+        let y=lemma_lia_representative(0,p,x);
+        assert(contains_int_elem(samples,y));
+        y
+    } else if i==0 {
+        let y=lemma_lia_representative(ordered[0].view_int()-p,p,x);
+        assert(contains_int_elem(samples,y));
+        assert(y<ordered[0].view_int());
+        y
+    } else {
+        let c=ordered[i-1].view_int();
+        let y=if x==c { x } else { lemma_lia_representative(c+1,p,x) };
+        let len=lia_block_len(ordered,i-1,p);
+        assert(c<=y<c+len);
+        assert(lia_sample_block(samples,c,len));
+        assert(contains_int_elem(samples,y));
+        y
+    };
+    assert forall|k:int| 0<=k<cuts.len() implies {
+        let c=(#[trigger] cuts[k]).view_int();
+        (x<c)==(y<c) && (x==c)==(y==c)
+    } by {
+        let j=choose|j:int| 0<=j<ordered.len() && (#[trigger] ordered[j]).view_int()==cuts[k].view_int();
+        if i==0 {
+            assert(ordered[0].view_int()<=ordered[j].view_int());
+        } else if j<i-1 {
+            assert(ordered[j].view_int()<ordered[i-1].view_int());
+        } else if j>i-1 {
+            assert(ordered[j].view_int()>=ordered[i].view_int());
+            assert(y<=x);
+        }
+    }
+    assert(lia_same_cut_order(cuts,x,y));
+    assert(lia_cut_has_sample(cuts,samples,p,x));
+}
+
 /// Natively verified one-pass tight `philly.pdf` §1.6.6 integer sample generator (`CRV.buildLiaSamples`).
 /// Emits `[0, period)` when `cuts` is empty; otherwise `[b₀ - period, b₀ - 1]` followed
 /// by contiguous truncated blocks `[b_i, min(b_i + period, b_{i+1} - 1)]`. Zero pairwise midpoints.
@@ -1285,8 +1452,12 @@ pub fn build_lia_sample_points(cuts: &[ExactInt], period: usize) -> (samples: Ve
         samples@.len() <= cuts@.len() * (period as int + 1) + period as int,
         strictly_increasing_int_spec(samples@),
         forall|i: int| 0 <= i < cuts@.len() ==> contains_int_elem(samples@, (#[trigger] cuts@[i]).view_int()),
+        forall|x:int| #[trigger] lia_cut_has_sample(cuts@,samples@,period as int,x),
 {
     let dedup = sort_and_dedup_ints(cuts);
+    let ghost p=period as int;
+    let ghost first=if dedup@.len()==0 {0} else {dedup@[0].view_int()-p};
+
     if dedup.len() == 0 {
         proof {
             if cuts@.len() > 0 {
@@ -1307,6 +1478,15 @@ pub fn build_lia_sample_points(cuts: &[ExactInt], period: usize) -> (samples: Ve
             samples.push(ExactInt::from_usize(k));
             k += 1;
         }
+        proof {
+            assert forall|v:int| 0<=v<p implies #[trigger] contains_int_elem(samples@,v) by {
+                assert(samples@[v].view_int()==v);
+            }
+            assert(lia_sample_block(samples@,0,p));
+            assert forall|x:int| #[trigger] lia_cut_has_sample(cuts@,samples@,p,x) by {
+                lemma_lia_sample_cover(cuts@,dedup@,samples@,p,x);
+            }
+        }
         return samples;
     }
 
@@ -1315,6 +1495,9 @@ pub fn build_lia_sample_points(cuts: &[ExactInt], period: usize) -> (samples: Ve
     while tk < period
         invariant
             0 <= tk <= period,
+            p==period as int,
+            first==dedup@[0].view_int()-p,
+            lia_sample_block(samples@,first,tk as int),
             period >= 1,
             dedup@.len() > 0,
             strictly_increasing_int_spec(dedup@),
@@ -1326,6 +1509,8 @@ pub fn build_lia_sample_points(cuts: &[ExactInt], period: usize) -> (samples: Ve
     {
         let off = ExactInt::from_usize(period - tk);
         let pt = dedup[0].sub(&off);
+        assert(pt.view_int()==first+tk as int);
+        proof { lemma_sample_block_push(samples@,pt,first,tk as int); }
         samples.push(pt);
         tk += 1;
     }
@@ -1341,6 +1526,10 @@ pub fn build_lia_sample_points(cuts: &[ExactInt], period: usize) -> (samples: Ve
     while i < dedup.len()
         invariant
             0 <= i <= dedup@.len(),
+            p==period as int,
+            first==dedup@[0].view_int()-p,
+            lia_sample_block(samples@,first,p),
+            lia_all_blocks(samples@,dedup@,p,i as int),
             dedup@.len() > 0,
             dedup@.len() <= cuts@.len(),
             period >= 1,
@@ -1358,18 +1547,21 @@ pub fn build_lia_sample_points(cuts: &[ExactInt], period: usize) -> (samples: Ve
         let cnt: usize = if i + 1 < dedup.len() {
             let gap = dedup[i + 1].sub(&dedup[i]);
             if gap.lt_int(&period_plus_one) {
-                match gap.try_to_usize() {
-                    Some(v) => v,
-                    None => period + 1,
-                }
+                assert(0<gap.view_int()<=usize::MAX);
+                let c=gap.try_to_usize().unwrap();
+                assert(c as int==lia_block_len(dedup@,i as int,p));
+                c
             } else {
+                assert(p+1==lia_block_len(dedup@,i as int,p));
                 period + 1
             }
         } else {
+            assert(p+1==lia_block_len(dedup@,i as int,p));
             period + 1
         };
         proof {
             assert(1 <= cnt && cnt <= period + 1);
+            assert(cnt as int==lia_block_len(dedup@,i as int,p));
             if i + 1 < dedup@.len() {
                 assert(cnt as int <= dedup@[(i + 1) as int].view_int() - dedup@[i as int].view_int());
             }
@@ -1379,6 +1571,12 @@ pub fn build_lia_sample_points(cuts: &[ExactInt], period: usize) -> (samples: Ve
         while k < cnt
             invariant
                 0 <= i < dedup@.len(),
+                p==period as int,
+            first==dedup@[0].view_int()-p,
+                lia_sample_block(samples@,first,p),
+                lia_all_blocks(samples@,dedup@,p,i as int),
+                lia_sample_block(samples@,dedup@[i as int].view_int(),k as int),
+                cnt as int==lia_block_len(dedup@,i as int,p),
                 0 <= k <= cnt,
                 1 <= cnt <= period + 1,
                 i + 1 < dedup@.len() ==> cnt as int <= dedup@[(i + 1) as int].view_int() - dedup@[i as int].view_int(),
@@ -1401,6 +1599,11 @@ pub fn build_lia_sample_points(cuts: &[ExactInt], period: usize) -> (samples: Ve
             let ghost cur_val = dedup@[i as int].view_int();
             let off = ExactInt::from_usize(k);
             let pt = dedup[i].add(&off);
+            proof {
+                lemma_sample_block_push(samples@,pt,first,p);
+                lemma_sample_block_push(samples@,pt,cur_val,k as int);
+                lemma_old_blocks_push(samples@,pt,dedup@,p,i as int);
+            }
             samples.push(pt);
             proof {
                 if k == 0 {
@@ -1426,6 +1629,7 @@ pub fn build_lia_sample_points(cuts: &[ExactInt], period: usize) -> (samples: Ve
                     samples@.len() <= (i as int) * (period as int + 1) + (period as int) + (cnt as int),
                     cnt as int <= period as int + 1;
         }
+        proof { lemma_next_sample_block(samples@,dedup@,p,i as int); }
         i += 1;
     }
 
@@ -1443,17 +1647,25 @@ pub fn build_lia_sample_points(cuts: &[ExactInt], period: usize) -> (samples: Ve
             assert(contains_int_elem(samples@, dedup@[m].view_int()));
         };
     }
+    assert forall|x:int| #[trigger] lia_cut_has_sample(cuts@,samples@,p,x) by {
+        lemma_lia_sample_cover(cuts@,dedup@,samples@,p,x);
+    }
     samples
 }
 
 } // verus!
 
+verus! {
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[verifier::allow(autoderive_clone_without_spec)]
 pub struct LinearIntAtom1D {
     pub a: ExactInt,
     pub b: ExactInt,
     pub op: CmpOp,
 }
+
+} // verus!
 
 impl LinearIntAtom1D {
     pub fn eval_int(&self, z: &ExactInt) -> bool {
@@ -1472,13 +1684,18 @@ impl LinearIntAtom1D {
     }
 }
 
+verus! {
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[verifier::allow(autoderive_clone_without_spec)]
 pub struct CongrIntAtom1D {
     pub a: ExactInt,
     pub b: ExactInt,
     pub modulus: usize,
     pub rem: ExactInt,
 }
+
+} // verus!
 
 impl CongrIntAtom1D {
     pub fn new(a: ExactInt, b: ExactInt, modulus: usize, rem: ExactInt) -> Result<Self, &'static str> {
@@ -1520,6 +1737,8 @@ impl CongrIntAtom1D {
     }
 }
 
+verus! {
+
 pub enum BoolLIA {
     Cmp(LinearIntAtom1D),
     Congr(CongrIntAtom1D),
@@ -1528,6 +1747,8 @@ pub enum BoolLIA {
     Conj(Box<BoolLIA>, Box<BoolLIA>),
     Disj(Box<BoolLIA>, Box<BoolLIA>),
 }
+
+} // verus!
 
 impl_iter_ast! {
     ty: BoolLIA,
@@ -1541,60 +1762,19 @@ impl_iter_ast! {
     binary_scalar: [],
 }
 
+verus! {
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiaRqcTierUsed {
     Helly { probed_excl: bool },
     CutSample { sample_count: usize, period: usize },
 }
 
+} // verus!
+
 impl BoolLIA {
     pub fn eval_int(&self, z: &ExactInt) -> bool {
-        enum Op<'a> {
-            Enter(&'a BoolLIA),
-            ExitNeg,
-            AfterConjLeft(&'a BoolLIA),
-            AfterDisjLeft(&'a BoolLIA),
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<bool> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    BoolLIA::Cmp(a) => vals.push(a.eval_int(z)),
-                    BoolLIA::Congr(c) => vals.push(c.eval_int(z)),
-                    BoolLIA::Guard(b) => vals.push(*b),
-                    BoolLIA::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    BoolLIA::Conj(p, q) => {
-                        ops.push(Op::AfterConjLeft(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    BoolLIA::Disj(p, q) => {
-                        ops.push(Op::AfterDisjLeft(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let b = vals.pop().unwrap();
-                    vals.push(!b);
-                }
-                Op::AfterConjLeft(q) => {
-                    if *vals.last().unwrap() {
-                        vals.pop();
-                        ops.push(Op::Enter(q));
-                    }
-                }
-                Op::AfterDisjLeft(q) => {
-                    if !*vals.last().unwrap() {
-                        vals.pop();
-                        ops.push(Op::Enter(q));
-                    }
-                }
-            }
-        }
-        vals.pop().unwrap()
+        crate::lia_compiler::lia_eval_bool_at(self,z)
     }
 
     pub fn cuts_of(&self) -> Vec<ExactInt> {
@@ -1669,10 +1849,6 @@ impl BoolLIA {
 
     pub fn period_of(&self) -> Option<usize> {
         self.period_of_checked(true)
-    }
-
-    fn period_of_positive(&self) -> Option<usize> {
-        self.period_of_checked(false)
     }
 
     fn period_of_checked(&self, check_pos: bool) -> Option<usize> {
@@ -1781,124 +1957,7 @@ impl LiaConjBounds {
         Self::collect_into_inner(p, &mut acc, true, true).then_some(acc)
     }
 
-    fn flatten_positive(p: &BoolLIA, allow_congr: bool) -> Option<Self> {
-        let mut acc = Self::empty_true();
-        Self::collect_into_inner(p, &mut acc, allow_congr, false).then_some(acc)
-    }
-}
 
-fn euclid_div_rem_pos_bigint(a: &BigInt, m: &BigInt) -> (BigInt, BigInt) {
-    let mut q = a / m;
-    let mut r = a % m;
-    if r.is_negative() {
-        r += m;
-        q -= 1;
-    }
-    (q, r)
-}
-
-fn floor_div_pos_bigint(a: &BigInt, m: &BigInt) -> BigInt {
-    euclid_div_rem_pos_bigint(a, m).0
-}
-
-fn ceil_div_pos_bigint(a: &BigInt, m: &BigInt) -> BigInt {
-    let (q, r) = euclid_div_rem_pos_bigint(a, m);
-    if r.is_zero() { q } else { q + 1 }
-}
-
-fn extended_gcd_nonneg(a: BigInt, b: BigInt) -> (BigInt, BigInt, BigInt) {
-    let mut old_r = a;
-    let mut r = b;
-    let mut old_s = BigInt::from(1);
-    let mut s = BigInt::from(0);
-    let mut old_t = BigInt::from(0);
-    let mut t = BigInt::from(1);
-    while !r.is_zero() {
-        let q = &old_r / &r;
-        let next_r = old_r - &q * &r;
-        old_r = r;
-        r = next_r;
-        let next_s = old_s - &q * &s;
-        old_s = s;
-        s = next_s;
-        let next_t = old_t - &q * &t;
-        old_t = t;
-        t = next_t;
-    }
-    (old_r, old_s, old_t)
-}
-
-fn extended_gcd_signed_pos(a: &BigInt, m: &BigInt) -> (BigInt, BigInt, BigInt) {
-    let (g, x_abs, y) = extended_gcd_nonneg(a.abs(), m.clone());
-    let x = if a.is_negative() { -x_abs } else { x_abs };
-    (g, x, y)
-}
-
-fn solve_congr_system_crt_positive(congrs: &[CongrIntAtom1D]) -> Option<(BigInt, BigInt)> {
-    let mut cur_rem = BigInt::from(0);
-    let mut cur_mod = BigInt::from(1);
-    for c in congrs {
-        let m = BigInt::from(c.modulus);
-        let a = c.a.to_bigint();
-        let b = c.b.to_bigint();
-        let rem = c.rem.to_bigint();
-        let (_, rhs) = euclid_div_rem_pos_bigint(&(rem - b), &m);
-        if a.is_zero() {
-            if !rhs.is_zero() {
-                return None;
-            }
-            continue;
-        }
-        let (g, x, _) = extended_gcd_signed_pos(&a, &m);
-        if !(&rhs % &g).is_zero() {
-            return None;
-        }
-        let m_red = &m / &g;
-        let sol_unreduced = (&rhs / &g) * x;
-        let (_, r_new) = euclid_div_rem_pos_bigint(&sol_unreduced, &m_red);
-
-        let (g_crt, u_crt, _) = extended_gcd_nonneg(cur_mod.clone(), m_red.clone());
-        let diff = &r_new - &cur_rem;
-        if !(&diff % &g_crt).is_zero() {
-            return None;
-        }
-        let m_step = &m_red / &g_crt;
-        let k_crt = euclid_div_rem_pos_bigint(&((&diff / &g_crt) * u_crt), &m_step).1;
-        let lcm = (&cur_mod / &g_crt) * &m_red;
-        cur_rem = euclid_div_rem_pos_bigint(&(&cur_rem + &cur_mod * k_crt), &lcm).1;
-        cur_mod = lcm;
-    }
-    Some((cur_rem, cur_mod))
-}
-
-fn solve_conj_with_congr_crt_positive(conj: &LiaConjBounds) -> (bool, LiaRqcTierUsed) {
-    if !conj.guards {
-        return (false, LiaRqcTierUsed::Helly { probed_excl: false });
-    }
-    let Some((cur_rem, cur_mod)) = solve_congr_system_crt_positive(&conj.congrs) else {
-        return (false, LiaRqcTierUsed::Helly { probed_excl: false });
-    };
-
-    let mut k_lowers = Vec::with_capacity(conj.lowers.len());
-    for l in &conj.lowers {
-        let num = l.to_bigint() - &cur_rem;
-        k_lowers.push(ExactInt::from_bigint(ceil_div_pos_bigint(&num, &cur_mod)));
-    }
-    let mut k_uppers = Vec::with_capacity(conj.uppers.len());
-    for u in &conj.uppers {
-        let num = u.to_bigint() - &cur_rem;
-        k_uppers.push(ExactInt::from_bigint(floor_div_pos_bigint(&num, &cur_mod)));
-    }
-    let mut k_excluded = Vec::new();
-    for e in &conj.excluded {
-        let (q, r) = euclid_div_rem_pos_bigint(&(e.to_bigint() - &cur_rem), &cur_mod);
-        if r.is_zero() {
-            k_excluded.push(ExactInt::from_bigint(q));
-        }
-    }
-
-    let (sat, probed_excl) = lia_helly_decide_with_probe(true, &k_lowers, &k_uppers, &k_excluded);
-    (sat, LiaRqcTierUsed::Helly { probed_excl })
 }
 
 /// Overflow-checked, bounded sample generator enforcing `period <= MAX_LIA_ENUM_PERIOD`
@@ -1932,51 +1991,12 @@ pub fn try_build_lia_sample_points(
     Ok(build_lia_sample_points(cuts, period))
 }
 
-fn eval_cut_sample_points(
-    p: &BoolLIA,
-    period: usize,
-) -> Result<(bool, LiaRqcTierUsed), LiaCompileError> {
-    if period > MAX_LIA_ENUM_PERIOD {
-        return Err(LiaCompileError::ModulusPeriodOverflow);
-    }
-    let cuts = p.cuts_of();
-    let samples = try_build_lia_sample_points(&cuts, period)?;
-    let sample_count = samples.len();
-    let sat = samples.iter().any(|z| p.eval_int(z));
-    Ok((
-        sat,
-        LiaRqcTierUsed::CutSample {
-            sample_count,
-            period,
-        },
-    ))
-}
-
 /// 1D Presburger decision procedure routing pure linear conjunctions to
 /// `lia_helly_decide_with_probe`, pure conjunctive congruences with huge/overflowing LCMs
-/// to exact arbitrary-precision `BigInt` Extended-GCD + CRT + Helly, and bounded
+/// to exact arbitrary-precision `ExactInt` extended GCD, CRT and Helly, and bounded
 /// Boolean/congruence combinations to `try_build_lia_sample_points` (`CRV.tieredLiaDecide1`).
 pub fn tiered_lia_decide_1(p: &BoolLIA) -> Result<(bool, LiaRqcTierUsed), LiaCompileError> {
-    if !p.all_moduli_positive() {
-        return Err(LiaCompileError::InvalidModulus);
-    }
-    if let Some(conj) = LiaConjBounds::flatten_positive(p, false) {
-        let (sat, probed_excl) =
-            lia_helly_decide_with_probe(conj.guards, &conj.lowers, &conj.uppers, &conj.excluded);
-        return Ok((sat, LiaRqcTierUsed::Helly { probed_excl }));
-    }
-    if let Some(conj) = LiaConjBounds::flatten_positive(p, true) {
-        if let Some(period) = p.period_of_positive() {
-            if let Ok(res) = eval_cut_sample_points(p, period) {
-                return Ok(res);
-            }
-        }
-        return Ok(solve_conj_with_congr_crt_positive(&conj));
-    }
-    let period = p
-        .period_of_positive()
-        .ok_or(LiaCompileError::ModulusPeriodOverflow)?;
-    eval_cut_sample_points(p, period)
+    crate::lia_compiler::lia_decide_one_dimensional(p)
 }
 
 #[cfg(test)]

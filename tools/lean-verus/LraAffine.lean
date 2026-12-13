@@ -558,5 +558,20 @@ run_meta do
   emitLinearity
   emitCompileAffine
   emitCompileBody
+  LeanVerus.emit "lra_rqc_philly" "" "compile_lra_leaf" "exec" (``CRV.compileBody_sound).toString
+    "pub(crate) fn compile_lra_leaf(f: &CoreFormula) -> (out: Option<QueryPlan>)
+    requires
+        *f is Tp || *f is Rel || *f is Atom,
+        core_formula_all_wf_spec(*f),
+    ensures
+        match out {
+            Some(q) => (forall|t: IndexedTrace, i: int, e: Seq<real>, lo: int, hi: int|
+                #[trigger] crate::compiler::lra_eval_tree(lra_affine_eval_tree(q), t, i, e, lo, hi)
+                    == crate::compiler::lra_eval_tree(crate::compiler::lra_formula_eval_tree(lra_formula_view(*f)), t, i, e, lo, hi))
+                && (forall|d: nat, cap: nat|
+                    #[trigger] lra_eval_tree_need(lra_affine_eval_tree(q), d, cap)
+                        == lra_eval_tree_need(crate::compiler::lra_formula_eval_tree(lra_formula_view(*f)), d, cap)),
+            None => lra_compile_body(lra_formula_view(*f)).is_none(),
+        },"
 
 end LeanVerus.LraAffine

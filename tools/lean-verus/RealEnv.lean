@@ -345,5 +345,8 @@ run_meta do
       "    if args.len() == 0 { 0 }
     else { lra_need_max(args[0], lra_needs_max(args.drop_first())) }
 }")
+  LeanVerus.emit "lra_rqc_philly" "" "lra_arity_fits" "exec" (``queryNeed).toString
+    "pub(crate) fn lra_arity_fits(q: &ExecutableQuery, limit: usize) -> (fits: bool)
+    ensures fits == (lra_query_min_env_spec(*q) <= limit),"
 
 end LeanVerus.RealEnv

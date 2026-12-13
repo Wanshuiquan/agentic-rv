@@ -265,10 +265,87 @@ private def emitWindow : MetaM Unit := do
       ("pub open spec fn window_bounds(ts: Seq<ExactRat>, anchor: int, dm: ExactRat, dp: ExactRat, lo: int, hi: int) -> bool {\n" ++
         indent 4 expr ++ "\n}")
 
+private def emitSliceWitness (layout : Layout) : MetaM Unit := do
+  let name := if layout.owner == "IndexedTrace" then "lemma_trace_slice" else "lemma_int_trace_slice"
+  let trace := layout.owner
+  LeanVerus.emit layout.moduleName "" name "proof" (``Storage.slicePost_of_window).toString
+    ("pub(crate) proof fn " ++ name ++ "(t: " ++ trace ++ ", lo: int, hi: int) -> (w: " ++ trace ++ ")
+    requires
+        t.wf_spec(),
+        0 <= lo < hi <= t.ts_spec().len(),
+    ensures
+        w.wf_spec(),
+        w.base_idx_spec() == t.base_idx_spec() + lo,
+        w.ts_spec() == t.ts_spec().subrange(lo, hi),
+        w.snapshots_spec() == t.snapshots_spec().subrange(lo, hi),")
+
 run_meta do
   emitWindow
   emitDataDomain
   layouts.forM emitTryNew
   layouts.forM emitSlice
+  layouts.forM emitSliceWitness
+  LeanVerus.emit "locality" "" "lemma_window_exists" "proof" (``planWindow).toString
+    "pub(crate) proof fn lemma_window_exists(ts: Seq<ExactRat>, i: int, dm: ExactRat, dp: ExactRat)
+    requires
+        monotone_times_spec(ts), 0 <= i < ts.len(),
+        dm.wf(), dp.wf(), rat_le(rat_zero(), dm.view_rat()), rat_le(rat_zero(), dp.view_rat()),
+    ensures exists|lo: int, hi: int| #[trigger] window_bounds(ts,i,dm,dp,lo,hi),"
+
+/-- Membership of a clock index in the temporal operator's search interval.
+The direction restricts which occurrence can serve as the temporal witness. -/
+def temporalMember (clock : Nat → ℚ) (iv : RV.Interval) (anchor j : Nat) (past : Bool) : Prop :=
+  if past then j ≤ anchor ∧ iv.Contains ((clock anchor : ℝ) - (clock j : ℝ))
+  else anchor ≤ j ∧ iv.Contains ((clock j : ℝ) - (clock anchor : ℝ))
+
+theorem temporalMember_rat (clock : Nat → ℚ) (iv : RV.Interval) (anchor j : Nat) (past : Bool) :
+    temporalMember clock iv anchor j past ↔
+      if past then j ≤ anchor ∧ CRV.containsQ iv (clock anchor - clock j) = true
+      else anchor ≤ j ∧ CRV.containsQ iv (clock j - clock anchor) = true := by
+  cases past <;> simp only [temporalMember, Bool.false_eq_true, ite_false, ite_true,
+    CRV.containsQ_iff, Rat.cast_sub]
+
+/-- Postcondition for a half-open range selected from a monotone clock. -/
+def temporalBand (clock : Nat → ℚ) (len : Nat) (iv : RV.Interval) (anchor start stop : Nat) (past : Bool) : Prop :=
+  (if past then start ≤ stop ∧ stop ≤ anchor + 1
+   else anchor ≤ start ∧ start ≤ stop ∧ stop ≤ len) ∧
+  ∀ j, j < len → (start ≤ j ∧ j < stop) ↔ temporalMember clock iv anchor j past
+
+private def emitTemporalBands : MetaM Unit := do
+  let allowed := [``propext, ``Classical.choice, ``Quot.sound]
+  let unexpected := (← Lean.collectAxioms ``temporalMember_rat).filter (!allowed.contains ·)
+  unless unexpected.isEmpty do
+    throwError "unexpected axioms in temporalMember_rat: {unexpected}"
+  LeanVerus.emit "ast_macros" "" "time_window_member" "spec" (``temporalMember).toString
+    "pub(crate) open spec fn time_window_member(ts: Seq<ExactRat>, iv: Interval, i: int, j: int, past: bool) -> bool {
+    if past {
+        j <= i && crate::compiler::lra_real_interval(iv, crate::lra_rqc_philly::lra_rat_value(ts[i].view_rat()) - crate::lra_rqc_philly::lra_rat_value(ts[j].view_rat()))
+    } else {
+        i <= j && crate::compiler::lra_real_interval(iv, crate::lra_rqc_philly::lra_rat_value(ts[j].view_rat()) - crate::lra_rqc_philly::lra_rat_value(ts[i].view_rat()))
+    }
+}"
+  LeanVerus.emit "ast_macros" "" "lemma_time_window_member_rat" "proof" (``temporalMember_rat).toString
+    "pub(crate) proof fn lemma_time_window_member_rat(ts: Seq<ExactRat>, iv: Interval, i: int, j: int, past: bool)
+    requires
+        0 <= i < ts.len(), 0 <= j < ts.len(), ts[i].wf(), ts[j].wf(), iv.wf(),
+    ensures
+        time_window_member(ts, iv, i, j, past) == if past {
+            j <= i && iv.contains_rat_spec(crate::num::rat_sub(ts[i].view_rat(), ts[j].view_rat()))
+        } else {
+            i <= j && iv.contains_rat_spec(crate::num::rat_sub(ts[j].view_rat(), ts[i].view_rat()))
+        },"
+  for past in [true, false] do
+    let name := if past then "verified_past_window_range" else "verified_future_window_range"
+    let bounds := if past then "r.start <= r.end <= anchor + 1" else "anchor <= r.start <= r.end <= ts@.len()"
+    LeanVerus.emit "ast_macros" "" name "exec" (``temporalBand).toString
+      (String.intercalate "\n" [
+        s!"pub(crate) fn {name}(ts: &[ExactRat], iv: &Interval, anchor: usize) -> (r: std::ops::Range<usize>)",
+        "    requires crate::trace::monotone_times_spec(ts@), anchor < ts@.len(), iv.wf(),",
+        "    ensures",
+        "        " ++ bounds ++ ",",
+        "        forall|j: int| 0 <= j < ts@.len() ==> (r.start <= j < r.end) ==",
+        s!"            #[trigger] time_window_member(ts@, *iv, anchor as int, j, {past}),"])
+
+run_meta emitTemporalBands
 
 end LeanVerus.Trace

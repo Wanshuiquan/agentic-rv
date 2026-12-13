@@ -40,6 +40,18 @@ theorem cloneRep_view {α β : Type} (f : α → β) (x : α) :
 
 def fromInt (v result : Int) : Prop := result = v
 
+def outsideBounds (v lo hi : Int) : Prop := v < lo ∨ v > hi
+
+theorem outsideBounds_iff (v lo hi : Int) :
+    outsideBounds v lo hi ↔ ¬ (lo ≤ v ∧ v ≤ hi) := by
+  unfold outsideBounds
+  omega
+
+def integerOrder (a b : Int) : Ordering → Prop
+  | .lt => a < b
+  | .eq => a = b
+  | .gt => a > b
+
 def productOrder (a b c d : Int) : Ordering → Prop
   | .lt => a * b < c * d
   | .eq => a * b = c * d
@@ -272,6 +284,14 @@ private def emitArithmetic : MetaM Unit := do
     let eq ← withBody ``fromInt [input, output] translate
     LeanVerus.emit "int_num" owner name "exec" (``fromInt).toString
       ("pub(crate) fn " ++ name ++ "(&self) -> (res: " ++ ty ++ ")" ++ contract "ensures" #[eq.code])
+  let accept ← withBody ``fromInt ["self.value()", "v as int"] translate
+  let reject ← withBody ``outsideBounds ["self.value()", "i128::MIN as int", "i128::MAX as int"] translate
+  LeanVerus.emit "int_num" "SignedLimbs" "try_to_i128" "exec" (``outsideBounds_iff).toString
+    ("pub(crate) fn try_to_i128(&self) -> (res: Option<i128>)" ++ contract "ensures" #[
+      "match res {\n            Some(v) => " ++ accept.code ++ ",\n            None => " ++ reject.code ++ ",\n        }"])
+  let order ← orderingContract ``integerOrder (mkConst ``Int) ["self.view_int()", "rhs.view_int()"] translate
+  LeanVerus.emit "int_num" "ExactInt" "compare_verified" "exec" (``integerOrder).toString
+    ("pub(crate) fn compare_verified(&self, rhs: &Self) -> (o: Ordering)" ++ order)
   let vars := ["a", "b", "c", "d"]
   let post ← orderingContract ``productOrder (mkConst ``Int) (vars.map (· ++ ".value()")) translate
   let args := String.intercalate ", " (vars.map (· ++ ": &SignedLimbs"))

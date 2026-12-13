@@ -35,6 +35,39 @@ impl Snapshot {
     }
 }
 
+impl Snapshot {
+    /// Returns the rows of the first matching relation name.
+    pub fn tuples_for(&self, rel: &str) -> (out: &[Vec<ExactRat>])
+        ensures
+            (exists|i: int| 0 <= i < self.relations_spec().len()
+                && #[trigger] self.relations_spec()[i].0@ == rel@)
+            ==> (exists|i: int| 0 <= i < self.relations_spec().len()
+                && #[trigger] self.relations_spec()[i].0@ == rel@
+                && (forall|j: int| 0 <= j < i ==> #[trigger] self.relations_spec()[j].0@ != rel@)
+                && out@ == self.relations_spec()[i].1@),
+            (forall|i: int| 0 <= i < self.relations_spec().len()
+                ==> #[trigger] self.relations_spec()[i].0@ != rel@) ==> out@.len() == 0,
+    {
+        let relations = self.relations();
+        let mut i = 0usize;
+        while i < relations.len()
+            invariant
+                i <= relations@.len(), relations@ == self.relations_spec(),
+                forall|j: int| 0 <= j < i ==> #[trigger] self.relations_spec()[j].0@ != rel@,
+            decreases relations@.len() - i,
+        {
+            let item = &relations[i];
+            if item.0.as_str() == rel {
+                let out = item.1.as_slice();
+                assert(self.relations_spec()[i as int].0@ == rel@);
+                return out;
+            }
+            i += 1;
+        }
+        &[]
+    }
+}
+
 } // verus!
 
 impl Snapshot {
@@ -75,28 +108,6 @@ impl Snapshot {
 
     pub fn is_wf(&self) -> bool {
         snapshot_is_wf(self)
-    }
-
-    pub fn tuples_for(&self, rel: &str) -> &[Vec<ExactRat>] {
-        for (name, tuples) in self.relations.iter() {
-            if name == rel {
-                return tuples.as_slice();
-            }
-        }
-        &[]
-    }
-
-    /// Check relation membership, returning `false` if `self` or `tuple` contains any
-    /// non-well-formed rational (`den <= 0`).
-    /// Relation membership assuming `self` and `tuple` are already well-formed.
-    pub(crate) fn holds_wf(&self, rel: &str, tuple: &[ExactRat]) -> bool {
-        self.tuples_for(rel).iter().any(|candidate| {
-            candidate.len() == tuple.len()
-                && candidate
-                    .iter()
-                    .zip(tuple.iter())
-                    .all(|(a, b)| a.eq_rat(b))
-        })
     }
 
     pub fn holds(&self, rel: &str, tuple: &[ExactRat]) -> bool {
@@ -377,6 +388,7 @@ pub struct IndexedTrace {
     pub(crate) ts: Vec<ExactRat>,
     pub(crate) snapshots: Vec<Snapshot>,
     pub(crate) base_idx: usize,
+    pub(crate) range: Option<(usize, usize)>,
 }
 
 /// Ghost predicate asserting every snapshot in `snaps` contains only well-formed rationals.
@@ -415,6 +427,124 @@ pub open spec fn snapshot_holds_spec(s: Snapshot, rel: Seq<char>, args: Seq<real
         })
 }
 
+spec fn snapshot_tuple_matches(candidate: Seq<ExactRat>, query: Seq<ExactRat>) -> bool {
+    candidate.len() == query.len() && forall|k: int| 0 <= k < query.len() ==> {
+        let v = #[trigger] candidate[k];
+        v.wf() && crate::lra_rqc_philly::lra_rat_value(v.view_rat())
+            == crate::lra_rqc_philly::lra_rat_value(query[k].view_rat())
+    }
+}
+
+fn snapshot_tuple_matches_wf(candidate: &[ExactRat], query: &[ExactRat]) -> (out: bool)
+    requires crate::compiler::env_rat_wf(candidate@), crate::compiler::env_rat_wf(query@),
+    ensures out == snapshot_tuple_matches(candidate@, query@),
+{
+    if candidate.len() != query.len() { return false; }
+    let mut k = 0usize;
+    while k < query.len()
+        invariant
+            k <= query@.len() == candidate@.len(),
+            crate::compiler::env_rat_wf(candidate@), crate::compiler::env_rat_wf(query@),
+            forall|j: int| 0 <= j < k ==> crate::lra_rqc_philly::lra_rat_value((#[trigger] candidate@[j]).view_rat())
+                == crate::lra_rqc_philly::lra_rat_value(query@[j].view_rat()),
+        decreases query@.len() - k,
+    {
+        let a = &candidate[k];
+        let b = &query[k];
+        proof { crate::locality::lemma_real_fraction_order(a.view_rat(), b.view_rat()); }
+        if !a.eq_rat(b) {
+            assert(!snapshot_tuple_matches(candidate@, query@));
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+proof fn lemma_snapshot_holds_first(
+    s: Snapshot, rel: Seq<char>, tuple: Seq<ExactRat>, i: int,
+)
+    requires
+        0 <= i < s.relations_spec().len(), s.relations_spec()[i].0@ == rel,
+        forall|p: int| 0 <= p < i ==> (#[trigger] s.relations_spec()[p].0@) != rel,
+    ensures snapshot_holds_spec(s, rel, crate::compiler::core_lra_real_env(tuple)) ==
+        (exists|j: int| 0 <= j < s.relations_spec()[i].1@.len()
+            && #[trigger] snapshot_tuple_matches(s.relations_spec()[i].1@[j]@, tuple)),
+{
+    let rs = s.relations_spec();
+    let args = crate::compiler::core_lra_real_env(tuple);
+    if snapshot_holds_spec(s, rel, args) {
+        let (p, j) = choose|p: int, j: int|
+            0 <= p < rs.len() && 0 <= j < rs[p].1@.len() && rs[p].0@ == rel
+                && (forall|h: int| 0 <= h < p ==> (#[trigger] rs[h].0@) != rel)
+                && (#[trigger] rs[p].1@[j]@).len() == args.len()
+                && (forall|k: int| 0 <= k < args.len() ==> {
+                    let v = #[trigger] rs[p].1@[j]@[k];
+                    v.wf() && crate::lra_rqc_philly::lra_rat_value(v.view_rat()) == args[k]
+                });
+        assert(p == i);
+        assert(snapshot_tuple_matches(rs[i].1@[j]@, tuple));
+    }
+    if exists|j: int| 0 <= j < rs[i].1@.len()
+        && #[trigger] snapshot_tuple_matches(rs[i].1@[j]@, tuple) {
+        let j = choose|j: int| 0 <= j < rs[i].1@.len()
+            && #[trigger] snapshot_tuple_matches(rs[i].1@[j]@, tuple);
+        assert forall|k: int| 0 <= k < args.len() implies {
+            let v = #[trigger] rs[i].1@[j]@[k];
+            v.wf() && crate::lra_rqc_philly::lra_rat_value(v.view_rat()) == args[k]
+        } by {}
+        assert(snapshot_holds_spec(s, rel, args));
+    }
+}
+
+impl Snapshot {
+    #[verifier::spinoff_prover]
+    pub(crate) fn holds_wf(&self, rel: &str, tuple: &[ExactRat]) -> (out: bool)
+            requires snapshot_wf_spec(*self), crate::compiler::env_rat_wf(tuple@),
+            ensures out == snapshot_holds_spec(*self, rel@, crate::compiler::core_lra_real_env(tuple@)),
+    {
+        let rs = self.relations();
+        let mut i = 0usize;
+        while i < rs.len()
+            invariant
+                rs@ == self.relations_spec(), i <= rs@.len(),
+                snapshot_wf_spec(*self), crate::compiler::env_rat_wf(tuple@),
+                forall|p: int| 0 <= p < i ==> (#[trigger] rs@[p].0@) != rel@,
+            decreases rs@.len() - i,
+        {
+            let pair = &rs[i];
+            if pair.0.as_str() == rel {
+                let rows = &pair.1;
+                proof { lemma_snapshot_holds_first(*self, rel@, tuple@, i as int); }
+                let mut j = 0usize;
+                while j < rows.len()
+                    invariant
+                        0 <= i < rs@.len(), j <= rows@.len(),
+                        rs@ == self.relations_spec(), *rows == rs@[i as int].1,
+                        snapshot_wf_spec(*self), crate::compiler::env_rat_wf(tuple@),
+                        snapshot_holds_spec(*self, rel@, crate::compiler::core_lra_real_env(tuple@)) ==
+                            (exists|k: int| 0 <= k < rows@.len() && #[trigger] snapshot_tuple_matches(rows@[k]@, tuple@)),
+                        forall|k: int| 0 <= k < j ==> !#[trigger] snapshot_tuple_matches(rows@[k]@, tuple@),
+                    decreases rows@.len() - j,
+                {
+                    let row = rows[j].as_slice();
+                    assert forall|k: int| 0 <= k < row@.len() implies (#[trigger] row@[k]).wf() by {
+                        assert(row@[k] == rs@[i as int].1@[j as int]@[k]);
+                    }
+                    if snapshot_tuple_matches_wf(row, tuple) {
+                        assert(snapshot_tuple_matches(rows@[j as int]@, tuple@));
+                        return true;
+                    }
+                    j += 1;
+                }
+                return false;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
 /// The half-open interval of indices selected by a closed timestamp window.
 pub open spec fn window_bounds(ts: Seq<ExactRat>, anchor: int, dm: ExactRat, dp: ExactRat, lo: int, hi: int) -> bool {
     0 <= lo
@@ -447,6 +577,7 @@ pub open spec fn trace_active_domain_contains(t: IndexedTrace, val: (int, int)) 
 }
 
 // The four coordinates follow the storage order: snapshot, relation, row, cell.
+#[cfg(verus_keep_ghost)]
 type Position = (int, int, int, int);
 
 spec fn cell_at(t: IndexedTrace, p: Position) -> ExactRat {
@@ -539,13 +670,72 @@ proof fn domain_complete(t: IndexedTrace, out: Seq<ExactRat>, r: (int, int))
     ExactRat::lemma_rat_eq_trans(out[j].view_rat(), v.view_rat(), r);
 }
 
+/// Construct the logical view of a nonempty subrange, retaining aligned
+/// timestamp and snapshot indices and the original global timepoints.
+#[verifier::spinoff_prover]
+pub(crate) proof fn lemma_trace_slice(t: IndexedTrace, lo: int, hi: int) -> (w: IndexedTrace)
+    requires
+        t.wf_spec(),
+        0 <= lo < hi <= t.ts_spec().len(),
+    ensures
+        w.wf_spec(),
+        w.base_idx_spec() == t.base_idx_spec() + lo,
+        w.ts_spec() == t.ts_spec().subrange(lo, hi),
+        w.snapshots_spec() == t.snapshots_spec().subrange(lo, hi),
+{
+    let start = match t.range {
+        Some((lo, end)) if lo <= end && end <= t.ts@.len() && end <= t.snapshots@.len() => {
+            assert(t.ts_spec().len() == end - lo);
+            assert(lo + hi <= end);
+            lo as int
+        },
+        _ => {
+            assert(hi <= usize::MAX);
+            0int
+        },
+    };
+    assert(start + hi <= t.ts@.len());
+    assert(start + hi <= t.snapshots@.len());
+    assert(start + hi <= usize::MAX);
+    let w = IndexedTrace {
+        ts: t.ts,
+        snapshots: t.snapshots,
+        base_idx: (t.base_idx as int + lo) as usize,
+        range: Some(((start + lo) as usize,(start + hi) as usize)),
+    };
+    assert(w.ts_spec() =~= t.ts_spec().subrange(lo,hi));
+    assert(w.snapshots_spec() =~= t.snapshots_spec().subrange(lo,hi));
+    let times = w.ts_spec();
+    let snaps = w.snapshots_spec();
+    assert forall|i: int| 0 <= i < times.len() implies (#[trigger] times[i]).wf() by {
+        assert(times[i] == t.ts_spec()[lo+i]);
+    }
+    assert forall|i: int, j: int| 0 <= i < j < times.len() implies
+        rat_le((#[trigger] times[i]).view_rat(),(#[trigger] times[j]).view_rat()) by {
+        assert(times[i] == t.ts_spec()[lo+i]);
+        assert(times[j] == t.ts_spec()[lo+j]);
+    }
+    assert forall|i: int| 0 <= i < snaps.len() implies #[trigger] snapshot_wf_spec(snaps[i]) by {
+        assert(snaps[i] == t.snapshots_spec()[lo+i]);
+    }
+    w
+}
+
 impl IndexedTrace {
     pub closed spec fn ts_spec(&self) -> Seq<ExactRat> {
-        self.ts@
+        match self.range {
+            Some((lo, hi)) if lo <= hi && hi <= self.ts@.len() && hi <= self.snapshots@.len() =>
+                self.ts@.subrange(lo as int, hi as int),
+            _ => self.ts@,
+        }
     }
 
     pub closed spec fn snapshots_spec(&self) -> Seq<Snapshot> {
-        self.snapshots@
+        match self.range {
+            Some((lo, hi)) if lo <= hi && hi <= self.ts@.len() && hi <= self.snapshots@.len() =>
+                self.snapshots@.subrange(lo as int, hi as int),
+            _ => self.snapshots@,
+        }
     }
 
     pub closed spec fn base_idx_spec(&self) -> usize {
@@ -568,14 +758,24 @@ impl IndexedTrace {
         ensures
             res@ == self.ts_spec(),
     {
-        self.ts.as_slice()
+        let column = self.ts.as_slice();
+        match self.range {
+            Some((lo, hi)) if lo <= hi && hi <= self.ts.len() && hi <= self.snapshots.len() =>
+                vstd::slice::slice_subrange(column, lo, hi),
+            _ => column,
+        }
     }
 
     pub fn snapshots(&self) -> (res: &[Snapshot])
         ensures
             res@ == self.snapshots_spec(),
     {
-        self.snapshots.as_slice()
+        let column = self.snapshots.as_slice();
+        match self.range {
+            Some((lo, hi)) if lo <= hi && hi <= self.ts.len() && hi <= self.snapshots.len() =>
+                vstd::slice::slice_subrange(column, lo, hi),
+            _ => column,
+        }
     }
 
     pub fn base_idx(&self) -> (res: usize)
@@ -590,50 +790,56 @@ impl IndexedTrace {
         ensures
             b == self.wf(),
     {
-        if self.ts.len() == 0
-            || self.ts.len() != self.snapshots.len()
-            || self.ts.len() > usize::MAX - self.base_idx
+        let ts = self.ts();
+        let snapshots = self.snapshots();
+        if ts.len() == 0
+            || ts.len() != snapshots.len()
+            || ts.len() > usize::MAX - self.base_idx
         {
             return false;
         }
         let mut k: usize = 0;
-        while k < self.ts.len()
+        while k < ts.len()
             invariant
-                0 <= k <= self.ts@.len(),
-                self.ts@.len() == self.snapshots@.len(),
-                forall|j: int| 0 <= j < k ==> (#[trigger] self.ts@[j]).wf(),
-            decreases self.ts@.len() - k,
+                ts@ == self.ts_spec(),
+                snapshots@ == self.snapshots_spec(),
+                0 <= k <= ts@.len(),
+                ts@.len() == snapshots@.len(),
+                forall|j: int| 0 <= j < k ==> (#[trigger] ts@[j]).wf(),
+            decreases ts@.len() - k,
         {
-            if !exact_rat_is_wf(&self.ts[k]) {
+            if !exact_rat_is_wf(&ts[k]) {
                 return false;
             }
             k += 1;
         }
         let mut i: usize = 1;
-        while i < self.ts.len()
+        while i < ts.len()
             invariant
-                1 <= i <= self.ts@.len(),
-                forall|j: int| 0 <= j < self.ts@.len() ==> (#[trigger] self.ts@[j]).wf(),
+                ts@ == self.ts_spec(),
+                snapshots@ == self.snapshots_spec(),
+                1 <= i <= ts@.len(),
+                forall|j: int| 0 <= j < ts@.len() ==> (#[trigger] ts@[j]).wf(),
                 forall|a: int, b: int|
-                    0 <= a < b < i ==> rat_le((#[trigger] self.ts@[a]).view_rat(), (#[trigger] self.ts@[b]).view_rat()),
-            decreases self.ts@.len() - i,
+                    0 <= a < b < i ==> rat_le((#[trigger] ts@[a]).view_rat(), (#[trigger] ts@[b]).view_rat()),
+            decreases ts@.len() - i,
         {
-            if !self.ts[i - 1].le_rat(&self.ts[i]) {
+            if !ts[i - 1].le_rat(&ts[i]) {
                 proof {
-                    assert(0 <= (i - 1) < (i as int) < self.ts@.len());
-                    assert(!rat_le(self.ts@[(i - 1) as int].view_rat(), self.ts@[i as int].view_rat()));
+                    assert(0 <= (i - 1) < (i as int) < ts@.len());
+                    assert(!rat_le(ts@[(i - 1) as int].view_rat(), ts@[i as int].view_rat()));
                 }
                 return false;
             }
             proof {
                 assert forall|a: int, b: int|
                     0 <= a < b < i + 1
-                    implies rat_le((#[trigger] self.ts@[a]).view_rat(), (#[trigger] self.ts@[b]).view_rat()) by {
+                    implies rat_le((#[trigger] ts@[a]).view_rat(), (#[trigger] ts@[b]).view_rat()) by {
                     if b == i && a < i - 1 {
                         ExactRat::lemma_rat_le_trans(
-                            self.ts@[a].view_rat(),
-                            self.ts@[i - 1].view_rat(),
-                            self.ts@[i as int].view_rat(),
+                            ts@[a].view_rat(),
+                            ts@[i - 1].view_rat(),
+                            ts@[i as int].view_rat(),
                         );
                     }
                 };
@@ -641,13 +847,15 @@ impl IndexedTrace {
             i += 1;
         }
         let mut s_idx: usize = 0;
-        while s_idx < self.snapshots.len()
+        while s_idx < snapshots.len()
             invariant
-                0 <= s_idx <= self.snapshots@.len(),
-                forall|j: int| 0 <= j < s_idx ==> #[trigger] snapshot_wf_spec(self.snapshots@[j]),
-            decreases self.snapshots@.len() - s_idx,
+                ts@ == self.ts_spec(),
+                snapshots@ == self.snapshots_spec(),
+                0 <= s_idx <= snapshots@.len(),
+                forall|j: int| 0 <= j < s_idx ==> #[trigger] snapshot_wf_spec(snapshots@[j]),
+            decreases snapshots@.len() - s_idx,
         {
-            if !snapshot_is_wf(&self.snapshots[s_idx]) {
+            if !snapshot_is_wf(&snapshots[s_idx]) {
                 return false;
             }
             s_idx += 1;
@@ -728,6 +936,7 @@ impl IndexedTrace {
             ts,
             snapshots,
             base_idx,
+            range: None,
         })
     }
 
@@ -737,31 +946,33 @@ impl IndexedTrace {
         ensures
             b == strict_mono_times_spec(self.ts_spec()),
     {
-        if self.ts.len() <= 1 {
+        let ts = self.ts();
+        if ts.len() <= 1 {
             return true;
         }
         let mut i: usize = 1;
-        while i < self.ts.len()
+        while i < ts.len()
             invariant
+                ts@ == self.ts_spec(),
                 self.wf_spec(),
-                1 <= i <= self.ts.len(),
+                1 <= i <= ts.len(),
                 forall|a: int, b_idx: int|
-                    0 <= a < b_idx < i ==> rat_lt((#[trigger] self.ts@[a]).view_rat(), (#[trigger] self.ts@[b_idx]).view_rat()),
-            decreases self.ts.len() - i,
+                    0 <= a < b_idx < i ==> rat_lt((#[trigger] ts@[a]).view_rat(), (#[trigger] ts@[b_idx]).view_rat()),
+            decreases ts.len() - i,
         {
-            if !self.ts[i - 1].lt_rat(&self.ts[i]) {
+            if !ts[i - 1].lt_rat(&ts[i]) {
                 return false;
             }
             proof {
                 assert forall|a: int, b_idx: int|
                     0 <= a < b_idx < i + 1
-                    implies rat_lt((#[trigger] self.ts@[a]).view_rat(), (#[trigger] self.ts@[b_idx]).view_rat()) by {
+                    implies rat_lt((#[trigger] ts@[a]).view_rat(), (#[trigger] ts@[b_idx]).view_rat()) by {
                     if b_idx == i {
                         if a < i - 1 {
                             ExactRat::lemma_rat_lt_trans(
-                                self.ts@[a].view_rat(),
-                                self.ts@[i - 1].view_rat(),
-                                self.ts@[i as int].view_rat(),
+                                ts@[a].view_rat(),
+                                ts@[i - 1].view_rat(),
+                                ts@[i as int].view_rat(),
                             );
                         }
                     }
@@ -830,22 +1041,24 @@ impl IndexedTrace {
             res.0.base_idx_spec() + res.1 == self.base_idx_spec() + anchor,
             rat_eq(res.0.ts_spec()[res.1 as int].view_rat(), self.ts_spec()[anchor as int].view_rat()),
     {
-        let t_anchor = &self.ts[anchor];
+        let ts = self.ts();
+        let snapshots = self.snapshots();
+        let t_anchor = &ts[anchor];
         let lo_bound = t_anchor.sub(dm);
         let hi_bound = t_anchor.add(dp);
 
         proof {
             lemma_rat_sub_window_bounds(
-                self.ts@[anchor as int].view_rat(),
+                ts@[anchor as int].view_rat(),
                 dm.view_rat(),
                 lo_bound.view_rat(),
-                self.ts@[anchor as int].view_rat(),
+                ts@[anchor as int].view_rat(),
             );
             lemma_rat_add_window_bounds(
-                self.ts@[anchor as int].view_rat(),
+                ts@[anchor as int].view_rat(),
                 dp.view_rat(),
                 hi_bound.view_rat(),
-                self.ts@[anchor as int].view_rat(),
+                ts@[anchor as int].view_rat(),
             );
         }
 
@@ -853,24 +1066,26 @@ impl IndexedTrace {
         let mut hi_l: usize = anchor;
         while lo < hi_l
             invariant
+                ts@ == self.ts_spec(),
+                snapshots@ == self.snapshots_spec(),
                 self.wf_spec(),
                 lo_bound.wf(),
-                anchor < self.ts.len(),
+                anchor < ts.len(),
                 0 <= lo <= hi_l <= anchor,
                 forall|k: int|
-                    0 <= k < lo ==> rat_lt((#[trigger] self.ts@[k]).view_rat(), lo_bound.view_rat()),
-                rat_le(lo_bound.view_rat(), self.ts@[hi_l as int].view_rat()),
+                    0 <= k < lo ==> rat_lt((#[trigger] ts@[k]).view_rat(), lo_bound.view_rat()),
+                rat_le(lo_bound.view_rat(), ts@[hi_l as int].view_rat()),
             decreases hi_l - lo,
         {
             let mid = lo + (hi_l - lo) / 2;
-            if self.ts[mid].lt_rat(&lo_bound) {
+            if ts[mid].lt_rat(&lo_bound) {
                 proof {
                     assert forall|k: int| 0 <= k < mid + 1
-                        implies rat_lt((#[trigger] self.ts@[k]).view_rat(), lo_bound.view_rat()) by {
+                        implies rat_lt((#[trigger] ts@[k]).view_rat(), lo_bound.view_rat()) by {
                         if k < mid as int {
                             ExactRat::lemma_rat_le_lt_trans(
-                                self.ts@[k].view_rat(),
-                                self.ts@[mid as int].view_rat(),
+                                ts@[k].view_rat(),
+                                ts@[mid as int].view_rat(),
                                 lo_bound.view_rat(),
                             );
                         }
@@ -880,7 +1095,7 @@ impl IndexedTrace {
             } else {
                 proof {
                     ExactRat::lemma_rat_order_total(
-                        self.ts@[mid as int].view_rat(),
+                        ts@[mid as int].view_rat(),
                         lo_bound.view_rat(),
                     );
                 }
@@ -889,33 +1104,35 @@ impl IndexedTrace {
         }
 
         let mut hi: usize = anchor;
-        let mut hi_r: usize = self.ts.len() - 1;
+        let mut hi_r: usize = ts.len() - 1;
         while hi < hi_r
             invariant
+                ts@ == self.ts_spec(),
+                snapshots@ == self.snapshots_spec(),
                 self.wf_spec(),
                 hi_bound.wf(),
-                anchor <= hi <= hi_r < self.ts.len(),
-                rat_le(self.ts@[hi as int].view_rat(), hi_bound.view_rat()),
+                anchor <= hi <= hi_r < ts.len(),
+                rat_le(ts@[hi as int].view_rat(), hi_bound.view_rat()),
                 forall|k: int|
-                    hi_r < k < self.ts@.len() ==> rat_lt(hi_bound.view_rat(), (#[trigger] self.ts@[k]).view_rat()),
+                    hi_r < k < ts@.len() ==> rat_lt(hi_bound.view_rat(), (#[trigger] ts@[k]).view_rat()),
             decreases hi_r - hi,
         {
             let mid = hi + 1 + (hi_r - hi - 1) / 2;
-            if self.ts[mid].le_rat(&hi_bound) {
+            if ts[mid].le_rat(&hi_bound) {
                 hi = mid;
             } else {
                 proof {
                     ExactRat::lemma_rat_order_total(
                         hi_bound.view_rat(),
-                        self.ts@[mid as int].view_rat(),
+                        ts@[mid as int].view_rat(),
                     );
-                    assert forall|k: int| (mid as int - 1) < k < self.ts@.len()
-                        implies rat_lt(hi_bound.view_rat(), (#[trigger] self.ts@[k]).view_rat()) by {
+                    assert forall|k: int| (mid as int - 1) < k < ts@.len()
+                        implies rat_lt(hi_bound.view_rat(), (#[trigger] ts@[k]).view_rat()) by {
                         if k > mid as int {
                             ExactRat::lemma_rat_lt_le_trans(
                                 hi_bound.view_rat(),
-                                self.ts@[mid as int].view_rat(),
-                                self.ts@[k].view_rat(),
+                                ts@[mid as int].view_rat(),
+                                ts@[k].view_rat(),
                             );
                         }
                     };
@@ -929,19 +1146,21 @@ impl IndexedTrace {
         let mut idx: usize = lo;
         while idx <= hi
             invariant
+                ts@ == self.ts_spec(),
+                snapshots@ == self.snapshots_spec(),
                 self.wf_spec(),
-                lo <= anchor <= hi < self.ts.len(),
+                lo <= anchor <= hi < ts.len(),
                 lo <= idx <= hi + 1,
                 sliced_ts@.len() == idx - lo,
                 sliced_snaps@.len() == idx - lo,
                 monotone_times_spec(sliced_ts@),
                 all_snapshot_values_wf(sliced_snaps@),
-                forall|k: int| 0 <= k < sliced_ts@.len() ==> sliced_ts@[k] == self.ts@[lo + k],
-                forall|k: int| 0 <= k < sliced_snaps@.len() ==> sliced_snaps@[k] == self.snapshots@[lo + k],
+                forall|k: int| 0 <= k < sliced_ts@.len() ==> sliced_ts@[k] == ts@[lo + k],
+                forall|k: int| 0 <= k < sliced_snaps@.len() ==> sliced_snaps@[k] == snapshots@[lo + k],
             decreases (hi + 1) - idx,
         {
-            sliced_ts.push(self.ts[idx].clone_rat());
-            sliced_snaps.push(clone_snapshot(&self.snapshots[idx]));
+            sliced_ts.push(ts[idx].clone_rat());
+            sliced_snaps.push(clone_snapshot(&snapshots[idx]));
             idx += 1;
         }
 
@@ -949,6 +1168,7 @@ impl IndexedTrace {
             ts: sliced_ts,
             snapshots: sliced_snaps,
             base_idx: self.base_idx + lo,
+            range: None,
         };
         proof {
             let hi_excl: int = (hi as int) + 1;
@@ -967,15 +1187,15 @@ impl IndexedTrace {
                 if k > lo as int {
                     ExactRat::lemma_rat_le_trans(
                         lo_bound.view_rat(),
-                        self.ts@[lo as int].view_rat(),
-                        self.ts@[k].view_rat(),
+                        ts@[lo as int].view_rat(),
+                        ts@[k].view_rat(),
                     );
                 }
                 lemma_rat_sub_window_bounds(
-                    self.ts@[anchor as int].view_rat(),
+                    ts@[anchor as int].view_rat(),
                     dm.view_rat(),
                     lo_bound.view_rat(),
-                    self.ts@[k].view_rat(),
+                    ts@[k].view_rat(),
                 );
             };
             assert forall|k: int|
@@ -989,10 +1209,10 @@ impl IndexedTrace {
                     rat_sub(self.ts_spec()[anchor as int].view_rat(), dm.view_rat()),
                 ) by {
                 lemma_rat_sub_window_bounds(
-                    self.ts@[anchor as int].view_rat(),
+                    ts@[anchor as int].view_rat(),
                     dm.view_rat(),
                     lo_bound.view_rat(),
-                    self.ts@[k].view_rat(),
+                    ts@[k].view_rat(),
                 );
             };
             assert forall|k: int|
@@ -1007,16 +1227,16 @@ impl IndexedTrace {
                 ) by {
                 if k < hi as int {
                     ExactRat::lemma_rat_le_trans(
-                        self.ts@[k].view_rat(),
-                        self.ts@[hi as int].view_rat(),
+                        ts@[k].view_rat(),
+                        ts@[hi as int].view_rat(),
                         hi_bound.view_rat(),
                     );
                 }
                 lemma_rat_add_window_bounds(
-                    self.ts@[anchor as int].view_rat(),
+                    ts@[anchor as int].view_rat(),
                     dp.view_rat(),
                     hi_bound.view_rat(),
-                    self.ts@[k].view_rat(),
+                    ts@[k].view_rat(),
                 );
             };
             assert forall|k: int|
@@ -1030,10 +1250,10 @@ impl IndexedTrace {
                     self.ts_spec()[k].view_rat(),
                 ) by {
                 lemma_rat_add_window_bounds(
-                    self.ts@[anchor as int].view_rat(),
+                    ts@[anchor as int].view_rat(),
                     dp.view_rat(),
                     hi_bound.view_rat(),
-                    self.ts@[k].view_rat(),
+                    ts@[k].view_rat(),
                 );
             };
         }
@@ -1053,22 +1273,25 @@ impl IndexedTrace {
             forall|r: (int, int)| rat_wf(r) && #[trigger] trace_active_domain_contains(*self, r)
                 ==> exists|k: int| 0 <= k < out@.len() && rat_eq((#[trigger] out@[k]).view_rat(), r),
     {
+        let snapshots = self.snapshots();
         let mut out: Vec<ExactRat> = Vec::new();
         let mut i = 0;
-        while i < self.snapshots.len()
+        while i < snapshots.len()
             invariant
+                snapshots@ == self.snapshots_spec(),
                 self.wf(),
-                i <= self.snapshots@.len(),
+                i <= snapshots@.len(),
                 domain_so_far(*self, out@, (i as int, 0, 0, 0)),
-            decreases self.snapshots@.len() - i,
+            decreases snapshots@.len() - i,
         {
-            let s = &self.snapshots[i];
+            let s = &snapshots[i];
             let mut j = 0;
             while j < s.relations.len()
                 invariant
+                snapshots@ == self.snapshots_spec(),
                     self.wf(),
-                    i < self.snapshots@.len(),
-                    *s == self.snapshots@[i as int],
+                    i < snapshots@.len(),
+                    *s == snapshots@[i as int],
                     j <= s.relations@.len(),
                     domain_so_far(*self, out@, (i as int, j as int, 0, 0)),
                 decreases s.relations@.len() - j,
@@ -1077,9 +1300,10 @@ impl IndexedTrace {
                 let mut k = 0;
                 while k < rows.len()
                     invariant
+                snapshots@ == self.snapshots_spec(),
                         self.wf(),
-                        i < self.snapshots@.len(),
-                        *s == self.snapshots@[i as int],
+                        i < snapshots@.len(),
+                        *s == snapshots@[i as int],
                         j < s.relations@.len(),
                         *rows == s.relations@[j as int].1,
                         k <= rows@.len(),
@@ -1090,9 +1314,10 @@ impl IndexedTrace {
                     let mut l = 0;
                     while l < row.len()
                         invariant
+                snapshots@ == self.snapshots_spec(),
                             self.wf(),
-                            i < self.snapshots@.len(),
-                            *s == self.snapshots@[i as int],
+                            i < snapshots@.len(),
+                            *s == snapshots@[i as int],
                             j < s.relations@.len(),
                             *rows == s.relations@[j as int].1,
                             k < rows@.len(),
@@ -1173,6 +1398,7 @@ impl IndexedTrace {
             ts,
             snapshots,
             base_idx,
+            range: None,
         })
     }
 }
@@ -1181,6 +1407,36 @@ impl IndexedTrace {
 mod snapshot_tests {
     use super::*;
     use crate::num::BigRat;
+
+    #[test]
+    fn trace_views_keep_snapshot_alignment_and_global_indices() {
+        let c = ExactRat::from_i64;
+        let mut snapshots = Vec::new();
+        for value in 0..4 {
+            let mut s = Snapshot::new();
+            s.insert("R", vec![vec![c(value)]]);
+            snapshots.push(s);
+        }
+        let trace = IndexedTrace {
+            ts: vec![c(0), c(5), c(5), c(9)],
+            snapshots,
+            base_idx: 17,
+            range: Some((1, 4)),
+        };
+        assert!(trace.is_wf());
+        assert_eq!(trace.ts(), &[c(5), c(5), c(9)]);
+        assert_eq!(trace.snapshots()[0].tuples_for("R"), &[vec![c(1)]]);
+        assert_eq!(trace.global_idx(2), 19);
+        let (sliced, local) = trace.slice_trace(1, &c(0), &c(0));
+        assert_eq!(local, 1);
+        assert!(sliced.is_wf());
+        assert_eq!(sliced.global_idx(local), trace.global_idx(1));
+        assert_eq!(sliced.ts(), &[c(5), c(5)]);
+        assert_eq!(sliced.snapshots()[1].tuples_for("R"), &[vec![c(2)]]);
+        let invalid = IndexedTrace { range: Some((2, 5)), ..trace };
+        assert_eq!(invalid.ts(), &[c(0), c(5), c(5), c(9)]);
+        assert_eq!(invalid.snapshots().len(), 4);
+    }
 
     #[test]
     fn clone_snapshot_isolates_mutations() {
@@ -1225,7 +1481,7 @@ mod snapshot_tests {
         assert!(!snapshot_is_wf(&s));
         assert!(s.try_active_domain_values().is_err());
         assert!(IndexedTrace::try_new(vec![ExactRat::zero()], vec![s.clone()], 0).is_none());
-        let t = IndexedTrace { ts: vec![ExactRat::zero()], snapshots: vec![s], base_idx: 0 };
+        let t = IndexedTrace { ts: vec![ExactRat::zero()], snapshots: vec![s], base_idx: 0, range: None };
         assert_eq!(t.active_domain_values(), vec![ExactRat::one(), ExactRat::zero()]);
     }
 }

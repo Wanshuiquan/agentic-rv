@@ -10,7 +10,11 @@ use vstd::prelude::*;
 
 use crate::interval::{Interval, RightBound};
 #[cfg(verus_keep_ghost)]
-use crate::lra_rqc_philly::{lra_poly_view, lra_poly_wf};
+use crate::lra_rqc_philly::{
+    core_formula_all_wf_spec, lra_formula_horizon, lra_formula_view,
+    lra_horizon_add, lra_horizon_max, lra_poly_view, lra_poly_wf,
+    lra_rat_value, lra_upper_span,
+};
 #[cfg(verus_keep_ghost)]
 use crate::compiler::{lra_need_max, lra_poly_need, lra_var_need};
 use crate::num::ExactRat;
@@ -229,6 +233,307 @@ proof fn lemma_poly_env_push(work: Seq<&Poly>, node: &Poly, depth: u128)
     assert(work.push(node).last() == node);
 }
 
+#[derive(Clone, Copy)]
+enum PolyEvalCombine { Add, Sub, Mul }
+
+enum PolyEvalWork<'a> {
+    Enter(&'a Poly),
+    Finish(PolyEvalCombine),
+}
+
+spec fn poly_eval_combined(op: PolyEvalCombine, a: real, b: real) -> real {
+    match op {
+        PolyEvalCombine::Add => a + b,
+        PolyEvalCombine::Sub => a - b,
+        PolyEvalCombine::Mul => a * b,
+    }
+}
+
+pub(crate) open spec fn poly_eval_model(p: Poly, env: Seq<ExactRat>) -> Option<real> {
+    crate::compiler::lra_real_poly_eval(lra_poly_view(p), crate::compiler::core_lra_real_env(env))
+}
+
+spec fn poly_eval_real_values(vals: Seq<ExactRat>) -> Seq<real> {
+    crate::compiler::core_lra_real_env(vals)
+}
+
+// The outer option distinguishes a malformed stack from the ordinary
+// missing-variable failure of the inner option.
+spec fn poly_eval_finish(
+    work: Seq<PolyEvalWork<'_>>, vals: Seq<real>, env: Seq<ExactRat>,
+) -> Option<Option<Seq<real>>>
+    decreases work.len(),
+{
+    if work.len() == 0 { Some(Some(vals)) }
+    else {
+        let rest = work.drop_last();
+        match work.last() {
+            PolyEvalWork::Enter(node) => match poly_eval_model(*node, env) {
+                Some(x) => poly_eval_finish(rest, vals.push(x), env),
+                None => Some(None),
+            },
+            PolyEvalWork::Finish(op) => if vals.len() < 2 { None } else {
+                poly_eval_finish(rest, vals.drop_last().drop_last().push(
+                    poly_eval_combined(op, vals[vals.len() as int - 2], vals.last()),
+                ), env)
+            },
+        }
+    }
+}
+
+spec fn poly_eval_pending_wf(work: Seq<PolyEvalWork<'_>>) -> bool {
+    forall|i: int| 0 <= i < work.len() ==>
+        match #[trigger] work[i] {
+            PolyEvalWork::Enter(node) => lra_poly_wf(lra_poly_view(*node)),
+            _ => true,
+        }
+}
+
+spec fn poly_eval_work_size(work: Seq<PolyEvalWork<'_>>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else {
+        poly_eval_work_size(work.drop_last()) + match work.last() {
+            PolyEvalWork::Enter(node) => 2 * poly_rats_wf_size(*node),
+            _ => 1,
+        }
+    }
+}
+
+proof fn lemma_poly_eval_push(work: Seq<PolyEvalWork<'_>>, step: PolyEvalWork<'_>, vals: Seq<real>, env: Seq<ExactRat>)
+    ensures
+        poly_eval_pending_wf(work.push(step)) == (poly_eval_pending_wf(work)
+            && match step { PolyEvalWork::Enter(node) => lra_poly_wf(lra_poly_view(*node)), _ => true }),
+        poly_eval_work_size(work.push(step)) == poly_eval_work_size(work) + match step {
+            PolyEvalWork::Enter(node) => 2 * poly_rats_wf_size(*node), _ => 1,
+        },
+        poly_eval_finish(work.push(step), vals, env) == match step {
+            PolyEvalWork::Enter(node) => match poly_eval_model(*node, env) {
+                Some(x) => poly_eval_finish(work, vals.push(x), env),
+                None => Some(None),
+            },
+            PolyEvalWork::Finish(op) => if vals.len() < 2 { None } else {
+                poly_eval_finish(work, vals.drop_last().drop_last().push(
+                    poly_eval_combined(op, vals[vals.len() as int - 2], vals.last()),
+                ), env)
+            },
+        },
+{
+    assert(work.push(step).drop_last() =~= work);
+    if poly_eval_pending_wf(work.push(step)) {
+        assert(work.push(step)[work.len() as int] == step);
+        assert forall|i: int| 0 <= i < work.len() implies
+            match #[trigger] work[i] {
+                PolyEvalWork::Enter(node) => lra_poly_wf(lra_poly_view(*node)),
+                _ => true,
+            } by {
+            assert(work[i] == work.push(step)[i]);
+        }
+    }
+}
+
+proof fn lemma_poly_eval_expand(
+    work: Seq<PolyEvalWork<'_>>, vals: Seq<real>, env: Seq<ExactRat>,
+    node: &Poly, left: &Poly, right: &Poly, op: PolyEvalCombine,
+)
+    requires
+        match (node, op) {
+            (Poly::Add(l, r), PolyEvalCombine::Add) | (Poly::Sub(l, r), PolyEvalCombine::Sub)
+                | (Poly::Mul(l, r), PolyEvalCombine::Mul) => **l == *left && **r == *right,
+            _ => false,
+        },
+    ensures
+        poly_eval_finish(work.push(PolyEvalWork::Enter(node)), vals, env)
+            == poly_eval_finish(work.push(PolyEvalWork::Finish(op)).push(PolyEvalWork::Enter(right))
+                .push(PolyEvalWork::Enter(left)), vals, env),
+        poly_rats_wf_size(*node) == 1 + poly_rats_wf_size(*left) + poly_rats_wf_size(*right),
+        lra_poly_wf(lra_poly_view(*node)) ==> lra_poly_wf(lra_poly_view(*left)) && lra_poly_wf(lra_poly_view(*right)),
+{
+    let join = PolyEvalWork::Finish(op);
+    let r = PolyEvalWork::Enter(right);
+    let l = PolyEvalWork::Enter(left);
+    lemma_poly_eval_push(work, PolyEvalWork::Enter(node), vals, env);
+    lemma_poly_eval_push(work.push(join).push(r), l, vals, env);
+    if let Some(a) = poly_eval_model(*left, env) {
+        lemma_poly_eval_push(work.push(join), r, vals.push(a), env);
+        if let Some(b) = poly_eval_model(*right, env) {
+            lemma_poly_eval_push(work, join, vals.push(a).push(b), env);
+            assert(vals.push(a).push(b).drop_last() =~= vals.push(a));
+            assert(vals.push(a).drop_last() =~= vals);
+            assert(vals.push(a).push(b)[vals.len() as int] == a);
+        }
+    }
+    match (node, op) {
+        (Poly::Add(_, _), PolyEvalCombine::Add) | (Poly::Sub(_, _), PolyEvalCombine::Sub)
+            | (Poly::Mul(_, _), PolyEvalCombine::Mul) => {},
+        _ => {},
+    }
+}
+
+fn poly_eval_combine(op: PolyEvalCombine, a: &ExactRat, b: &ExactRat) -> (out: ExactRat)
+    requires a.wf(), b.wf(),
+    ensures
+        out.wf(),
+        lra_rat_value(out.view_rat()) == poly_eval_combined(op, lra_rat_value(a.view_rat()), lra_rat_value(b.view_rat())),
+{
+    let out = match op {
+        PolyEvalCombine::Add => a.add(b),
+        PolyEvalCombine::Sub => a.sub(b),
+        PolyEvalCombine::Mul => a.mul(b),
+    };
+    proof {
+        let x = a.view_rat();
+        let y = b.view_rat();
+        let raw = match op {
+            PolyEvalCombine::Add => crate::num::rat_add(x, y),
+            PolyEvalCombine::Sub => crate::num::rat_sub(x, y),
+            PolyEvalCombine::Mul => crate::num::rat_mul(x, y),
+        };
+        match op {
+            PolyEvalCombine::Add | PolyEvalCombine::Sub => crate::locality::lemma_time_shift(x, y),
+            PolyEvalCombine::Mul => crate::nra_interval_filter::lemma_fraction_arith(x, y),
+        }
+        crate::locality::lemma_real_fraction_order(out.view_rat(), raw);
+    }
+    out
+}
+
+proof fn lemma_poly_eval_values_push(vals: Seq<ExactRat>, x: ExactRat)
+    ensures
+        poly_eval_real_values(vals.push(x)) =~= poly_eval_real_values(vals).push(lra_rat_value(x.view_rat())),
+        crate::compiler::env_rat_wf(vals.push(x)) == (crate::compiler::env_rat_wf(vals) && x.wf()),
+{
+    if crate::compiler::env_rat_wf(vals.push(x)) {
+        assert(vals.push(x)[vals.len() as int] == x);
+        assert forall|i: int| 0 <= i < vals.len() implies (#[trigger] vals[i]).wf() by {
+            assert(vals[i] == vals.push(x)[i]);
+        }
+    }
+}
+
+impl Poly {
+    #[verifier::spinoff_prover]
+    pub(crate) fn eval_rat_wf(&self, env: &[ExactRat]) -> (out: Option<ExactRat>)
+            requires lra_poly_wf(lra_poly_view(*self)), crate::compiler::env_rat_wf(env@),
+            ensures
+                match out {
+                    Some(q) => q.wf() && poly_eval_model(*self, env@) == Some(lra_rat_value(q.view_rat())),
+                    None => poly_eval_model(*self, env@).is_none(),
+                },
+    {
+        let ghost expected = match poly_eval_model(*self, env@) {
+            Some(x) => Some(seq![x]),
+            None => None,
+        };
+        let mut ops = Vec::new();
+        let mut vals: Vec<ExactRat> = Vec::new();
+        let enter = PolyEvalWork::Enter(self);
+        proof {
+            lemma_poly_eval_push(ops@, enter, poly_eval_real_values(vals@), env@);
+            if let Some(x) = poly_eval_model(*self, env@) {
+                assert(poly_eval_real_values(vals@).push(x) =~= seq![x]);
+            }
+        }
+        ops.push(enter);
+        while ops.len() > 0
+            invariant
+                poly_eval_finish(ops@, poly_eval_real_values(vals@), env@) == Some(expected),
+                expected == match poly_eval_model(*self, env@) {
+                    Some(x) => Some(seq![x]), None => None,
+                },
+                poly_eval_pending_wf(ops@),
+                crate::compiler::env_rat_wf(vals@), crate::compiler::env_rat_wf(env@),
+            decreases poly_eval_work_size(ops@),
+        {
+            let ghost old_ops = ops@;
+            let ghost old_vals = vals@;
+            let ghost old_real = poly_eval_real_values(old_vals);
+            let step = ops.pop().unwrap();
+            let ghost rest = ops@;
+            proof {
+                assert(old_ops =~= rest.push(step));
+                lemma_poly_eval_push(rest, step, old_real, env@);
+            }
+            match step {
+                PolyEvalWork::Enter(node) => match node {
+                    Poly::Const(q) => {
+                        let value = q.clone_rat();
+                        proof { lemma_poly_eval_values_push(old_vals, value); }
+                        vals.push(value);
+                    },
+                    Poly::Var(v) => {
+                        if *v >= env.len() {
+                            assert(poly_eval_model(*node, env@).is_none());
+                            return None;
+                        }
+                        let value = env[*v].clone_rat();
+                        proof { lemma_poly_eval_values_push(old_vals, value); }
+                        vals.push(value);
+                    },
+                    Poly::Add(a, b) | Poly::Sub(a, b) | Poly::Mul(a, b) => {
+                        let op = match node {
+                            Poly::Add(_, _) => PolyEvalCombine::Add,
+                            Poly::Sub(_, _) => PolyEvalCombine::Sub,
+                            _ => PolyEvalCombine::Mul,
+                        };
+                        let join = PolyEvalWork::Finish(op);
+                        let right = PolyEvalWork::Enter(&**b);
+                        let left = PolyEvalWork::Enter(&**a);
+                        proof {
+                            lemma_poly_eval_expand(rest, old_real, env@, node, &**a, &**b, op);
+                            lemma_poly_eval_push(rest, join, old_real, env@);
+                            lemma_poly_eval_push(rest.push(join), right, old_real, env@);
+                            lemma_poly_eval_push(rest.push(join).push(right), left, old_real, env@);
+                        }
+                        ops.push(join);
+                        ops.push(right);
+                        ops.push(left);
+                    },
+                },
+                PolyEvalWork::Finish(op) => {
+                    let b = vals.pop().unwrap();
+                    let a = vals.pop().unwrap();
+                    let ghost mid = vals@.push(a);
+                    proof {
+                        assert(mid.push(b) =~= old_vals);
+                        lemma_poly_eval_values_push(vals@, a);
+                        lemma_poly_eval_values_push(mid, b);
+                        assert(poly_eval_real_values(vals@) =~= old_real.drop_last().drop_last());
+                        assert(old_real[old_real.len() as int - 2] == lra_rat_value(a.view_rat()));
+                        assert(old_real.last() == lra_rat_value(b.view_rat()));
+                    }
+                    let out = poly_eval_combine(op, &a, &b);
+                    proof { lemma_poly_eval_values_push(vals@, out); }
+                    vals.push(out);
+                },
+            }
+        }
+        vals.pop()
+    }
+}
+
+impl ArithAtom {
+    pub(crate) fn eval_rat_wf(&self, env: &[ExactRat]) -> (out: Option<bool>)
+            requires
+                lra_poly_wf(lra_poly_view(self.lhs)), lra_poly_wf(lra_poly_view(self.rhs)),
+                crate::compiler::env_rat_wf(env@),
+            ensures out == match (poly_eval_model(self.lhs, env@), poly_eval_model(self.rhs, env@)) {
+                (Some(l), Some(r)) => Some(crate::compiler::lra_real_cmp(self.op, l, r)),
+                _ => None,
+            },
+    {
+        let l = self.lhs.eval_rat_wf(env)?;
+        let r = self.rhs.eval_rat_wf(env)?;
+        let result = self.op.eval_rat(&l, &r);
+        proof {
+            crate::locality::lemma_real_fraction_order(l.view_rat(), r.view_rat());
+            crate::locality::lemma_real_fraction_order(r.view_rat(), l.view_rat());
+        }
+        Some(result)
+    }
+}
+
 } // verus!
 
 impl_iter_ast! {
@@ -294,56 +599,6 @@ impl Poly {
             return None;
         }
         self.eval_rat_wf(env)
-    }
-
-    pub(crate) fn eval_rat_wf(&self, env: &[ExactRat]) -> Option<ExactRat> {
-        enum Op<'a> {
-            Enter(&'a Poly),
-            ExitAdd,
-            ExitSub,
-            ExitMul,
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<ExactRat> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    Poly::Const(q) => vals.push(q.clone()),
-                    Poly::Var(v) => vals.push(env.get(*v)?.clone()),
-                    Poly::Add(a, b) => {
-                        ops.push(Op::ExitAdd);
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                    Poly::Sub(a, b) => {
-                        ops.push(Op::ExitSub);
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                    Poly::Mul(a, b) => {
-                        ops.push(Op::ExitMul);
-                        ops.push(Op::Enter(b));
-                        ops.push(Op::Enter(a));
-                    }
-                },
-                Op::ExitAdd => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(a.add(&b));
-                }
-                Op::ExitSub => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(a.sub(&b));
-                }
-                Op::ExitMul => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(a.mul(&b));
-                }
-            }
-        }
-        vals.pop()
     }
 
     pub fn eval_rat(&self, env: &[ExactRat]) -> Option<ExactRat> {
@@ -563,13 +818,6 @@ impl ArithAtom {
         self.eval_rat_wf(env)
     }
 
-    pub(crate) fn eval_rat_wf(&self, env: &[ExactRat]) -> Option<bool> {
-        Some(
-            self.op
-                .eval_rat(&self.lhs.eval_rat_wf(env)?, &self.rhs.eval_rat_wf(env)?),
-        )
-    }
-
     pub fn eval_rat(&self, env: &[ExactRat]) -> Option<bool> {
         self.try_eval_rat(env)
     }
@@ -728,6 +976,336 @@ impl_iter_ast! {
     binary_scalar: [Since, Until],
 }
 
+verus! {
+
+enum HorizonStep<'a> {
+    Visit(&'a CoreFormula),
+    Max,
+    Past(Option<ExactRat>),
+    Future(Option<ExactRat>),
+    Since(Option<ExactRat>),
+    Until(Option<ExactRat>),
+}
+
+#[cfg(verus_keep_ghost)]
+type RealHorizon = (Option<real>, Option<real>);
+
+spec fn real_bound(q: Option<ExactRat>) -> Option<real> {
+    match q { Some(q) => Some(lra_rat_value(q.view_rat())), None => None }
+}
+
+spec fn bound_wf(q: Option<ExactRat>) -> bool {
+    match q { Some(q) => q.wf(), None => true }
+}
+
+spec fn real_horizon(h: HorizonPair) -> RealHorizon {
+    (real_bound(h.past), real_bound(h.future))
+}
+
+spec fn combine_horizon(a: RealHorizon, b: RealHorizon) -> RealHorizon {
+    (lra_horizon_max(a.0, b.0), lra_horizon_max(a.1, b.1))
+}
+
+spec fn add_horizon_span(h: RealHorizon, span: Option<real>, past: bool) -> RealHorizon {
+    if past { (lra_horizon_add(span, h.0), h.1) }
+    else { (h.0, lra_horizon_add(span, h.1)) }
+}
+
+spec fn horizon_model(f: CoreFormula) -> RealHorizon {
+    lra_formula_horizon(lra_formula_view(f))
+}
+
+spec fn horizon_count(f: CoreFormula) -> nat
+    decreases f,
+{
+    match f {
+        CoreFormula::Neg(p) | CoreFormula::ExR(p) | CoreFormula::ExAdom(p)
+        | CoreFormula::Prev(_, p) | CoreFormula::Once(_, p)
+        | CoreFormula::Next(_, p) | CoreFormula::Eventually(_, p) => 2 + horizon_count(*p),
+        CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q)
+        | CoreFormula::Since(_, p, q) | CoreFormula::Until(_, p, q) => 2 + horizon_count(*p) + horizon_count(*q),
+        _ => 1,
+    }
+}
+
+spec fn horizon_weight(work: Seq<HorizonStep>) -> nat
+    decreases work.len(),
+{
+    if work.len() == 0 { 0 }
+    else { horizon_weight(work.drop_last()) + match work.last() {
+        HorizonStep::Visit(f) => horizon_count(*f),
+        _ => 1nat,
+    } }
+}
+
+spec fn horizon_sufficient(work: Seq<HorizonStep>, n: nat) -> bool
+    decreases work.len(),
+{
+    if work.len() == 0 { n == 1 }
+    else {
+        let rest = work.drop_last();
+        match work.last() {
+            HorizonStep::Visit(f) => core_formula_all_wf_spec(*f) && horizon_sufficient(rest,n+1),
+            HorizonStep::Max => n >= 2 && horizon_sufficient(rest,(n-1) as nat),
+            HorizonStep::Past(u) | HorizonStep::Future(u) => n >= 1 && bound_wf(u) && horizon_sufficient(rest,n),
+            HorizonStep::Since(u) | HorizonStep::Until(u) => n >= 2 && bound_wf(u) && horizon_sufficient(rest,(n-1) as nat),
+        }
+    }
+}
+
+spec fn horizon_interpret(work: Seq<HorizonStep>, hs: Seq<RealHorizon>) -> RealHorizon
+    decreases work.len(),
+{
+    if work.len() == 0 { hs[0] } else {
+        let rest = work.drop_last();
+        let top = hs.last();
+        let left = hs[hs.len() - 2];
+        let combined = combine_horizon(left,top);
+        match work.last() {
+            HorizonStep::Visit(f) => horizon_interpret(rest,hs.push(horizon_model(*f))),
+            HorizonStep::Max => horizon_interpret(rest,hs.drop_last().drop_last().push(combined)),
+            HorizonStep::Past(u) => horizon_interpret(rest,hs.drop_last().push(add_horizon_span(top,real_bound(u),true))),
+            HorizonStep::Future(u) => horizon_interpret(rest,hs.drop_last().push(add_horizon_span(top,real_bound(u),false))),
+            HorizonStep::Since(u) => horizon_interpret(rest,hs.drop_last().drop_last().push(add_horizon_span(combined,real_bound(u),true))),
+            HorizonStep::Until(u) => horizon_interpret(rest,hs.drop_last().drop_last().push(add_horizon_span(combined,real_bound(u),false))),
+        }
+    }
+}
+
+proof fn lemma_horizon_push(work: Seq<HorizonStep>, op: HorizonStep)
+    ensures
+        work.push(op).drop_last() == work,
+        work.push(op).last() == op,
+        horizon_weight(work.push(op)) == horizon_weight(work) + match op {
+            HorizonStep::Visit(f) => horizon_count(*f), _ => 1nat,
+        },
+{
+    assert(work.push(op).drop_last() =~= work);
+}
+
+proof fn lemma_horizon_binary(work: Seq<HorizonStep>, hs: Seq<RealHorizon>, p: &CoreFormula, q: &CoreFormula, op: HorizonStep)
+    requires
+        horizon_sufficient(work,hs.len()+1),
+        core_formula_all_wf_spec(*p), core_formula_all_wf_spec(*q),
+        match op { HorizonStep::Max => true, HorizonStep::Since(u) | HorizonStep::Until(u) => bound_wf(u), _ => false },
+    ensures
+        ({
+            let extended = work.push(op).push(HorizonStep::Visit(q)).push(HorizonStep::Visit(p));
+            let joined = combine_horizon(horizon_model(*p),horizon_model(*q));
+            let expected = match op {
+                HorizonStep::Since(u) => add_horizon_span(joined,real_bound(u),true),
+                HorizonStep::Until(u) => add_horizon_span(joined,real_bound(u),false),
+                _ => joined,
+            };
+            &&& horizon_sufficient(extended,hs.len())
+            &&& horizon_interpret(extended,hs) == horizon_interpret(work,hs.push(expected))
+            &&& horizon_weight(extended) == horizon_weight(work) + 1 + horizon_count(*p) + horizon_count(*q)
+        }),
+{
+    let after = work.push(op);
+    let right = after.push(HorizonStep::Visit(q));
+    lemma_horizon_push(work,op);
+    lemma_horizon_push(after,HorizonStep::Visit(q));
+    lemma_horizon_push(right,HorizonStep::Visit(p));
+    assert(hs.push(horizon_model(*p)).push(horizon_model(*q)).drop_last().drop_last() =~= hs);
+    reveal_with_fuel(horizon_sufficient,4);
+    reveal_with_fuel(horizon_interpret,4);
+}
+
+proof fn lemma_horizon_unary(work: Seq<HorizonStep>, hs: Seq<RealHorizon>, p: &CoreFormula, op: HorizonStep)
+    requires
+        horizon_sufficient(work,hs.len()+1), core_formula_all_wf_spec(*p),
+        match op { HorizonStep::Past(u) | HorizonStep::Future(u) => bound_wf(u), _ => false },
+    ensures
+        ({
+            let extended = work.push(op).push(HorizonStep::Visit(p));
+            let h = horizon_model(*p);
+            let expected = match op {
+                HorizonStep::Past(u) => add_horizon_span(h,real_bound(u),true),
+                HorizonStep::Future(u) => add_horizon_span(h,real_bound(u),false),
+                _ => h,
+            };
+            &&& horizon_sufficient(extended,hs.len())
+            &&& horizon_interpret(extended,hs) == horizon_interpret(work,hs.push(expected))
+            &&& horizon_weight(extended) == horizon_weight(work) + 1 + horizon_count(*p)
+        }),
+{
+    let after = work.push(op);
+    lemma_horizon_push(work,op);
+    lemma_horizon_push(after,HorizonStep::Visit(p));
+    assert(hs.push(horizon_model(*p)).drop_last() =~= hs);
+    reveal_with_fuel(horizon_sufficient,3);
+    reveal_with_fuel(horizon_interpret,3);
+}
+
+fn horizon_span(i: &Interval) -> (out: Option<ExactRat>)
+    requires i.wf(),
+    ensures bound_wf(out), real_bound(out) == lra_upper_span(*i),
+{
+    let res = interval_upper_span(i);
+    proof {
+        if let (RightBound::Finite(x), Some(y)) = (&i.right,&res) {
+            let a = x.view_rat();
+            let b = y.view_rat();
+            assert(a.0 as real / a.1 as real == b.0 as real / b.1 as real)
+                by (nonlinear_arith) requires a.1 > 0, b.1 > 0, a.0*b.1 == b.0*a.1;
+        }
+    }
+    res
+}
+
+fn horizon_combine_max(a: &Option<ExactRat>, b: &Option<ExactRat>) -> (out: Option<ExactRat>)
+    requires bound_wf(*a), bound_wf(*b),
+    ensures bound_wf(out), real_bound(out) == lra_horizon_max(real_bound(*a),real_bound(*b)),
+{
+    let out = horizon_max(a,b);
+    proof {
+        if let (Some(x),Some(y),Some(z)) = (a,b,&out) {
+            let x = x.view_rat();
+            let y = y.view_rat();
+            let z = z.view_rat();
+            assert(rat_le(x,y) <==> (x.0 as real / x.1 as real <= y.0 as real / y.1 as real))
+                by (nonlinear_arith) requires x.1 > 0, y.1 > 0;
+            let w = if rat_le(x,y) { y } else { x };
+            assert(w.0 as real / w.1 as real == z.0 as real / z.1 as real)
+                by (nonlinear_arith) requires w.1 > 0, z.1 > 0, w.0*z.1 == z.0*w.1;
+        }
+    }
+    out
+}
+
+fn horizon_combine_add(a: &Option<ExactRat>, b: &Option<ExactRat>) -> (out: Option<ExactRat>)
+    requires bound_wf(*a), bound_wf(*b),
+    ensures bound_wf(out), real_bound(out) == lra_horizon_add(real_bound(*a),real_bound(*b)),
+{
+    let out = horizon_add(a,b);
+    proof {
+        if let (Some(x),Some(y),Some(z)) = (a,b,&out) {
+            let x = x.view_rat();
+            let y = y.view_rat();
+            let z = z.view_rat();
+            assert(z.0 as real / z.1 as real == x.0 as real / x.1 as real + y.0 as real / y.1 as real)
+                by (nonlinear_arith) requires x.1>0, y.1>0, z.1>0, rat_eq(z,rat_add(x,y));
+        }
+    }
+    out
+}
+
+impl CoreFormula {
+    pub(crate) fn horizon_wf(&self) -> (out: HorizonPair)
+        requires core_formula_all_wf_spec(*self),
+        ensures
+            out.wf(),
+            match out.past { Some(p) => Some(lra_rat_value(p.view_rat())), None => None }
+                == lra_formula_horizon(lra_formula_view(*self)).0,
+            match out.future { Some(f) => Some(lra_rat_value(f.view_rat())), None => None }
+                == lra_formula_horizon(lra_formula_view(*self)).1,
+    {
+        let mut work = Vec::new();
+        let mut values: Vec<HorizonPair> = Vec::new();
+        proof {
+            lemma_horizon_push(work@,HorizonStep::Visit(self));
+            let hs = values@.map_values(|v: HorizonPair| real_horizon(v));
+            assert(hs.push(horizon_model(*self))[0] == horizon_model(*self));
+            reveal_with_fuel(horizon_interpret,2);
+            reveal_with_fuel(horizon_sufficient,2);
+        }
+        work.push(HorizonStep::Visit(self));
+        while work.len() > 0
+            invariant
+                horizon_sufficient(work@,values@.len()),
+                horizon_interpret(work@,values@.map_values(|v: HorizonPair| real_horizon(v))) == horizon_model(*self),
+                forall|i: int| 0 <= i < values@.len() ==> (#[trigger] values@[i]).wf(),
+            decreases horizon_weight(work@),
+        {
+            let ghost before = work@;
+            let ghost old_values = values@;
+            let ghost hs = old_values.map_values(|v: HorizonPair| real_horizon(v));
+            let task = work.pop().unwrap();
+            let ghost rest = work@;
+            assert(before =~= rest.push(task));
+            assert(before.last() == task);
+            assert(horizon_weight(before) == horizon_weight(rest) + match task {
+                HorizonStep::Visit(f) => horizon_count(*f), _ => 1nat,
+            });
+            let out = match task {
+                HorizonStep::Visit(f) => {
+                    let (p, right, step) = match f {
+                        CoreFormula::Atom(_) | CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {
+                            let out = HorizonPair { past: Some(ExactRat::zero()), future: Some(ExactRat::zero()) };
+                            proof {
+                                assert(0real / 1real == 0real) by (nonlinear_arith);
+                                assert(real_horizon(out) == horizon_model(*f));
+                            }
+                            values.push(out);
+                            assert(values@.map_values(|v: HorizonPair| real_horizon(v)) =~= hs.push(real_horizon(out)));
+                            continue;
+                        },
+                        CoreFormula::Neg(p) | CoreFormula::ExAdom(p) | CoreFormula::ExR(p) => {
+                            assert(horizon_model(*f) == horizon_model(**p));
+                            proof { lemma_horizon_push(rest,HorizonStep::Visit(&**p)); }
+                            work.push(HorizonStep::Visit(&**p));
+                            continue;
+                        },
+                        CoreFormula::Conj(p,q) | CoreFormula::Disj(p,q) => (&**p,Some(&**q),HorizonStep::Max),
+                        CoreFormula::Since(i,p,q) => (&**p,Some(&**q),HorizonStep::Since(horizon_span(i))),
+                        CoreFormula::Until(i,p,q) => (&**p,Some(&**q),HorizonStep::Until(horizon_span(i))),
+                        CoreFormula::Prev(i,p) | CoreFormula::Once(i,p) => (&**p,None,HorizonStep::Past(horizon_span(i))),
+                        CoreFormula::Next(i,p) | CoreFormula::Eventually(i,p) => (&**p,None,HorizonStep::Future(horizon_span(i))),
+                    };
+                    assert(horizon_model(*f) == match (right,step) {
+                        (Some(q),HorizonStep::Since(u)) => add_horizon_span(combine_horizon(horizon_model(*p),horizon_model(*q)),real_bound(u),true),
+                        (Some(q),HorizonStep::Until(u)) => add_horizon_span(combine_horizon(horizon_model(*p),horizon_model(*q)),real_bound(u),false),
+                        (Some(q),HorizonStep::Max) => combine_horizon(horizon_model(*p),horizon_model(*q)),
+                        (None,HorizonStep::Past(u)) => add_horizon_span(horizon_model(*p),real_bound(u),true),
+                        (None,HorizonStep::Future(u)) => add_horizon_span(horizon_model(*p),real_bound(u),false),
+                        _ => arbitrary(),
+                    });
+                    if let Some(q) = right {
+                        proof { lemma_horizon_binary(rest,hs,p,q,step); }
+                        work.push(step);
+                        work.push(HorizonStep::Visit(q));
+                    } else {
+                        proof { lemma_horizon_unary(rest,hs,p,step); }
+                        work.push(step);
+                    }
+                    work.push(HorizonStep::Visit(p));
+                    continue;
+                },
+                HorizonStep::Past(ref u) | HorizonStep::Future(ref u) => {
+                    let h = values.pop().unwrap();
+                    if matches!(task,HorizonStep::Past(_)) {
+                        HorizonPair { past: horizon_combine_add(u,&h.past), future: h.future }
+                    } else {
+                        HorizonPair { past: h.past, future: horizon_combine_add(u,&h.future) }
+                    }
+                },
+                HorizonStep::Max | HorizonStep::Since(_) | HorizonStep::Until(_) => {
+                    let b = values.pop().unwrap();
+                    let a = values.pop().unwrap();
+                    let past = horizon_combine_max(&a.past,&b.past);
+                    let future = horizon_combine_max(&a.future,&b.future);
+                    match task {
+                        HorizonStep::Since(u) => HorizonPair { past: horizon_combine_add(&u,&past), future },
+                        HorizonStep::Until(u) => HorizonPair { past, future: horizon_combine_add(&u,&future) },
+                        _ => HorizonPair { past, future },
+                    }
+                },
+            };
+            let ghost remaining = values@;
+            assert(remaining.map_values(|v: HorizonPair| real_horizon(v)) =~=
+                if matches!(task,HorizonStep::Past(_) | HorizonStep::Future(_)) { hs.drop_last() }
+                else { hs.drop_last().drop_last() });
+            values.push(out);
+            assert(values@.map_values(|v: HorizonPair| real_horizon(v)) =~=
+                remaining.map_values(|v: HorizonPair| real_horizon(v)).push(real_horizon(out)));
+        }
+        values.pop().unwrap()
+    }
+}
+
+} // verus!
+
 impl CoreFormula {
     /// Syntactic `PastOnly` predicate (`CRV.CoreFormula.PastOnly`).
     pub fn is_past_only(&self) -> bool {
@@ -854,107 +1432,7 @@ impl CoreFormula {
 
     /// Static check that every `ExAdom` binder appears in a guaranteed event relation position (`CRV.EventGuardedAdom`).
     pub fn event_guarded_adom(&self) -> bool {
-        enum Op<'a> {
-            Enter(&'a CoreFormula),
-            ExitNeg,
-            ExitConj,
-            ExitDisj,
-            ExitSinceOrUntil,
-            ExitExAdom,
-            ExitExR,
-        }
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<(bool, BTreeSet<VarId>)> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    CoreFormula::Atom(_) | CoreFormula::Tp(_) => {
-                        vals.push((true, BTreeSet::new()));
-                    }
-                    CoreFormula::Rel { args, .. } => {
-                        vals.push((true, args.iter().copied().collect()));
-                    }
-                    CoreFormula::Neg(p) => {
-                        ops.push(Op::ExitNeg);
-                        ops.push(Op::Enter(p));
-                    }
-                    CoreFormula::Conj(p, q) => {
-                        ops.push(Op::ExitConj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    CoreFormula::Disj(p, q) => {
-                        ops.push(Op::ExitDisj);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    CoreFormula::Prev(_, p)
-                    | CoreFormula::Once(_, p)
-                    | CoreFormula::Next(_, p)
-                    | CoreFormula::Eventually(_, p) => ops.push(Op::Enter(p)),
-                    CoreFormula::Since(_, p, q) | CoreFormula::Until(_, p, q) => {
-                        ops.push(Op::ExitSinceOrUntil);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    CoreFormula::ExAdom(p) => {
-                        ops.push(Op::ExitExAdom);
-                        ops.push(Op::Enter(p));
-                    }
-                    CoreFormula::ExR(p) => {
-                        ops.push(Op::ExitExR);
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitNeg => {
-                    let (ok, _) = vals.pop().unwrap();
-                    if !ok {
-                        return false;
-                    }
-                    vals.push((true, BTreeSet::new()));
-                }
-                Op::ExitConj => {
-                    let (ok_q, gbv_q) = vals.pop().unwrap();
-                    let (ok_p, mut gbv_p) = vals.pop().unwrap();
-                    if !ok_p || !ok_q {
-                        return false;
-                    }
-                    gbv_p.extend(gbv_q);
-                    vals.push((true, gbv_p));
-                }
-                Op::ExitDisj => {
-                    let (ok_q, gbv_q) = vals.pop().unwrap();
-                    let (ok_p, gbv_p) = vals.pop().unwrap();
-                    if !ok_p || !ok_q {
-                        return false;
-                    }
-                    vals.push((true, gbv_p.intersection(&gbv_q).copied().collect()));
-                }
-                Op::ExitSinceOrUntil => {
-                    let (ok_q, gbv_q) = vals.pop().unwrap();
-                    let (ok_p, _) = vals.pop().unwrap();
-                    if !ok_p || !ok_q {
-                        return false;
-                    }
-                    vals.push((true, gbv_q));
-                }
-                Op::ExitExAdom => {
-                    let (ok, gbv) = vals.pop().unwrap();
-                    if !ok || !gbv.contains(&0) {
-                        return false;
-                    }
-                    vals.push((true, gbv.into_iter().filter_map(|v| v.checked_sub(1)).collect()));
-                }
-                Op::ExitExR => {
-                    let (ok, gbv) = vals.pop().unwrap();
-                    if !ok {
-                        return false;
-                    }
-                    vals.push((true, gbv.into_iter().filter_map(|v| v.checked_sub(1)).collect()));
-                }
-            }
-        }
-        vals.pop().unwrap().0
+        crate::compiler::lra_source_guarded(self)
     }
 
     /// Two-sided computable horizon `(Δ⁻, Δ⁺)` (`CRV.horizon`).
@@ -966,97 +1444,6 @@ impl CoreFormula {
             };
         }
         self.horizon_wf()
-    }
-
-    pub(crate) fn horizon_wf(&self) -> HorizonPair {
-        enum Op<'a> {
-            Enter(&'a CoreFormula),
-            ExitMax,
-            ExitPastSpan(Option<ExactRat>),
-            ExitSince(Option<ExactRat>),
-            ExitFutureSpan(Option<ExactRat>),
-            ExitUntil(Option<ExactRat>),
-        }
-        let zero = Some(ExactRat::zero());
-        let mut ops = vec![Op::Enter(self)];
-        let mut vals: Vec<HorizonPair> = Vec::new();
-        while let Some(op) = ops.pop() {
-            match op {
-                Op::Enter(node) => match node {
-                    CoreFormula::Atom(_) | CoreFormula::Rel { .. } | CoreFormula::Tp(_) => {
-                        vals.push(HorizonPair {
-                            past: zero.clone(),
-                            future: zero.clone(),
-                        });
-                    }
-                    CoreFormula::Neg(p) | CoreFormula::ExAdom(p) | CoreFormula::ExR(p) => {
-                        ops.push(Op::Enter(p));
-                    }
-                    CoreFormula::Conj(p, q) | CoreFormula::Disj(p, q) => {
-                        ops.push(Op::ExitMax);
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    CoreFormula::Prev(i, p) | CoreFormula::Once(i, p) => {
-                        ops.push(Op::ExitPastSpan(interval_upper_span(i)));
-                        ops.push(Op::Enter(p));
-                    }
-                    CoreFormula::Since(i, p, q) => {
-                        ops.push(Op::ExitSince(interval_upper_span(i)));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                    CoreFormula::Next(i, p) | CoreFormula::Eventually(i, p) => {
-                        ops.push(Op::ExitFutureSpan(interval_upper_span(i)));
-                        ops.push(Op::Enter(p));
-                    }
-                    CoreFormula::Until(i, p, q) => {
-                        ops.push(Op::ExitUntil(interval_upper_span(i)));
-                        ops.push(Op::Enter(q));
-                        ops.push(Op::Enter(p));
-                    }
-                },
-                Op::ExitMax => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(HorizonPair {
-                        past: horizon_max(&a.past, &b.past),
-                        future: horizon_max(&a.future, &b.future),
-                    });
-                }
-                Op::ExitPastSpan(u) => {
-                    let h = vals.pop().unwrap();
-                    vals.push(HorizonPair {
-                        past: horizon_add(&u, &h.past),
-                        future: h.future,
-                    });
-                }
-                Op::ExitSince(u) => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(HorizonPair {
-                        past: horizon_add(&u, &horizon_max(&a.past, &b.past)),
-                        future: horizon_max(&a.future, &b.future),
-                    });
-                }
-                Op::ExitFutureSpan(u) => {
-                    let h = vals.pop().unwrap();
-                    vals.push(HorizonPair {
-                        past: h.past,
-                        future: horizon_add(&u, &h.future),
-                    });
-                }
-                Op::ExitUntil(u) => {
-                    let b = vals.pop().unwrap();
-                    let a = vals.pop().unwrap();
-                    vals.push(HorizonPair {
-                        past: horizon_max(&a.past, &b.past),
-                        future: horizon_add(&u, &horizon_max(&a.future, &b.future)),
-                    });
-                }
-            }
-        }
-        vals.pop().unwrap()
     }
 
     pub fn all_rats_wf(&self) -> bool {
