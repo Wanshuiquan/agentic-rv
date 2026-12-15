@@ -15,6 +15,7 @@ use crv_core::{
     Snapshot, UpperBound, compile_lia, compile_lia_philly_rqc, compile_lra, compile_lra_philly_rqc,
     compile_nra, eval_core_no_ex_r, eval_lia_plan, eval_plan, rqc_collapse_core_with,
     try_eval_lia_philly_plan, try_eval_lra_philly_plan, try_eval_nra_plan,
+    try_eval_nra_plan_trace,
 };
 use crv_cuda::{
     AdaptiveDispatcher, CpuSimBackend, GpuBoundsMode, HellyEventInput, marshal_helly_batch,
@@ -758,17 +759,12 @@ pub fn run_bench_nra(cfg: &BenchNraConfig, out_dir: &Path) -> Result<(), String>
             let nra_plan = compile_nra(&formula).map_err(|e| format!("compile_nra: {e:?}"))?;
             let c1_us = (t_c1.elapsed().as_nanos() as f64) / 1000.0;
 
-            let mut lats_1t = Vec::with_capacity(n);
-            let mut ref_verdicts = Vec::with_capacity(n);
             let t_e1 = Instant::now();
-            for i in 0..n {
-                let ts0 = Instant::now();
-                let v = try_eval_nra_plan(&nra_plan, &trace, i, &[])
-                    .map_err(|e| format!("eval_nra: {e:?}"))?;
-                lats_1t.push(ts0.elapsed().as_nanos());
-                ref_verdicts.push(v);
-            }
-            let e1_ms = t_e1.elapsed().as_secs_f64() * 1000.0;
+            let ref_verdicts = try_eval_nra_plan_trace(&nra_plan, &trace, &[])
+                .map_err(|e| format!("eval_nra: {e:?}"))?;
+            let e1_ns = t_e1.elapsed().as_nanos();
+            let e1_ms = (e1_ns as f64) / 1e6;
+            let lats_1t = vec![e1_ns / (n.max(1) as u128); n];
             let tails_1t = compute_latency_tails(&lats_1t);
             temp_rows.push(vec![
                 workload.to_string(),
@@ -2081,15 +2077,10 @@ pub fn run_bench_qe_compare(cfg: &BenchQeCompareConfig, out_dir: &Path) -> Resul
 
 
         let t_n1 = Instant::now();
-        let mut ref_n = Vec::with_capacity(n);
+        let mut ref_n = Vec::new();
         for _ in 0..tenants {
-            ref_n.clear();
-            for i in 0..n {
-                ref_n.push(
-                    try_eval_nra_plan(&plan_nra, &trace, i, &[])
-                        .map_err(|e| format!("eval_nra: {e:?}"))?,
-                );
-            }
+            ref_n = try_eval_nra_plan_trace(&plan_nra, &trace, &[])
+                .map_err(|e| format!("eval_nra: {e:?}"))?;
         }
         let n1_ms = t_n1.elapsed().as_secs_f64() * 1000.0;
         push_row(

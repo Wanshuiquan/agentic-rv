@@ -2320,10 +2320,55 @@ fn cli_filter_nra_modes_and_parity() {
         assert_eq!(v["verdicts"], serde_json::json!([false, true, false, true]));
         assert_eq!(v["true_count"], serde_json::json!(2));
         assert_eq!(v["false_count"], serde_json::json!(2));
-        assert!(v["definite_false_count"].as_u64().unwrap() >= 1);
-        assert!(v["unknown_fallback_count"].as_u64().unwrap() >= 1);
+        if mode == "auto" {
+            if crv_cuda_ffi::cuda_hardware_available() {
+                assert_eq!(v["backend"], serde_json::json!("cuda-hw"));
+                assert_eq!(v["fallback_triggered"], serde_json::json!(false));
+                assert!(v["fallback_reason"].is_null());
+                assert!(v["definite_false_count"].as_u64().unwrap() >= 1);
+                assert!(v["unknown_fallback_count"].as_u64().unwrap() >= 1);
+            } else {
+                assert_eq!(v["backend"], serde_json::json!("cpu-fallback"));
+                assert_eq!(v["fallback_triggered"], serde_json::json!(true));
+                assert_eq!(v["fallback_reason"], serde_json::json!("HardwareUnavailable"));
+                assert_eq!(v["definite_true_count"], serde_json::json!(0));
+                assert_eq!(v["definite_false_count"], serde_json::json!(0));
+                assert_eq!(v["unknown_fallback_count"], v["total_formulas"]);
+            }
+        } else {
+            assert!(v["definite_false_count"].as_u64().unwrap() >= 1);
+            assert!(v["unknown_fallback_count"].as_u64().unwrap() >= 1);
+        }
         assert!(v["total_ns"].as_u64().is_some());
     }
+
+    // Default `--mode auto` without `--min-batch` uses min_batch == 512.
+    let default_auto_out = Command::new(bin_path())
+        .args(["filter-nra", "--batch"])
+        .arg(&batch_path)
+        .args(["--mode", "auto", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        default_auto_out.status.success(),
+        "filter-nra default auto failed: {}",
+        String::from_utf8_lossy(&default_auto_out.stderr)
+    );
+    let dav: serde_json::Value = serde_json::from_slice(&default_auto_out.stdout).unwrap();
+    assert_eq!(dav["mode"], serde_json::json!("auto"));
+    assert_eq!(dav["min_batch"], serde_json::json!(512));
+    assert_eq!(dav["verdicts"], serde_json::json!([false, true, false, true]));
+    assert_eq!(dav["backend"], serde_json::json!("cpu-fallback"));
+    assert_eq!(dav["fallback_triggered"], serde_json::json!(true));
+    assert_eq!(
+        dav["fallback_reason"],
+        serde_json::json!(if crv_cuda_ffi::cuda_hardware_available() {
+            "BelowGpuThreshold"
+        } else {
+            "HardwareUnavailable"
+        })
+    );
+    assert_eq!(dav["unknown_fallback_count"], dav["total_formulas"]);
 
     // --batch-json inline path + --grid-cells override.
     let inline_out = Command::new(bin_path())
@@ -2583,7 +2628,7 @@ fn cli_filter_nra_exhaustive_thresholds_and_errors() {
     };
 
     let hw_available = crv_cuda_ffi::cuda_hardware_available();
-    let auto_backend = if hw_available { "cuda-hw" } else { "cpu-sim" };
+    let auto_backend = if hw_available { "cuda-hw" } else { "cpu-fallback" };
     for (mode, backend) in [
         ("software", "software"),
         ("cpu-sim", "cpu-sim"),
@@ -2594,9 +2639,36 @@ fn cli_filter_nra_exhaustive_thresholds_and_errors() {
             assert_eq!(result["mode"], mode);
             assert_eq!(result["backend"], backend);
             assert_eq!(result["grid_cells"], 11);
-            assert_eq!(result["fallback_triggered"], false);
+            if mode == "auto" && !hw_available {
+                assert_eq!(result["fallback_triggered"], true);
+                assert_eq!(result["fallback_reason"], "HardwareUnavailable");
+                assert_eq!(result["unknown_fallback_count"], result["total_formulas"]);
+            } else {
+                assert_eq!(result["fallback_triggered"], false);
+                assert!(result["fallback_reason"].is_null());
+            }
         }
     }
+
+    let auto_default = report(&inline_input, &["--mode", "auto"]);
+    assert_eq!(auto_default["min_batch"], 512);
+    assert_eq!(auto_default["backend"], "cpu-fallback");
+    assert_eq!(auto_default["fallback_triggered"], true);
+    assert_eq!(
+        auto_default["fallback_reason"],
+        if hw_available {
+            "BelowGpuThreshold"
+        } else {
+            "HardwareUnavailable"
+        }
+    );
+    assert_eq!(auto_default["unknown_fallback_count"], 3);
+
+    let sim_default = report(&inline_input, &["--mode", "cpu-sim"]);
+    assert_eq!(sim_default["min_batch"], 64);
+    assert_eq!(sim_default["backend"], "cpu-fallback");
+    assert_eq!(sim_default["fallback_triggered"], true);
+    assert_eq!(sim_default["fallback_reason"], "BelowGpuThreshold");
 
     let default_grid = formulas.to_string();
     for (input, override_flags, expected_grid) in [

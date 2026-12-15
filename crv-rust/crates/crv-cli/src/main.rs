@@ -286,7 +286,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             let mut batch_json: Option<String> = None;
             let mut mode = NraFilterMode::Auto;
             let mut grid_cells: Option<u32> = None;
-            let mut min_batch: usize = 64;
+            let mut min_batch: Option<usize> = None;
             parse_flags(rest, sub, &mut json_out, |flag, p| match flag {
                 "--batch" => p.set_path(&mut batch, "--batch"),
                 "--batch-json" => {
@@ -319,13 +319,17 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 }
                 "--min-batch" => {
                     let raw = p.next_val("--min-batch")?;
-                    min_batch = raw
-                        .parse::<usize>()
-                        .map_err(|_| format!("invalid integer `{raw}` for `--min-batch`"))?;
+                    min_batch = Some(
+                        raw.parse::<usize>()
+                            .map_err(|_| format!("invalid integer `{raw}` for `--min-batch`"))?,
+                    );
                     Ok(true)
                 }
                 _ => Ok(false),
             })?;
+            let min_batch = min_batch.unwrap_or_else(|| {
+                if mode == NraFilterMode::Auto { 512 } else { 64 }
+            });
             let report = match (batch, batch_json) {
                 (Some(_), Some(_)) => {
                     return Err("cannot specify both `--batch` and `--batch-json`".to_string());

@@ -16,9 +16,10 @@ pub mod nra_filter;
 pub mod types;
 
 pub use backend::{
-    AdaptiveDispatcher, CpuSimBackend, CudaPhaseTimings, DispatchStats, ExecutionTarget,
-    GpuBoundsMode, GpuTemporalBackend, HellyProfileBreakdown, NraFilterProfileBreakdown,
-    PartitionedProfileBreakdown, SingleTraceProfileBreakdown, StageBuffers,
+    AdaptiveDispatcher, CpuSimBackend, CudaPhaseTimings, DispatchStats, DispatcherThresholds,
+    ExecutionTarget, GpuBoundsMode, GpuTemporalBackend, HellyProfileBreakdown,
+    NraFilterProfileBreakdown, PartitionedProfileBreakdown, SingleTraceProfileBreakdown,
+    StageBuffers, resolve_nra_exact_parallel,
 };
 pub use crv_core::nra_interval_filter::NraFilterVerdict;
 pub use helly::{

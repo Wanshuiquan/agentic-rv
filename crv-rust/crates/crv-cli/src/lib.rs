@@ -600,14 +600,8 @@ pub fn eval_core_files_with_rqc(
                 let raw_trace = fs::read_to_string(trace_path)
                     .map_err(|e| format!("failed to read `{}`: {e}", trace_path.display()))?;
                 let trace = parse_core_trace_str(&raw_trace)?;
-                let trace_len = trace.ts().len();
-                let mut verdicts = Vec::with_capacity(trace_len);
-                for anchor in 0..trace_len {
-                    verdicts.push(
-                        crv_core::try_eval_nra_plan(&plan, &trace, anchor, &env)
-                            .map_err(|e| e.to_string())?,
-                    );
-                }
+                let verdicts = crv_core::try_eval_nra_plan_trace(&plan, &trace, &env)
+                    .map_err(|e| e.to_string())?;
                 let true_count = verdicts.iter().filter(|&&v| v).count();
                 let false_count = verdicts.len() - true_count;
                 trace_reports.push(CoreTraceVerdicts {
@@ -1035,26 +1029,13 @@ pub fn filter_nra_batch_str(
             ))
         }
         NraFilterMode::Auto => {
-            if crv_cuda_ffi::cuda_hardware_available() {
-                let disp = AdaptiveDispatcher::new(
-                    CudaHardwareBackend::new(GpuBoundsMode::BinarySearch),
-                    min_batch,
-                );
-                let (verdicts, breakdown) = disp
-                    .eval_nra_filter_batch_profiled(&formulas, grid_cells)
-                    .map_err(|e| format!("NRA filter dispatcher error: {e:?}"))?;
-                Ok(finish_dispatcher_nra_report(
-                    mode, min_batch, verdicts, breakdown,
-                ))
-            } else {
-                let disp = AdaptiveDispatcher::new(CpuSimBackend::default(), min_batch);
-                let (verdicts, breakdown) = disp
-                    .eval_nra_filter_batch_profiled(&formulas, grid_cells)
-                    .map_err(|e| format!("NRA filter dispatcher error: {e:?}"))?;
-                Ok(finish_dispatcher_nra_report(
-                    mode, min_batch, verdicts, breakdown,
-                ))
-            }
+            let disp = AdaptiveDispatcher::new(CudaHardwareBackend::default(), min_batch);
+            let (verdicts, breakdown) = disp
+                .eval_nra_filter_batch_profiled(&formulas, grid_cells)
+                .map_err(|e| format!("NRA filter dispatcher error: {e:?}"))?;
+            Ok(finish_dispatcher_nra_report(
+                mode, min_batch, verdicts, breakdown,
+            ))
         }
     }
 }
