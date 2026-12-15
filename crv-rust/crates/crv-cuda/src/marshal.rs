@@ -528,6 +528,7 @@ pub fn marshal_single_trace(
     marshal_single_trace_validated(ts, theta, eta, interval)
 }
 
+#[cfg(test)]
 pub(crate) fn marshal_partitioned_trace_from_segments(
     segments: &[Vec<usize>],
     ts: &[ExactRat],
