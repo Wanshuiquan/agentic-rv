@@ -5,9 +5,12 @@
 
 use std::cmp::Ordering;
 
+use num_bigint::{BigInt, Sign};
+use num_traits::ToPrimitive;
 use vstd::prelude::*;
 
 use crate::compiler::{CompileError, NraEvalError};
+use crate::nra_interval_filter::{IntervalBool3, and3, not3, or3, tail_sign_at_inf};
 use crate::num::ExactRat;
 #[cfg(verus_keep_ghost)]
 use crate::num::{rat_eq, rat_lt, rat_mul, rat_neg, rat_zero};
@@ -2280,9 +2283,359 @@ pub fn try_hormander_table_1d(polys: &[UniPolyRat]) -> Option<Vec<Vec<Sign3>>> {
     hormander_table_1d(polys)
 }
 
+fn compare_binary64_rat(value: f64, num: &BigInt, den: &BigInt) -> Ordering {
+    const FRACTION: u64 = (1 << 52) - 1;
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) as i32;
+    let (significand, shift) = if exponent == 0 {
+        (bits & FRACTION, -1074)
+    } else {
+        ((1 << 52) | (bits & FRACTION), exponent - 1075)
+    };
+    let lhs = den * significand;
+    if shift < 0 {
+        lhs.cmp(&(num << (-shift) as usize))
+    } else {
+        (lhs << shift as usize).cmp(num)
+    }
+}
+
+fn rational_outward_f64(q: &ExactRat) -> Option<(f64, f64)> {
+    if !exact_rat_is_wf(q) {
+        return None;
+    }
+    if let ExactRat::Small { num, den } = q {
+        if *num == 0 {
+            return Some((0.0, 0.0));
+        }
+        let abs_n = num.unsigned_abs();
+        let abs_d = *den as u128;
+        if abs_n <= (1u128 << 53) && abs_d == 1 {
+            let f = *num as f64;
+            return Some((f, f));
+        }
+        if abs_n <= (1u128 << 53) && abs_d <= (1u128 << 53) {
+            let q_f = (*num as f64) / (*den as f64);
+            let lo = q_f.next_down();
+            let hi = q_f.next_up();
+            if lo.is_finite() && hi.is_finite() {
+                return Some((lo, hi));
+            }
+        }
+    }
+
+    let (mut num, den) = match q {
+        ExactRat::Small { num, den } => (BigInt::from(*num), BigInt::from(*den)),
+        ExactRat::Big(r) => (r.num_bigint().clone(), r.den_bigint().clone()),
+    };
+    let negative = num.sign() == Sign::Minus;
+    if num.sign() == Sign::NoSign {
+        return Some((0.0, 0.0));
+    }
+    if negative {
+        num = -num;
+    }
+    let mut exponent = i128::from(num.bits()) - i128::from(den.bits());
+    if exponent > 1024 {
+        return None;
+    }
+    let lo = if exponent < -1074 {
+        0.0
+    } else {
+        let below_power = if exponent >= 0 {
+            num < (&den << exponent as usize)
+        } else {
+            (&num << (-exponent) as usize) < den
+        };
+        if below_power {
+            exponent -= 1;
+        }
+        if exponent > 1023 {
+            return None;
+        }
+        let shift = exponent.max(-1022) - 52;
+        let significand = if shift < 0 {
+            (&num << (-shift) as usize) / &den
+        } else {
+            &num / (&den << shift as usize)
+        };
+        let significand = significand.to_u64()?;
+        let bits = if exponent < -1022 {
+            significand
+        } else {
+            ((exponent + 1023) as u64) << 52 | (significand - (1 << 52))
+        };
+        f64::from_bits(bits)
+    };
+    let hi = match compare_binary64_rat(lo, &num, &den) {
+        Ordering::Equal => lo,
+        Ordering::Less => lo.next_up(),
+        Ordering::Greater => return None,
+    };
+    if !hi.is_finite() || compare_binary64_rat(hi, &num, &den) == Ordering::Less {
+        return None;
+    }
+    Some(if negative { (-hi, -lo) } else { (lo, hi) })
+}
+
+enum F64FilterOp {
+    Guard(bool),
+    Atom { poly_idx: usize, op: CmpOp },
+    Neg,
+    Conj,
+    Disj,
+}
+
+fn lower_bool_nra_f64(phi: &BoolNRA) -> Option<(Vec<F64FilterOp>, Vec<Vec<(f64, f64)>>, f64)> {
+    enum Step<'a> {
+        Visit(&'a BoolNRA),
+        Emit(F64FilterOp),
+    }
+
+    let mut work = vec![Step::Visit(phi)];
+    let mut ops = Vec::new();
+    let mut polys: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut bound = 1.0f64;
+
+    while let Some(step) = work.pop() {
+        match step {
+            Step::Visit(BoolNRA::Guard(b)) => ops.push(F64FilterOp::Guard(*b)),
+            Step::Visit(BoolNRA::Atom { poly, op }) => {
+                let trimmed_len = poly
+                    .coeffs
+                    .iter()
+                    .rposition(|c| !c.is_zero())
+                    .map_or(0, |i| i + 1);
+                let mut coeffs_f64 = Vec::with_capacity(trimmed_len);
+                for c in &poly.coeffs[..trimmed_len] {
+                    coeffs_f64.push(rational_outward_f64(c)?);
+                }
+                if coeffs_f64.len() >= 2 {
+                    let (lc_lo, lc_hi) = coeffs_f64[coeffs_f64.len() - 1];
+                    let abs_lo_lc = if lc_lo > 0.0 {
+                        lc_lo
+                    } else if lc_hi < 0.0 {
+                        -lc_hi
+                    } else {
+                        0.0
+                    };
+                    let b_p = if abs_lo_lc == 0.0 {
+                        rational_outward_f64(&poly.cauchy_bound())?.1
+                    } else {
+                        let mut max_ratio = 0.0f64;
+                        for &(c_lo, c_hi) in &coeffs_f64[..coeffs_f64.len() - 1] {
+                            let abs_hi_c = c_lo.abs().max(c_hi.abs());
+                            let ratio = abs_hi_c / abs_lo_lc;
+                            if !ratio.is_finite() {
+                                return None;
+                            }
+                            let ratio_up = ratio.next_up();
+                            if !ratio_up.is_finite() {
+                                return None;
+                            }
+                            if ratio_up > max_ratio {
+                                max_ratio = ratio_up;
+                            }
+                        }
+                        let cand = (max_ratio + 2.0).next_up();
+                        if !cand.is_finite() {
+                            return None;
+                        }
+                        cand
+                    };
+                    if b_p > bound {
+                        bound = b_p;
+                    }
+                }
+                let poly_idx = polys.len();
+                polys.push(coeffs_f64);
+                ops.push(F64FilterOp::Atom { poly_idx, op: *op });
+            }
+            Step::Visit(BoolNRA::Neg(child)) => {
+                work.push(Step::Emit(F64FilterOp::Neg));
+                work.push(Step::Visit(child));
+            }
+            Step::Visit(BoolNRA::Conj(left, right)) => {
+                work.push(Step::Emit(F64FilterOp::Conj));
+                work.push(Step::Visit(right));
+                work.push(Step::Visit(left));
+            }
+            Step::Visit(BoolNRA::Disj(left, right)) => {
+                work.push(Step::Emit(F64FilterOp::Disj));
+                work.push(Step::Visit(right));
+                work.push(Step::Visit(left));
+            }
+            Step::Emit(op) => ops.push(op),
+        }
+    }
+
+    if !bound.is_finite() || bound < 1.0 {
+        return None;
+    }
+    Some((ops, polys, bound))
+}
+
+#[inline]
+fn eval_poly_f64(coeffs: &[(f64, f64)], x_lo: f64, x_hi: f64) -> Option<(f64, f64)> {
+    let Some(&last) = coeffs.last() else {
+        return Some((0.0, 0.0));
+    };
+    let mut acc = last;
+    for &(c_lo, c_hi) in coeffs[..coeffs.len() - 1].iter().rev() {
+        let products = [
+            x_lo * acc.0,
+            x_lo * acc.1,
+            x_hi * acc.0,
+            x_hi * acc.1,
+        ];
+        if !products[0].is_finite()
+            || !products[1].is_finite()
+            || !products[2].is_finite()
+            || !products[3].is_finite()
+        {
+            return None;
+        }
+        let p_min = products[0].min(products[1]).min(products[2]).min(products[3]);
+        let p_max = products[0].max(products[1]).max(products[2]).max(products[3]);
+        let p_lo = p_min.next_down();
+        let p_hi = p_max.next_up();
+        if !p_lo.is_finite() || !p_hi.is_finite() {
+            return None;
+        }
+        let s_lo = c_lo + p_lo;
+        let s_hi = c_hi + p_hi;
+        if !s_lo.is_finite() || !s_hi.is_finite() {
+            return None;
+        }
+        let next_lo = s_lo.next_down();
+        let next_hi = s_hi.next_up();
+        if !next_lo.is_finite() || !next_hi.is_finite() {
+            return None;
+        }
+        acc = (next_lo, next_hi);
+    }
+    Some(acc)
+}
+
+#[inline]
+fn eval_atom3_f64(op: CmpOp, value: Option<(f64, f64)>) -> IntervalBool3 {
+    let Some((lo, hi)) = value else {
+        return IntervalBool3::Unknown;
+    };
+    let zero = lo == 0.0 && hi == 0.0;
+    let excludes_zero = hi < 0.0 || lo > 0.0;
+    let (certain, impossible) = match op {
+        CmpOp::Eq => (zero, excludes_zero),
+        CmpOp::Ne => (excludes_zero, zero),
+        CmpOp::Lt => (hi < 0.0, lo >= 0.0),
+        CmpOp::Le => (hi <= 0.0, lo > 0.0),
+        CmpOp::Gt => (lo > 0.0, hi <= 0.0),
+        CmpOp::Ge => (lo >= 0.0, hi < 0.0),
+    };
+    if certain {
+        IntervalBool3::CertTrue
+    } else if impossible {
+        IntervalBool3::CertFalse
+    } else {
+        IntervalBool3::Unknown
+    }
+}
+
+fn eval_rpn_f64(
+    ops: &[F64FilterOp],
+    polys: &[Vec<(f64, f64)>],
+    x_lo: f64,
+    x_hi: f64,
+    val_stack: &mut Vec<IntervalBool3>,
+) -> IntervalBool3 {
+    val_stack.clear();
+    for op in ops {
+        match *op {
+            F64FilterOp::Guard(b) => val_stack.push(if b {
+                IntervalBool3::CertTrue
+            } else {
+                IntervalBool3::CertFalse
+            }),
+            F64FilterOp::Atom { poly_idx, op } => {
+                let val = eval_poly_f64(&polys[poly_idx], x_lo, x_hi);
+                val_stack.push(eval_atom3_f64(op, val));
+            }
+            F64FilterOp::Neg => {
+                let v = val_stack.last_mut().expect("unary operand");
+                *v = not3(*v);
+            }
+            F64FilterOp::Conj => {
+                let right = val_stack.pop().expect("right operand");
+                let left = val_stack.last_mut().expect("left operand");
+                *left = and3(*left, right);
+            }
+            F64FilterOp::Disj => {
+                let right = val_stack.pop().expect("right operand");
+                let left = val_stack.last_mut().expect("left operand");
+                *left = or3(*left, right);
+            }
+        }
+    }
+    val_stack.pop().expect("completed formula")
+}
+
+fn nra_prefilter_f64(phi: &BoolNRA) -> Option<bool> {
+    let tail_pos = tail_sign_at_inf(phi, true);
+    let tail_neg = tail_sign_at_inf(phi, false);
+    if tail_pos == Ok(true) || tail_neg == Ok(true) {
+        return Some(true);
+    }
+
+    let (ops, polys, b) = lower_bool_nra_f64(phi)?;
+    const GRID_CELLS: usize = 16;
+    const MAX_DEPTH: u8 = 3;
+
+    let mut all_false = true;
+    let mut cur_lo = -b;
+    let mut work = [(0.0f64, 0.0f64, 0u8); 8];
+    let mut val_stack = Vec::new();
+    for k in 0..GRID_CELLS {
+        let cur_hi = if k + 1 == GRID_CELLS {
+            b
+        } else {
+            (((2.0 * ((k + 1) as f64) / (GRID_CELLS as f64)) - 1.0) * b).clamp(cur_lo, b)
+        };
+        work[0] = (cur_lo, cur_hi, 0);
+        let mut len = 1usize;
+        while len > 0 {
+            len -= 1;
+            let (lo, hi, depth) = work[len];
+            match eval_rpn_f64(&ops, &polys, lo, hi, &mut val_stack) {
+                IntervalBool3::CertTrue => return Some(true),
+                IntervalBool3::CertFalse => {}
+                IntervalBool3::Unknown => {
+                    let mid = lo * 0.5 + hi * 0.5;
+                    if depth < MAX_DEPTH && lo < mid && mid < hi && mid.is_finite() {
+                        work[len] = (mid, hi, depth + 1);
+                        work[len + 1] = (lo, mid, depth + 1);
+                        len += 2;
+                    } else {
+                        all_false = false;
+                    }
+                }
+            }
+        }
+        cur_lo = cur_hi;
+    }
+
+    if all_false && tail_pos == Ok(false) && tail_neg == Ok(false) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn nra_decide_1_sturm(phi: &BoolNRA) -> Option<bool> {
     if !phi.is_wf() {
         return None;
+    }
+    if let Some(verdict) = nra_prefilter_f64(phi) {
+        return Some(verdict);
     }
     let polys = dedup_nonconst_norm(&phi.polys_of());
     if polys.is_empty() {
@@ -2456,5 +2809,161 @@ mod tests {
             })
             .expect("spawn hormander_4096_2mib thread");
         handle.join().expect("hormander_4096_2mib thread panicked");
+    }
+
+    fn nra_decide_1_sturm_exact_no_prefilter(phi: &BoolNRA) -> Option<bool> {
+        if !phi.is_wf() {
+            return None;
+        }
+        let polys = dedup_nonconst_norm(&phi.polys_of());
+        if polys.is_empty() {
+            return Some(phi.eval_rat_wf(&ExactRat::zero()));
+        }
+        let mut all_roots: Vec<AlgebraicRoot> = Vec::new();
+        for p in &polys {
+            all_roots.extend(try_isolate_ordered_real_roots(p)?);
+        }
+        if all_roots.is_empty() {
+            return Some(phi.eval_rat_wf(&ExactRat::zero()));
+        }
+        all_roots.sort_by(AlgebraicRoot::cmp_roots);
+        all_roots.dedup_by(|a, b| a.cmp_roots(b) == Ordering::Equal);
+        separate_sorted_roots(&mut all_roots);
+        if phi.eval_rat_wf(&all_roots[0].lower_bound_rat().sub(&ExactRat::one())) {
+            return Some(true);
+        }
+        for win in all_roots.windows(2) {
+            let mid = win[0].upper_bound_rat().midpoint(win[1].lower_bound_rat());
+            if phi.eval_rat_wf(&mid) {
+                return Some(true);
+            }
+        }
+        if phi.eval_rat_wf(&all_roots.last()?.upper_bound_rat().add(&ExactRat::one())) {
+            return Some(true);
+        }
+        for r in &all_roots {
+            if phi.eval_algebraic(r)? {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    #[test]
+    fn nra_decide_1_prefilter_parity_on_tangency_clusters_tails_and_huge_rationals() {
+        let rat = ExactRat::from_i64;
+        let big_2_1100 = ExactRat::from_big_rational(num_rational::BigRational::from_integer(
+            BigInt::from(1) << 1100usize,
+        ));
+        let tiny_2_neg1100 = ExactRat::from_big_rational(num_rational::BigRational::new(
+            BigInt::from(1),
+            BigInt::from(1) << 1100usize,
+        ));
+        let tiny_shift = ExactRat::from_big_rational(num_rational::BigRational::new(
+            BigInt::from(1),
+            BigInt::from(1) << 120usize,
+        ));
+
+        let atom = |coeffs: Vec<ExactRat>, op: CmpOp| BoolNRA::Atom {
+            poly: UniPolyRat::from_coeffs(coeffs),
+            op,
+        };
+
+        // 1. Tail CertTrue (+inf and -inf)
+        let cubic_lt = atom(vec![rat(10), rat(0), rat(0), rat(1)], CmpOp::Lt);
+        assert_eq!(nra_decide_1(&cubic_lt), Ok(true));
+        let quartic_gt = atom(vec![rat(100), rat(0), rat(-5), rat(0), rat(1)], CmpOp::Gt);
+        assert_eq!(nra_decide_1(&quartic_gt), Ok(true));
+
+        // 2. Interior box CertFalse (no real roots: x^2 + 1 == 0, x^4 + x^2 + 1 < 0, x^2 - 2x + 5 <= 0)
+        let no_root_eq = atom(vec![rat(1), rat(0), rat(1)], CmpOp::Eq);
+        let no_root_quartic = atom(vec![rat(1), rat(0), rat(1), rat(0), rat(1)], CmpOp::Lt);
+        let shifted_quad = atom(vec![rat(5), rat(-2), rat(1)], CmpOp::Le);
+        for phi in [&no_root_eq, &no_root_quartic, &shifted_quad] {
+            assert_eq!(nra_decide_1(phi), Ok(false));
+            assert_eq!(nra_prefilter_f64(phi), Some(false));
+        }
+
+        // 3. Tangency cases (z - 1)^2 = z^2 - 2z + 1
+        let tangency_eq = atom(vec![rat(1), rat(-2), rat(1)], CmpOp::Eq);
+        let tangency_le = atom(vec![rat(1), rat(-2), rat(1)], CmpOp::Le);
+        let tangency_lt = atom(vec![rat(1), rat(-2), rat(1)], CmpOp::Lt);
+        let tangency_gt = atom(vec![rat(1), rat(-2), rat(1)], CmpOp::Gt);
+        for phi in [&tangency_eq, &tangency_le, &tangency_lt, &tangency_gt] {
+            let expected = nra_decide_1_sturm_exact_no_prefilter(phi).unwrap();
+            assert_eq!(nra_decide_1(phi), Ok(expected));
+        }
+        assert_eq!(nra_decide_1(&tangency_eq), Ok(true));
+        assert_eq!(nra_decide_1(&tangency_le), Ok(true));
+        assert_eq!(nra_decide_1(&tangency_lt), Ok(false));
+
+        // 4. Clustered roots below f64 resolution: (z - 1) * (z - (1 + 2^-120)) < 0 and == 0
+        // (z - 1)(z - 1 - eps) = z^2 - (2 + eps)z + (1 + eps)
+        let c0 = rat(1).add(&tiny_shift);
+        let c1 = rat(2).add(&tiny_shift).neg();
+        let clustered_lt = atom(vec![c0.clone(), c1.clone(), rat(1)], CmpOp::Lt);
+        let clustered_eq = atom(vec![c0, c1, rat(1)], CmpOp::Eq);
+        assert_eq!(nra_decide_1(&clustered_lt), Ok(true));
+        assert_eq!(nra_decide_1(&clustered_eq), Ok(true));
+        // Double clustered non-positive: ((z - 1)(z - 1 - eps))^2 < 0 is false!
+        let p_clust = UniPolyRat::from_coeffs(vec![
+            rat(1).add(&tiny_shift),
+            rat(2).add(&tiny_shift).neg(),
+            rat(1),
+        ]);
+        let p_sq = p_clust.mul(&p_clust);
+        let clustered_sq_lt = BoolNRA::Atom {
+            poly: p_sq.clone(),
+            op: CmpOp::Lt,
+        };
+        let clustered_sq_eq = BoolNRA::Atom {
+            poly: p_sq,
+            op: CmpOp::Eq,
+        };
+        assert_eq!(nra_decide_1(&clustered_sq_lt), Ok(false));
+        assert_eq!(nra_decide_1(&clustered_sq_eq), Ok(true));
+
+        // 5. Huge 2^1100 coefficients (overflows f64 -> clean Sturm fallback) and tiny 2^-1100 coefficients
+        // z^2 + 2^1100 = 0 -> false; z^2 - 2^1100 = 0 -> true
+        let huge_pos = atom(vec![big_2_1100.clone(), rat(0), rat(1)], CmpOp::Eq);
+        let huge_neg = atom(vec![big_2_1100.neg(), rat(0), rat(1)], CmpOp::Eq);
+        assert_eq!(nra_prefilter_f64(&huge_pos), None);
+        assert_eq!(nra_prefilter_f64(&huge_neg), None);
+        assert_eq!(nra_decide_1(&huge_pos), Ok(false));
+        assert_eq!(nra_decide_1(&huge_neg), Ok(true));
+
+        // 2^-1100 * z^2 + 2^-1100 == 0 -> false; 2^-1100 * z^2 == 0 -> true
+        let tiny_pos = atom(
+            vec![tiny_2_neg1100.clone(), rat(0), tiny_2_neg1100.clone()],
+            CmpOp::Eq,
+        );
+        let tiny_zero = atom(vec![rat(0), rat(0), tiny_2_neg1100], CmpOp::Eq);
+        assert_eq!(nra_decide_1(&tiny_pos), Ok(false));
+        assert_eq!(nra_decide_1(&tiny_zero), Ok(true));
+
+        // 6. Boolean combination + deep 32,768 negation on 2 MiB stack
+        let combo = BoolNRA::Conj(
+            Box::new(BoolNRA::Disj(
+                Box::new(no_root_eq.clone()),
+                Box::new(atom(vec![rat(-4), rat(0), rat(1)], CmpOp::Lt)),
+            )),
+            Box::new(BoolNRA::Neg(Box::new(no_root_quartic))),
+        );
+        assert_eq!(
+            nra_decide_1(&combo),
+            Ok(nra_decide_1_sturm_exact_no_prefilter(&combo).unwrap())
+        );
+
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let mut deep = no_root_eq;
+                for _ in 0..32_768 {
+                    deep = BoolNRA::Neg(Box::new(deep));
+                }
+                assert_eq!(nra_decide_1(&deep), Ok(false));
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

@@ -37,6 +37,148 @@ fn extended_gcd_exact(a: &ExactInt, b: &ExactInt) -> (ExactInt, ExactInt, ExactI
     (old_r, old_s, old_t)
 }
 
+fn extended_gcd_i128_checked(a: i128, b: i128) -> Option<(i128, i128, i128)> {
+    let mut old_r = a;
+    let mut r = b;
+    let mut old_s: i128 = 1;
+    let mut s: i128 = 0;
+    let mut old_t: i128 = 0;
+    let mut t: i128 = 1;
+    while r != 0 {
+        let q = old_r.checked_div_euclid(r)?;
+        let rem = old_r.checked_rem_euclid(r)?;
+        old_r = r;
+        r = rem;
+        let next_s = old_s.checked_sub(q.checked_mul(s)?)?;
+        old_s = s;
+        s = next_s;
+        let next_t = old_t.checked_sub(q.checked_mul(t)?)?;
+        old_t = t;
+        t = next_t;
+    }
+    Some((old_r, old_s, old_t))
+}
+
+#[inline]
+fn mul_mod_u128(mut a: u128, mut b: u128, m: u128) -> u128 {
+    debug_assert!(m > 0 && m <= i128::MAX as u128);
+    a %= m;
+    b %= m;
+    if let Some(p) = a.checked_mul(b) {
+        return p % m;
+    }
+    let mut res = 0u128;
+    while b > 0 {
+        if (b & 1) != 0 {
+            res += a;
+            if res >= m {
+                res -= m;
+            }
+        }
+        b >>= 1;
+        if b > 0 {
+            a += a;
+            if a >= m {
+                a -= m;
+            }
+        }
+    }
+    res
+}
+
+fn crt_merge_mods_i128(m1: i128, r1: i128, m2: i128, r2: i128) -> Option<CrtState> {
+    debug_assert!(m1 > 0 && 0 <= r1 && r1 < m1);
+    debug_assert!(m2 > 0 && 0 <= r2 && r2 < m2);
+    if m1 == m2 {
+        return Some(if r1 == r2 {
+            CrtState::Mod {
+                modulus: ExactInt::Small(m1),
+                rem: ExactInt::Small(r1),
+            }
+        } else {
+            CrtState::Inconsistent
+        });
+    }
+    if m1 % m2 == 0 {
+        return Some(if r1.rem_euclid(m2) == r2 {
+            CrtState::Mod {
+                modulus: ExactInt::Small(m1),
+                rem: ExactInt::Small(r1),
+            }
+        } else {
+            CrtState::Inconsistent
+        });
+    }
+    if m2 % m1 == 0 {
+        return Some(if r2.rem_euclid(m1) == r1 {
+            CrtState::Mod {
+                modulus: ExactInt::Small(m2),
+                rem: ExactInt::Small(r2),
+            }
+        } else {
+            CrtState::Inconsistent
+        });
+    }
+
+    let (g, x, _) = extended_gcd_i128_checked(m1, m2)?;
+    if r1.rem_euclid(g) != r2.rem_euclid(g) {
+        return Some(CrtState::Inconsistent);
+    }
+    let m2_div_g = m2 / g;
+    let lcm = m1.checked_mul(m2_div_g)?;
+    let q = r2.checked_sub(r1)?.checked_div_euclid(g)?;
+    let x_mod = x.checked_rem_euclid(m2_div_g)?;
+    let q_mod = q.checked_rem_euclid(m2_div_g)?;
+    let u = match x_mod.checked_mul(q_mod) {
+        Some(p) => p.rem_euclid(m2_div_g),
+        None => mul_mod_u128(x_mod as u128, q_mod as u128, m2_div_g as u128) as i128,
+    };
+    let r_norm = r1.checked_add(m1.checked_mul(u)?)?;
+    debug_assert!(0 <= r_norm && r_norm < lcm);
+    Some(CrtState::Mod {
+        modulus: ExactInt::Small(lcm),
+        rem: ExactInt::Small(r_norm),
+    })
+}
+
+fn crt_merge_mods_impl(m1: &ExactInt, r1: &ExactInt, m2: &ExactInt, r2: &ExactInt) -> CrtState {
+    if let (
+        ExactInt::Small(m1_s),
+        ExactInt::Small(r1_s),
+        ExactInt::Small(m2_s),
+        ExactInt::Small(r2_s),
+    ) = (m1, r1, m2, r2)
+    {
+        if let Some(res) = crt_merge_mods_i128(*m1_s, *r1_s, *m2_s, *r2_s) {
+            return res;
+        }
+    } else if m1.eq_int(m2) {
+        return if r1.eq_int(r2) {
+            CrtState::Mod {
+                modulus: m1.clone_int(),
+                rem: r1.clone_int(),
+            }
+        } else {
+            CrtState::Inconsistent
+        };
+    }
+    let (g, x, _) = extended_gcd_exact(m1, m2);
+    let (_, rem1) = r1.div_rem_euclid_pos(&g);
+    let (_, rem2) = r2.div_rem_euclid_pos(&g);
+    if !rem1.eq_int(&rem2) {
+        return CrtState::Inconsistent;
+    }
+    let (q, _) = r2.sub(r1).div_rem_euclid_pos(&g);
+    let (m1_div_g, _) = m1.div_rem_euclid_pos(&g);
+    let lcm = m1_div_g.mul(m2);
+    let raw_r = r1.add(&m1.mul(&x.mul(&q)));
+    let (_, r_norm) = raw_r.div_rem_euclid_pos(&lcm);
+    CrtState::Mod {
+        modulus: lcm,
+        rem: r_norm,
+    }
+}
+
 verus! {
 
 /// Associative-commutative CRT congruence monoid (`CrvBlock5.CrtState`).
@@ -138,21 +280,7 @@ fn crt_merge_mods(m1: &ExactInt, r1: &ExactInt, m2: &ExactInt, r2: &ExactInt) ->
             && (k - r2.view_int()) % m2.view_int() == 0
         ),
 {
-    let (g, x, _) = extended_gcd_exact(m1, m2);
-    let (_, rem1) = r1.div_rem_euclid_pos(&g);
-    let (_, rem2) = r2.div_rem_euclid_pos(&g);
-    if !rem1.eq_int(&rem2) {
-        return CrtState::Inconsistent;
-    }
-    let (q, _) = r2.sub(r1).div_rem_euclid_pos(&g);
-    let (m1_div_g, _) = m1.div_rem_euclid_pos(&g);
-    let lcm = m1_div_g.mul(m2);
-    let raw_r = r1.add(&m1.mul(&x.mul(&q)));
-    let (_, r_norm) = raw_r.div_rem_euclid_pos(&lcm);
-    CrtState::Mod {
-        modulus: lcm,
-        rem: r_norm,
-    }
+    crt_merge_mods_impl(m1, r1, m2, r2)
 }
 
 /// Arbitrary-precision CRT merge (`CrvBlock5.crtMerge`).
@@ -1570,5 +1698,198 @@ impl CongrSwagDeque {
 
     pub fn allocated_capacity(&self) -> usize {
         self.front.capacity() + self.back.capacity()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crt_merge_mods_bigint_ref(
+        m1: &ExactInt,
+        r1: &ExactInt,
+        m2: &ExactInt,
+        r2: &ExactInt,
+    ) -> CrtState {
+        let (g, x, _) = extended_gcd_exact(m1, m2);
+        let (_, rem1) = r1.div_rem_euclid_pos(&g);
+        let (_, rem2) = r2.div_rem_euclid_pos(&g);
+        if !rem1.eq_int(&rem2) {
+            return CrtState::Inconsistent;
+        }
+        let (q, _) = r2.sub(r1).div_rem_euclid_pos(&g);
+        let (m1_div_g, _) = m1.div_rem_euclid_pos(&g);
+        let lcm = m1_div_g.mul(m2);
+        let raw_r = r1.add(&m1.mul(&x.mul(&q)));
+        let (_, r_norm) = raw_r.div_rem_euclid_pos(&lcm);
+        CrtState::Mod {
+            modulus: lcm,
+            rem: r_norm,
+        }
+    }
+
+    #[test]
+    fn crt_merge_mods_fast_paths_divisibility_and_i128_overflow_fallback() {
+        let ex_int = ExactInt::from_i128;
+
+        // 1. m1 == m2 consistent & inconsistent (including i128::MAX and BigInt)
+        assert_eq!(
+            crt_merge_mods(&ex_int(12), &ex_int(5), &ex_int(12), &ex_int(5)),
+            CrtState::Mod {
+                modulus: ex_int(12),
+                rem: ex_int(5),
+            }
+        );
+        assert_eq!(
+            crt_merge_mods(&ex_int(12), &ex_int(5), &ex_int(12), &ex_int(7)),
+            CrtState::Inconsistent
+        );
+        assert_eq!(
+            crt_merge_mods(
+                &ex_int(i128::MAX),
+                &ex_int(42),
+                &ex_int(i128::MAX),
+                &ex_int(42)
+            ),
+            CrtState::Mod {
+                modulus: ex_int(i128::MAX),
+                rem: ex_int(42),
+            }
+        );
+        assert_eq!(
+            crt_merge_mods(
+                &ex_int(i128::MAX),
+                &ex_int(42),
+                &ex_int(i128::MAX),
+                &ex_int(43)
+            ),
+            CrtState::Inconsistent
+        );
+
+        let big_m = ex_int(1i128 << 120).mul(&ex_int(1i128 << 20));
+        assert_eq!(
+            crt_merge_mods(&big_m, &ex_int(9), &big_m, &ex_int(9)),
+            CrtState::Mod {
+                modulus: big_m.clone(),
+                rem: ex_int(9),
+            }
+        );
+        assert_eq!(
+            crt_merge_mods(&big_m, &ex_int(9), &big_m, &ex_int(10)),
+            CrtState::Inconsistent
+        );
+
+        // 2. Divisibility fast paths: m1 % m2 == 0 and m2 % m1 == 0
+        assert_eq!(
+            crt_merge_mods(&ex_int(24), &ex_int(17), &ex_int(6), &ex_int(5)),
+            CrtState::Mod {
+                modulus: ex_int(24),
+                rem: ex_int(17),
+            }
+        );
+        assert_eq!(
+            crt_merge_mods(&ex_int(24), &ex_int(17), &ex_int(6), &ex_int(4)),
+            CrtState::Inconsistent
+        );
+        assert_eq!(
+            crt_merge_mods(&ex_int(6), &ex_int(5), &ex_int(24), &ex_int(17)),
+            CrtState::Mod {
+                modulus: ex_int(24),
+                rem: ex_int(17),
+            }
+        );
+        assert_eq!(
+            crt_merge_mods(&ex_int(6), &ex_int(4), &ex_int(24), &ex_int(17)),
+            CrtState::Inconsistent
+        );
+        assert_eq!(
+            crt_merge_mods(&ex_int(1i128 << 126), &ex_int(19), &ex_int(1), &ex_int(0)),
+            CrtState::Mod {
+                modulus: ex_int(1i128 << 126),
+                rem: ex_int(19),
+            }
+        );
+
+        // 3. Large i128 cases where lcm fits in i128 even though x*q*m1 would overflow i128
+        let cases_small_lcm = [
+            (
+                ex_int(3),
+                ex_int(2),
+                ex_int((1i128 << 120) + 1),
+                ex_int(1i128 << 119),
+            ),
+            (
+                ex_int((1i128 << 62) + 2),
+                ex_int(1i128 << 60),
+                ex_int((1i128 << 62) + 4),
+                ex_int((1i128 << 60) + 2),
+            ),
+            (
+                ex_int((1i128 << 62) + 2),
+                ex_int(3),
+                ex_int((1i128 << 62) + 4),
+                ex_int(4),
+            ),
+        ];
+        for (m1, r1, m2, r2) in &cases_small_lcm {
+            let got = crt_merge_mods(m1, r1, m2, r2);
+            let exp = crt_merge_mods_bigint_ref(m1, r1, m2, r2);
+            assert_eq!(got, exp);
+            if let CrtState::Mod { modulus, rem } = &got {
+                assert!(matches!(modulus, ExactInt::Small(_)));
+                assert!(matches!(rem, ExactInt::Small(_)));
+            }
+        }
+
+        // 4. i128 overflow fallback to BigInt (coprime near i128::MAX & large common divisor)
+        let overflow_cases = [
+            (
+                ex_int(i128::MAX),
+                ex_int(12345),
+                ex_int(i128::MAX - 1),
+                ex_int(67890),
+            ),
+            (
+                ex_int(1i128 << 100),
+                ex_int(100),
+                ex_int((1i128 << 100) + 2),
+                ex_int(200),
+            ),
+            (
+                ex_int(1i128 << 100),
+                ex_int(100),
+                ex_int((1i128 << 100) + 2),
+                ex_int(201),
+            ),
+            (
+                ex_int((1i128 << 126) - 1),
+                ex_int(777),
+                ex_int((1i128 << 126) - 3),
+                ex_int(888),
+            ),
+        ];
+        for (m1, r1, m2, r2) in &overflow_cases {
+            let got = crt_merge_mods(m1, r1, m2, r2);
+            let exp = crt_merge_mods_bigint_ref(m1, r1, m2, r2);
+            assert_eq!(got, exp);
+        }
+
+        // 5. Randomized parity against BigInt reference
+        let mut seed: u64 = 0xC47_B812_9876_5432;
+        let mut next_u64 = || -> u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for _ in 0..300 {
+            let m1_v = ((next_u64() % 100_000) + 1) as i128;
+            let m2_v = ((next_u64() % 100_000) + 1) as i128;
+            let r1_v = (next_u64() as i128) % m1_v;
+            let r2_v = (next_u64() as i128) % m2_v;
+            let (m1, r1, m2, r2) = (ex_int(m1_v), ex_int(r1_v), ex_int(m2_v), ex_int(r2_v));
+            assert_eq!(
+                crt_merge_mods(&m1, &r1, &m2, &r2),
+                crt_merge_mods_bigint_ref(&m1, &r1, &m2, &r2)
+            );
+        }
     }
 }

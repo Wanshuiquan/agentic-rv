@@ -21,7 +21,7 @@ use crate::nra_rqc::{
 };
 use crate::num::ExactRat;
 use crate::rqc::CmpOp;
-use crate::trace::{IndexedTrace, exact_rat_is_wf};
+use crate::trace::{IndexedTrace, Snapshot, exact_rat_is_wf};
 
 /// Quantifier-free polynomial Boolean formula (`CRV.QFPolyFormula`).
 pub enum QFPolyFormula {
@@ -6298,9 +6298,12 @@ pub fn eval_core_no_ex_r(
     }
     let tightened = f.tighten_real_scopes();
     let query = compile_nra_program(&tightened).map_err(NraEvalError::Compile)?;
-    let adom = trace.active_domain_values();
+    let mut adom = Vec::new();
+    if query_uses_ex_adom(&query) {
+        collect_window_adom(&trace.snapshots, &mut adom);
+    }
     let mut env_mut = env.to_vec();
-    eval_bool_nra_query(&query, trace, &adom, anchor, &mut env_mut)
+    eval_bool_nra_query(&query, TraceWindow::from_trace(trace), &adom, anchor, &mut env_mut)
 }
 
 /// Window-local evaluator requiring `trace.is_wf()`, `env` well-formedness,
@@ -6333,10 +6336,14 @@ pub fn eval_core_no_ex_r_window_local(
     };
     let tightened = f.tighten_real_scopes();
     let query = compile_nra_program(&tightened).map_err(NraEvalError::Compile)?;
-    let (window, local_idx) = trace.slice_trace(anchor, &dm, &dp);
-    let adom = window.active_domain_values();
+    let (lo, hi) = slice_window_bounds_from(&trace.ts, anchor, &dm, &dp, 0, 0);
+    let window = TraceWindow::slice(trace, lo, hi);
+    let mut adom = Vec::new();
+    if query_uses_ex_adom(&query) {
+        collect_window_adom(window.snapshots, &mut adom);
+    }
     let mut env_mut = env.to_vec();
-    eval_bool_nra_query(&query, &window, &adom, local_idx, &mut env_mut)
+    eval_bool_nra_query(&query, window, &adom, anchor - lo, &mut env_mut)
 }
 
 /// Evaluate a certified [`CollapsedCoreFormula`] over the full trace, verifying `trace.is_wf()`,
@@ -6383,9 +6390,104 @@ fn resolve_var_poly(env: &[Option<ExactRat>], v: VarId) -> Option<Poly> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TraceWindow<'a> {
+    ts: &'a [ExactRat],
+    snapshots: &'a [Snapshot],
+    base_idx: usize,
+}
+
+impl<'a> TraceWindow<'a> {
+    #[inline]
+    fn from_trace(trace: &'a IndexedTrace) -> Self {
+        Self {
+            ts: &trace.ts,
+            snapshots: &trace.snapshots,
+            base_idx: trace.base_idx,
+        }
+    }
+
+    #[inline]
+    fn slice(trace: &'a IndexedTrace, lo: usize, hi: usize) -> Self {
+        Self {
+            ts: &trace.ts[lo..=hi],
+            snapshots: &trace.snapshots[lo..=hi],
+            base_idx: trace.base_idx + lo,
+        }
+    }
+}
+
+#[inline]
+fn slice_window_bounds_from(
+    ts: &[ExactRat],
+    anchor: usize,
+    dm: &ExactRat,
+    dp: &ExactRat,
+    min_lo: usize,
+    min_hi: usize,
+) -> (usize, usize) {
+    let t_anchor = &ts[anchor];
+    let lo_bound = t_anchor.sub(dm);
+    let hi_bound = t_anchor.add(dp);
+    let lo_start = min_lo.min(anchor);
+    let lo = lo_start + ts[lo_start..=anchor].partition_point(|t| t.lt_rat(&lo_bound));
+    let hi_start = min_hi.max(anchor);
+    let hi_excl = hi_start + ts[hi_start..].partition_point(|t| t.le_rat(&hi_bound));
+    (lo, hi_excl - 1)
+}
+
+fn query_uses_ex_adom(q: &NraExecutableQuery) -> bool {
+    let mut stack = vec![q];
+    while let Some(node) = stack.pop() {
+        match node {
+            NraExecutableQuery::PureQF(_)
+            | NraExecutableQuery::Rel { .. }
+            | NraExecutableQuery::Tp(_) => {}
+            NraExecutableQuery::ExAdom(_) => return true,
+            NraExecutableQuery::Neg(p)
+            | NraExecutableQuery::ExR(p)
+            | NraExecutableQuery::Prev(_, p)
+            | NraExecutableQuery::Once(_, p)
+            | NraExecutableQuery::Next(_, p)
+            | NraExecutableQuery::Eventually(_, p) => stack.push(p),
+            NraExecutableQuery::Conj(p, r)
+            | NraExecutableQuery::Disj(p, r)
+            | NraExecutableQuery::Since(_, p, r)
+            | NraExecutableQuery::Until(_, p, r) => {
+                stack.push(r);
+                stack.push(p);
+            }
+        }
+    }
+    false
+}
+
+fn collect_window_adom(snapshots: &[Snapshot], out: &mut Vec<ExactRat>) {
+    out.clear();
+    let mut seen: Option<BTreeSet<ExactRat>> = None;
+    for snap in snapshots {
+        for (_, tuples) in snap.relations() {
+            for t in tuples {
+                for v in t {
+                    if let Some(set) = seen.as_mut() {
+                        if set.insert(v.clone()) {
+                            out.push(v.clone());
+                        }
+                    } else if !out.iter().any(|existing| existing.eq_rat(v)) {
+                        out.push(v.clone());
+                        if out.len() == 24 {
+                            seen = Some(out.iter().cloned().collect());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn eval_bool_nra_query(
     q: &NraExecutableQuery,
-    trace: &IndexedTrace,
+    trace: TraceWindow<'_>,
     adom: &[ExactRat],
     i: usize,
     env: &mut Vec<ExactRat>,
@@ -6444,12 +6546,12 @@ fn eval_bool_nra_query(
         },
     }
     let find_once = |iv: &Interval, anchor_i: usize, start_j: usize| -> Option<usize> {
-        let range = crate::ast_macros::past_window_range(&trace.ts, iv, anchor_i);
+        let range = crate::ast_macros::past_window_range(trace.ts, iv, anchor_i);
         let s = start_j.max(range.start);
         (s < range.end).then_some(s)
     };
     let find_eventually = |iv: &Interval, anchor_i: usize, start_j: usize| -> Option<usize> {
-        let range = crate::ast_macros::future_window_range(&trace.ts, iv, anchor_i);
+        let range = crate::ast_macros::future_window_range(trace.ts, iv, anchor_i);
         let s = start_j.max(range.start);
         (s < range.end).then_some(s)
     };
@@ -6809,7 +6911,7 @@ fn eval_bool_nra_query(
 
 fn instantiate_nra_query(
     q: &NraExecutableQuery,
-    trace: &IndexedTrace,
+    trace: TraceWindow<'_>,
     adom: &[ExactRat],
     i: usize,
     env: &mut Vec<Option<ExactRat>>,
@@ -6991,7 +7093,7 @@ fn instantiate_nra_query(
                     }
                 }
                 NraExecutableQuery::Once(iv, p) => {
-                    let range = crate::ast_macros::past_window_range(&trace.ts, iv, cur_i);
+                    let range = crate::ast_macros::past_window_range(trace.ts, iv, cur_i);
                     if range.is_empty() {
                         vals.push(QfPolyNodeVal {
                             node: QFPolyFormula::falsum(),
@@ -7006,7 +7108,7 @@ fn instantiate_nra_query(
                     }
                 }
                 NraExecutableQuery::Eventually(iv, p) => {
-                    let range = crate::ast_macros::future_window_range(&trace.ts, iv, cur_i);
+                    let range = crate::ast_macros::future_window_range(trace.ts, iv, cur_i);
                     if range.is_empty() {
                         vals.push(QfPolyNodeVal {
                             node: QFPolyFormula::falsum(),
@@ -7021,7 +7123,7 @@ fn instantiate_nra_query(
                     }
                 }
                 NraExecutableQuery::Since(iv, p, r) => {
-                    let range = crate::ast_macros::past_window_range(&trace.ts, iv, cur_i);
+                    let range = crate::ast_macros::past_window_range(trace.ts, iv, cur_i);
                     if range.is_empty() {
                         vals.push(QfPolyNodeVal {
                             node: QFPolyFormula::falsum(),
@@ -7041,7 +7143,7 @@ fn instantiate_nra_query(
                     }
                 }
                 NraExecutableQuery::Until(iv, p, r) => {
-                    let range = crate::ast_macros::future_window_range(&trace.ts, iv, cur_i);
+                    let range = crate::ast_macros::future_window_range(trace.ts, iv, cur_i);
                     if range.is_empty() {
                         vals.push(QfPolyNodeVal {
                             node: QFPolyFormula::falsum(),
@@ -7185,16 +7287,73 @@ fn eval_nra_plan_impl(
     if env.len() < plan.body.min_env_len() {
         return Err(NraEvalError::MalformedEnv);
     }
-    let (window, local_idx) = trace.slice_trace(anchor, &plan.past, &plan.future);
-    let adom = window.active_domain_values();
+    let (lo, hi) = slice_window_bounds_from(&trace.ts, anchor, &plan.past, &plan.future, 0, 0);
+    let window = TraceWindow::slice(trace, lo, hi);
+    let mut adom = Vec::new();
+    if query_uses_ex_adom(&plan.body) {
+        collect_window_adom(window.snapshots, &mut adom);
+    }
     let mut env_mut = env.to_vec();
-    eval_bool_nra_query(&plan.body, &window, &adom, local_idx, &mut env_mut)
+    eval_bool_nra_query(&plan.body, window, &adom, anchor - lo, &mut env_mut)
+}
+
+/// Evaluate a certified [`NraCTRAPlan`] at every anchor `0..trace.ts.len()` in one pass,
+/// validating `trace.is_wf()`, `env` well-formedness, `plan.is_wf()`, and `env.len()` once at entry
+/// and matching per-anchor [`try_eval_nra_plan`] without repeating full-trace validation per step.
+pub fn try_eval_nra_plan_trace(
+    plan: &NraCTRAPlan,
+    trace: &IndexedTrace,
+    env: &[ExactRat],
+) -> Result<Vec<bool>, NraEvalError> {
+    if !trace.is_wf() {
+        return Err(NraEvalError::MalformedTrace);
+    }
+    if !env.iter().all(exact_rat_is_wf) {
+        return Err(NraEvalError::MalformedEnv);
+    }
+    if !plan.is_wf() {
+        return Err(NraEvalError::InvalidPlan);
+    }
+    if env.len() < plan.body.min_env_len() {
+        return Err(NraEvalError::MalformedEnv);
+    }
+    let uses_adom = query_uses_ex_adom(&plan.body);
+    let mut adom: Vec<ExactRat> = Vec::new();
+    let mut prev_bounds: Option<(usize, usize)> = None;
+    let mut prev_lo = 0usize;
+    let mut prev_hi = 0usize;
+    let mut env_mut = env.to_vec();
+    let mut out = Vec::with_capacity(trace.ts.len());
+    for anchor in 0..trace.ts.len() {
+        let (lo, hi) = slice_window_bounds_from(
+            &trace.ts,
+            anchor,
+            &plan.past,
+            &plan.future,
+            prev_lo,
+            prev_hi,
+        );
+        prev_lo = lo;
+        prev_hi = hi;
+        if uses_adom && prev_bounds != Some((lo, hi)) {
+            collect_window_adom(&trace.snapshots[lo..=hi], &mut adom);
+            prev_bounds = Some((lo, hi));
+        }
+        let window = TraceWindow::slice(trace, lo, hi);
+        out.push(eval_bool_nra_query(
+            &plan.body,
+            window,
+            &adom,
+            anchor - lo,
+            &mut env_mut,
+        )?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trace::Snapshot;
 
     #[test]
     fn internal_forged_empty_ts_trace_rejected_without_panic() {
@@ -7383,5 +7542,132 @@ mod tests {
             })
             .expect("spawn roots_below_2048 thread");
         handle.join().expect("roots_below_2048 thread panicked");
+    }
+
+    #[test]
+    fn internal_try_eval_nra_plan_trace_parity_and_error_precedence() {
+        // 1. Exact error precedence matching try_eval_nra_plan
+        let valid_tr =
+            IndexedTrace::try_new(vec![ExactRat::zero()], vec![Snapshot::new()], 0).unwrap();
+        let malformed_empty = IndexedTrace {
+            ts: Vec::new(),
+            snapshots: vec![Snapshot::new()],
+            base_idx: 0,
+        };
+        let malformed_nonmono = IndexedTrace {
+            ts: vec![ExactRat::one(), ExactRat::zero()],
+            snapshots: vec![Snapshot::new(), Snapshot::new()],
+            base_idx: 0,
+        };
+        let valid_plan = compile_nra(&CoreFormula::Tp(0)).unwrap();
+        let bad_rat = ExactRat::Small { num: 1, den: 0 };
+        let tampered_plan = NraCTRAPlan {
+            body: NraExecutableQuery::PureQF(QFPolyFormula::Atom(ArithAtom::new(
+                CmpOp::Eq,
+                Poly::var(0).add(Poly::constant(bad_rat.clone())),
+                Poly::constant(ExactRat::zero()),
+            ))),
+            past: ExactRat::zero(),
+            future: ExactRat::zero(),
+        };
+
+        // Trace > Env(wf) > Plan > Env(len)
+        assert_eq!(
+            try_eval_nra_plan_trace(&tampered_plan, &malformed_empty, &[bad_rat.clone()]),
+            Err(NraEvalError::MalformedTrace)
+        );
+        assert_eq!(
+            try_eval_nra_plan_trace(&valid_plan, &malformed_nonmono, &[]),
+            Err(NraEvalError::MalformedTrace)
+        );
+        assert_eq!(
+            try_eval_nra_plan_trace(&tampered_plan, &valid_tr, &[bad_rat]),
+            Err(NraEvalError::MalformedEnv)
+        );
+        assert_eq!(
+            try_eval_nra_plan_trace(&tampered_plan, &valid_tr, &[]),
+            Err(NraEvalError::InvalidPlan)
+        );
+        assert_eq!(
+            try_eval_nra_plan_trace(&valid_plan, &valid_tr, &[]),
+            Err(NraEvalError::MalformedEnv)
+        );
+
+        // 2. Multi-anchor parity across ExAdom, ExR, Once/Since/Until, Prev/Next, Tp with non-zero base_idx
+        let mut snaps = Vec::new();
+        let mut ts = Vec::new();
+        for i in 0..20usize {
+            let mut s = Snapshot::new();
+            let mut p_rows = vec![vec![ExactRat::from_i64((i % 5) as i64)]];
+            if i % 3 == 0 {
+                p_rows.push(vec![ExactRat::from_i64(7)]);
+            }
+            s.insert("P", p_rows);
+            if i % 2 == 0 {
+                s.insert("Q", vec![vec![ExactRat::from_i64((i / 2) as i64)]]);
+            }
+            snaps.push(s);
+            ts.push(ExactRat::from_i64((i / 2) as i64)); // includes timestamp ties
+        }
+        let tr = IndexedTrace::try_new(ts, snaps, 100).unwrap();
+
+        let formulas = [
+            // Guarded ExAdom + ExR quadratic witness + Tp
+            CoreFormula::ExAdom(Box::new(CoreFormula::Conj(
+                Box::new(CoreFormula::Rel {
+                    rel: "P".to_string(),
+                    args: vec![0],
+                }),
+                Box::new(CoreFormula::ExR(Box::new(CoreFormula::Atom(ArithAtom::new(
+                    CmpOp::Eq,
+                    Poly::Mul(Box::new(Poly::Var(0)), Box::new(Poly::Var(0))),
+                    Poly::Var(1),
+                ))))),
+            ))),
+            // Since + ExAdom + Tp(1) with outer free var 0
+            CoreFormula::Since(
+                Interval::closed(ExactRat::zero(), ExactRat::from_i64(3)),
+                Box::new(CoreFormula::ExAdom(Box::new(CoreFormula::Rel {
+                    rel: "P".to_string(),
+                    args: vec![0],
+                }))),
+                Box::new(CoreFormula::Rel {
+                    rel: "Q".to_string(),
+                    args: vec![0],
+                }),
+            ),
+            // Until + Next + Prev + Tp(0)
+            CoreFormula::Until(
+                Interval::closed(ExactRat::zero(), ExactRat::from_i64(2)),
+                Box::new(CoreFormula::Next(
+                    Interval::closed(ExactRat::zero(), ExactRat::from_i64(1)),
+                    Box::new(CoreFormula::Rel {
+                        rel: "P".to_string(),
+                        args: vec![0],
+                    }),
+                )),
+                Box::new(CoreFormula::ExR(Box::new(CoreFormula::Conj(
+                    Box::new(CoreFormula::Tp(0)),
+                    Box::new(CoreFormula::Atom(ArithAtom::new(
+                        CmpOp::Gt,
+                        Poly::Var(0),
+                        Poly::Const(ExactRat::from_i64(105)),
+                    ))),
+                )))),
+            ),
+        ];
+        let env = [ExactRat::from_i64(2)];
+        for f in &formulas {
+            let plan = compile_nra(f).unwrap();
+            let batch = try_eval_nra_plan_trace(&plan, &tr, &env).unwrap();
+            assert_eq!(batch.len(), tr.ts.len());
+            for anchor in 0..tr.ts.len() {
+                assert_eq!(
+                    Ok(batch[anchor]),
+                    try_eval_nra_plan(&plan, &tr, anchor, &env),
+                    "anchor {anchor} mismatch"
+                );
+            }
+        }
     }
 }

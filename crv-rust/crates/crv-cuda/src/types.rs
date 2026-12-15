@@ -597,6 +597,28 @@ impl CsrTraceBatch {
         Ok(batch)
     }
 
+    pub(crate) fn from_validated_parts(
+        ts_lo: Vec<u64>,
+        ts_hi: Vec<i64>,
+        flags: Vec<u8>,
+        seg_offsets: Vec<u32>,
+        seg_ids: Vec<u32>,
+        orig_indices: Vec<u32>,
+        orig_len: usize,
+    ) -> Self {
+        let batch = Self {
+            ts_lo,
+            ts_hi,
+            flags,
+            seg_offsets,
+            seg_ids,
+            orig_indices,
+            orig_len,
+        };
+        debug_assert!(batch.validate().is_ok());
+        batch
+    }
+
     #[inline]
     pub fn ts_lo(&self) -> &[u64] {
         &self.ts_lo

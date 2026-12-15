@@ -268,6 +268,117 @@ crv_cuda_status_t crv_cuda_filter_nra_csr_timed(
     uint8_t* h_out_verdicts,
     crv_cuda_phase_timings_t* out_timings);
 
+/* B4: Persistent high-water-mark workspace and pinned staging C ABI. */
+typedef struct crv_cuda_workspace crv_cuda_workspace_t;
+
+crv_cuda_status_t crv_cuda_workspace_create(crv_cuda_workspace_t** out_ws);
+
+void crv_cuda_workspace_destroy(crv_cuda_workspace_t* ws);
+
+crv_cuda_status_t crv_cuda_workspace_shrink_to_fit(
+    crv_cuda_workspace_t* ws,
+    size_t soft_cap_bytes);
+
+crv_cuda_status_t crv_cuda_eval_temporal_csr_ws(
+    crv_cuda_workspace_t* ws,
+    uint64_t n,
+    uint64_t num_segments,
+    const uint64_t* h_ts_lo,
+    const int64_t* h_ts_hi,
+    const uint8_t* h_flags,
+    const uint32_t* h_seg_offsets,
+    const uint32_t* h_seg_ids,
+    const uint32_t* h_orig_indices,
+    crv_interval_gpu interval,
+    int is_until,
+    int use_merge_path,
+    uint8_t* h_out_verdicts,
+    int prevalidated,
+    crv_cuda_phase_timings_t* out_timings);
+
+crv_cuda_status_t crv_cuda_eval_helly_csr_ws(
+    crv_cuda_workspace_t* ws,
+    uint64_t num_events,
+    uint64_t num_segments,
+    uint64_t num_excl,
+    uint64_t num_queries,
+    const uint32_t* h_seg_offsets,
+    const crv_helly_monoid_gpu* h_event_monoids,
+    const crv_excluded_entry_gpu* h_excluded_sorted,
+    const crv_helly_query_gpu* h_queries,
+    uint8_t* h_out_sat,
+    uint8_t* h_out_scanned,
+    int prevalidated,
+    crv_cuda_phase_timings_t* out_timings);
+
+crv_cuda_status_t crv_cuda_filter_nra_csr_ws(
+    crv_cuda_workspace_t* ws,
+    const crv_nra_filter_batch_t* batch,
+    uint8_t* h_out_verdicts,
+    int prevalidated,
+    crv_cuda_phase_timings_t* out_timings);
+
+/* Host-callable C++17 index mapping and workspace high-water-mark planning helpers. */
+int crv_helly_event_locate(
+    uint64_t event_idx,
+    uint64_t num_segments,
+    const uint32_t* seg_offsets,
+    uint32_t* out_seg_id,
+    uint32_t* out_local_idx,
+    uint32_t* out_seg_len);
+
+uint64_t crv_helly_build_level_offsets(
+    uint64_t num_long_segs,
+    const uint32_t* long_segs,
+    const uint32_t* seg_offsets,
+    uint32_t level_start,
+    uint64_t* out_level_off);
+
+int crv_helly_level_locate(
+    uint64_t tid,
+    uint64_t num_long_segs,
+    const uint64_t* level_off,
+    const uint32_t* long_segs,
+    uint32_t level_start,
+    uint32_t* out_seg_id,
+    uint32_t* out_node_idx);
+
+uint64_t crv_mp_build_tile_offsets(
+    uint64_t num_segments,
+    const uint32_t* seg_offsets,
+    uint64_t tile_size,
+    uint64_t* out_tile_seg_off);
+
+int crv_mp_tile_locate(
+    uint64_t tile_id,
+    uint64_t num_segments,
+    const uint64_t* tile_seg_off,
+    uint32_t* out_seg_id,
+    uint64_t* out_local_tile);
+
+int crv_mp_eval_tile_host(
+    uint32_t s_start,
+    uint32_t m,
+    uint64_t tile_id,
+    uint64_t tile_size,
+    const uint64_t* ts_lo,
+    const int64_t* ts_hi,
+    crv_interval_gpu iv,
+    int kind,
+    int is_until,
+    uint32_t* out_bounds);
+
+int crv_ws_next_capacity(
+    size_t cur_cap,
+    size_t needed_bytes,
+    size_t* out_cap);
+
+size_t crv_ws_select_shrink_victim(
+    size_t num_slots,
+    const size_t* slot_caps,
+    size_t soft_cap_bytes,
+    size_t* out_total_bytes);
+
 #ifdef __cplusplus
 }
 #endif

@@ -12,6 +12,7 @@ crv-core = { path = "../crv-core" }
 crv-parallel = { path = "../crv-parallel" }
 num-bigint.workspace = true
 num-traits.workspace = true
+rayon.workspace = true
 
 [dev-dependencies]
 num-rational.workspace = true

@@ -63,7 +63,7 @@ pub use nra_compiler::{
     eval_core_no_ex_r, eval_core_no_ex_r_window_local, eval_nra_plan, has_no_bound_real_tp,
     is_no_ex_r, nra_query_is_wf, poly_all_consts_wf, poly_and_all, poly_or_all, rqc_collapse_core,
     rqc_collapse_core_with, separate_db_with, trace_times_in_data_domain, try_canonical_sign_key,
-    try_elim_pure_nra, try_eval_nra_plan,
+    try_elim_pure_nra, try_eval_nra_plan, try_eval_nra_plan_trace,
 };
 pub use nra_interval_filter::{
     DEFAULT_NRA_FILTER_GRID_CELLS, IntervalBool3, NraFilterVerdict, and3,

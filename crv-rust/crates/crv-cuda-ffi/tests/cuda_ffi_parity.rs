@@ -11,7 +11,8 @@ use crv_cuda::{
     marshal_helly_batch, marshal_partitioned_trace, marshal_single_trace,
 };
 use crv_cuda_ffi::{
-    CudaHardwareBackend, cuda_device_name, cuda_hardware_available, is_nvcc_linked,
+    CudaHardwareBackend, clear_cuda_workspace_pool, cuda_device_name, cuda_hardware_available,
+    is_nvcc_linked,
 };
 use crv_parallel::{
     PartitionTuple, PartitionedTrace, ScanMode, parallel_partitioned_temporal,
@@ -837,4 +838,187 @@ fn cuda_ffi_nra_filter_hardware_and_fallback_parity() {
         stats.unknown_fallback_count,
         pt.kernel_ms
     );
+}
+
+#[test]
+fn b1_b3_b4_large_k_helly_short_long_empty_and_concurrent_pool() {
+    let hw_ok = cuda_hardware_available();
+    let hw_bsearch = CudaHardwareBackend::new(GpuBoundsMode::BinarySearch);
+    let hw_merge = CudaHardwareBackend::new(GpuBoundsMode::MergePath);
+    let sim_merge = CpuSimBackend::new(256, GpuBoundsMode::MergePath);
+
+    // 1. B1: Helly edge cases: num_events == 0 && num_queries > 0, plus mixed short (<=256),
+    //    long (>256), singleton (1), empty (0), and K > 65535 segments.
+    let zero_ev_batch = MarshaledHellyBatch::try_new(
+        vec![0, 0, 0],
+        vec![],
+        vec![],
+        vec![
+            HellyWindowQueryGpu::new(0, 0, 0, true),
+            HellyWindowQueryGpu::new(1, 0, 0, false),
+        ],
+    )
+    .unwrap();
+    if hw_ok {
+        let (out, pt) = hw_bsearch.launch_helly_queries_timed(&zero_ev_batch).unwrap();
+        assert_eq!(out, vec![(true, false), (false, false)]);
+        assert!(pt.is_some());
+    } else {
+        assert_eq!(
+            hw_bsearch.launch_helly_queries_timed(&zero_ev_batch),
+            Err(CudaFallbackReason::HardwareUnavailable)
+        );
+    }
+
+    let k_large = 66_000usize;
+    let mut seg_offsets = Vec::with_capacity(k_large + 1);
+    seg_offsets.push(0usize);
+    let mut events = Vec::new();
+    let mut queries = Vec::new();
+    let mut rng = Lcg(0x9e37_79b9_7f4a_7c15);
+    for s in 0..k_large {
+        let len = match s {
+            0 => 0,
+            1 => 1,
+            2 => 256,
+            3 => 257,
+            100 => 513,
+            65_600 => 600,
+            65_999 => 32,
+            _ => 0,
+        };
+        let s0 = events.len();
+        for i in 0..len {
+            let v = ExactRat::from_i64(rng.gen_range(-3, 3));
+            events.push(HellyEventInput {
+                guard_ok: i % 47 != 0,
+                lowers: if i % 2 == 0 {
+                    vec![LowerBound::Finite {
+                        val: v.clone_rat(),
+                        strict: false,
+                    }]
+                } else {
+                    vec![]
+                },
+                uppers: if i % 3 == 0 {
+                    vec![UpperBound::Finite {
+                        val: v.add(&ExactRat::from_i64(2)),
+                        strict: i % 9 == 0,
+                    }]
+                } else {
+                    vec![]
+                },
+                excluded: if i % 11 == 0 { vec![v] } else { vec![] },
+            });
+        }
+        let s1 = events.len();
+        seg_offsets.push(s1);
+        if len > 0 || s == 0 {
+            let lo = if len > 4 { s0 + 1 } else { s0 };
+            let stop = if len > 8 { s1 - 1 } else { s1 };
+            queries.push(HellyWindowQuery {
+                seg_id: s,
+                lo_idx: lo,
+                stop_idx: stop,
+                query_guard_ok: s != 65_999,
+            });
+        }
+    }
+    let exact_helly = eval_helly_queries_exact(&seg_offsets, &events, &queries).unwrap();
+    let disp_helly = AdaptiveDispatcher::new(hw_bsearch, 1);
+    let (got_helly, st_helly) = disp_helly
+        .eval_helly_windows(&seg_offsets, &events, &queries)
+        .unwrap();
+    assert_eq!(got_helly, exact_helly);
+    if hw_ok {
+        assert_eq!(st_helly.target, ExecutionTarget::CudaHardware);
+    } else {
+        assert_eq!(
+            st_helly.target,
+            ExecutionTarget::CpuFallback(CudaFallbackReason::HardwareUnavailable)
+        );
+    }
+
+    // 2. B3: Fused MergePath across K > 65535 segments (Since & Until).
+    let mut ts_lo = Vec::new();
+    let mut ts_hi = Vec::new();
+    let mut flags = Vec::new();
+    let mut mp_seg_off = Vec::with_capacity(k_large + 1);
+    let mut mp_seg_ids = Vec::new();
+    let mut mp_orig = Vec::new();
+    mp_seg_off.push(0u32);
+    let mut orig_acc = 0u32;
+    for s in 0..k_large {
+        let len = match s {
+            1 => 1,
+            2 => 257,
+            65_700 => 300,
+            65_998 => 129,
+            _ => 0,
+        };
+        for i in 0..len {
+            let g = I128Gpu::from_i128((i / 2) as i128 * 10);
+            ts_lo.push(g.lo);
+            ts_hi.push(g.hi);
+            flags.push(if i % 3 == 0 {
+                FLAG_THETA | FLAG_ETA
+            } else {
+                FLAG_THETA
+            });
+            mp_seg_ids.push(s as u32);
+            mp_orig.push(orig_acc);
+            orig_acc += 1;
+        }
+        mp_seg_off.push(orig_acc);
+    }
+    let mp_batch = CsrTraceBatch::try_new(
+        ts_lo,
+        ts_hi,
+        flags,
+        mp_seg_off,
+        mp_seg_ids,
+        mp_orig,
+        orig_acc as usize,
+    )
+    .unwrap();
+    let iv_mp = IntervalGpu::try_new(U128Gpu::ZERO, Some(U128Gpu::from_u128(30)), false, false).unwrap();
+    if hw_ok {
+        assert_eq!(
+            hw_merge.launch_segmented_since(&mp_batch, iv_mp).unwrap(),
+            sim_merge.launch_segmented_since(&mp_batch, iv_mp).unwrap()
+        );
+        assert_eq!(
+            hw_merge.launch_segmented_until(&mp_batch, iv_mp).unwrap(),
+            sim_merge.launch_segmented_until(&mp_batch, iv_mp).unwrap()
+        );
+    } else {
+        assert_eq!(
+            hw_merge.launch_segmented_since(&mp_batch, iv_mp),
+            Err(CudaFallbackReason::HardwareUnavailable)
+        );
+        assert_eq!(
+            hw_merge.launch_segmented_until(&mp_batch, iv_mp),
+            Err(CudaFallbackReason::HardwareUnavailable)
+        );
+    }
+
+    // 3. B4: Concurrent multi-threaded dispatch + workspace pool clear.
+    let iv_cpu = Interval::closed(ExactRat::zero(), ExactRat::from_i64(2));
+    let ts_small = vec![ExactRat::zero(), ExactRat::from_i64(1), ExactRat::from_i64(2)];
+    let th_small = vec![true, true, true];
+    let et_small = vec![true, false, true];
+    let cpu_expected =
+        parallel_since_with_mode(&ts_small, &th_small, &et_small, &iv_cpu, ScanMode::MergeRank);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let disp = AdaptiveDispatcher::new(hw_bsearch, 1);
+                let (out, _) = disp
+                    .eval_single_temporal(&ts_small, &th_small, &et_small, &iv_cpu, false)
+                    .unwrap();
+                assert_eq!(out, cpu_expected);
+            });
+        }
+    });
+    clear_cuda_workspace_pool();
 }

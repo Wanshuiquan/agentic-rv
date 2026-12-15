@@ -396,6 +396,7 @@ dependencies = [
  "num-bigint",
  "num-rational",
  "num-traits",
+ "rayon",
 ]
 
 [[package]]

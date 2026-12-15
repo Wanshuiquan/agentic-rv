@@ -8,14 +8,15 @@ use std::{cmp::Ordering, thread};
 
 pub use crv_core::nra_interval_filter::NraFilterVerdict;
 use crv_core::nra_interval_filter::{
-    IntervalBool3, and3, not3, or3, resolve_nra_batch_with_fallback, tail_sign_at_inf,
+    IntervalBool3, and3, not3, or3, resolve_nra_batch_with_fallback,
 };
-use crv_core::nra_rqc::BoolNRA;
+use crv_core::nra_rqc::{BoolNRA, Sign3, UniPolyRat, cmp_holds_sign};
 use crv_core::num::ExactRat;
 use crv_core::rqc::CmpOp;
 use crv_core::trace::exact_rat_is_wf;
 use num_bigint::{BigInt, Sign};
 use num_traits::ToPrimitive;
+use rayon::prelude::*;
 
 use crate::backend::{CpuSimBackend, CudaPhaseTimings, ExecutionTarget};
 use crate::marshal::MarshalError;
@@ -86,6 +87,37 @@ impl MarshaledNraFilterBatch {
         };
         batch.validate()?;
         Ok(batch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_validated_parts(
+        formula_node_offsets: Vec<u32>,
+        node_kinds: Vec<u8>,
+        node_op_or_val: Vec<u8>,
+        node_lhs_or_poly: Vec<u32>,
+        node_rhs: Vec<u32>,
+        poly_coeff_offsets: Vec<u32>,
+        poly_coeff_lo: Vec<f64>,
+        poly_coeff_hi: Vec<f64>,
+        cauchy_bounds: Vec<f64>,
+        tail_true_flags: Vec<u8>,
+        grid_cells: u32,
+    ) -> Self {
+        let batch = Self {
+            formula_node_offsets,
+            node_kinds,
+            node_op_or_val,
+            node_lhs_or_poly,
+            node_rhs,
+            poly_coeff_offsets,
+            poly_coeff_lo,
+            poly_coeff_hi,
+            cauchy_bounds,
+            tail_true_flags,
+            grid_cells,
+        };
+        debug_assert!(batch.validate().is_ok());
+        batch
     }
 
     pub fn validate(&self) -> Result<(), CudaInputError> {
@@ -234,6 +266,353 @@ pub struct NraFilterStats {
     pub phase_timings: Option<CudaPhaseTimings>,
 }
 
+const MIN_NRA_PARALLEL: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct RootEntry {
+    idx: u32,
+    pos_tail: bool,
+    neg_tail: bool,
+}
+
+#[inline]
+fn atom_tail_signs(poly: &UniPolyRat, op: CmpOp) -> (bool, bool) {
+    let (pos_sign, neg_sign) = poly
+        .coeffs
+        .iter()
+        .enumerate()
+        .rfind(|(_, c)| !c.is_zero())
+        .map_or((Sign3::Zero, Sign3::Zero), |(degree, leading)| {
+            let s = Sign3::from_rat(leading);
+            let neg_s = if degree % 2 == 1 { s.neg_sign() } else { s };
+            (s, neg_s)
+        });
+    (cmp_holds_sign(op, pos_sign), cmp_holds_sign(op, neg_sign))
+}
+
+fn reset_nra_batch_empty(batch: &mut MarshaledNraFilterBatch, grid_cells: u32) {
+    batch.formula_node_offsets.clear();
+    batch.formula_node_offsets.push(0);
+    batch.node_kinds.clear();
+    batch.node_op_or_val.clear();
+    batch.node_lhs_or_poly.clear();
+    batch.node_rhs.clear();
+    batch.poly_coeff_offsets.clear();
+    batch.poly_coeff_offsets.push(0);
+    batch.poly_coeff_lo.clear();
+    batch.poly_coeff_hi.clear();
+    batch.cauchy_bounds.clear();
+    batch.tail_true_flags.clear();
+    batch.grid_cells = grid_cells;
+}
+
+fn lower_single_formula_into<'a>(
+    phi: &'a BoolNRA,
+    batch: &mut MarshaledNraFilterBatch,
+    work: &mut Vec<LowerStep<'a>>,
+    roots: &mut Vec<RootEntry>,
+) -> Result<(), MarshalError> {
+    let start = batch.node_count();
+    let mut bound = ExactRat::one();
+    work.clear();
+    roots.clear();
+    work.push(LowerStep::Visit(phi));
+
+    while let Some(step) = work.pop() {
+        let (kind, op, lhs, rhs, pos_tail, neg_tail) = match step {
+            LowerStep::Visit(BoolNRA::Guard(value)) => {
+                let kind = if *value {
+                    NRA_NODE_GUARD_TRUE
+                } else {
+                    NRA_NODE_GUARD_FALSE
+                };
+                (kind, 0, 0, 0, *value, *value)
+            }
+            LowerStep::Visit(BoolNRA::Atom { poly, op }) => {
+                let poly_index = checked_index(batch.poly_count())?;
+                checked_index(batch.poly_count() + 1)?;
+                let next_coeffs = batch
+                    .poly_coeff_lo
+                    .len()
+                    .checked_add(poly.coeffs.len())
+                    .ok_or(CudaFallbackReason::IndexExceedsU32)?;
+                checked_index(next_coeffs)?;
+                for coeff in &poly.coeffs {
+                    let (lo, hi) = rational_outward(coeff)?;
+                    batch.poly_coeff_lo.push(lo);
+                    batch.poly_coeff_hi.push(hi);
+                }
+                batch
+                    .poly_coeff_offsets
+                    .push(checked_index(batch.poly_coeff_lo.len())?);
+                let candidate = poly.cauchy_bound();
+                if bound.lt_rat(&candidate) {
+                    bound = candidate;
+                }
+                let (pos_tail, neg_tail) = atom_tail_signs(poly, *op);
+                (
+                    NRA_NODE_ATOM,
+                    cmp_opcode(*op),
+                    poly_index,
+                    0,
+                    pos_tail,
+                    neg_tail,
+                )
+            }
+            LowerStep::Visit(BoolNRA::Neg(child)) => {
+                work.push(LowerStep::Neg);
+                work.push(LowerStep::Visit(child));
+                continue;
+            }
+            LowerStep::Visit(
+                node @ (BoolNRA::Conj(left, right) | BoolNRA::Disj(left, right)),
+            ) => {
+                let kind = if matches!(node, BoolNRA::Conj(..)) {
+                    NRA_NODE_CONJ
+                } else {
+                    NRA_NODE_DISJ
+                };
+                work.push(LowerStep::Binary(kind));
+                work.push(LowerStep::Visit(right));
+                work.push(LowerStep::Visit(left));
+                continue;
+            }
+            LowerStep::Neg => {
+                let child = roots.pop().expect("unary operand");
+                (
+                    NRA_NODE_NEG,
+                    0,
+                    child.idx,
+                    0,
+                    !child.pos_tail,
+                    !child.neg_tail,
+                )
+            }
+            LowerStep::Binary(kind) => {
+                let rhs = roots.pop().expect("right operand");
+                let lhs = roots.pop().expect("left operand");
+                let (pos_tail, neg_tail) = if kind == NRA_NODE_CONJ {
+                    (lhs.pos_tail && rhs.pos_tail, lhs.neg_tail && rhs.neg_tail)
+                } else {
+                    (lhs.pos_tail || rhs.pos_tail, lhs.neg_tail || rhs.neg_tail)
+                };
+                (kind, 0, lhs.idx, rhs.idx, pos_tail, neg_tail)
+            }
+        };
+        checked_index(batch.node_count() + 1)?;
+        let local_idx = checked_index(batch.node_count() - start)?;
+        roots.push(RootEntry {
+            idx: local_idx,
+            pos_tail,
+            neg_tail,
+        });
+        batch.node_kinds.push(kind);
+        batch.node_op_or_val.push(op);
+        batch.node_lhs_or_poly.push(lhs);
+        batch.node_rhs.push(rhs);
+    }
+
+    let root = roots.pop().expect("formula root");
+    debug_assert!(roots.is_empty());
+    batch
+        .formula_node_offsets
+        .push(checked_index(batch.node_count())?);
+    batch.cauchy_bounds.push(rational_upper(&bound)?);
+    let flags = (if root.pos_tail { NRA_TAIL_POS_TRUE } else { 0 })
+        | (if root.neg_tail { NRA_TAIL_NEG_TRUE } else { 0 });
+    batch.tail_true_flags.push(flags);
+    Ok(())
+}
+
+fn lower_formulas_slice_into(
+    formulas: &[BoolNRA],
+    grid_cells: u32,
+    batch: &mut MarshaledNraFilterBatch,
+) -> Result<(), MarshalError> {
+    reset_nra_batch_empty(batch, grid_cells);
+    if checked_index(formulas.len()).is_err() {
+        if !formulas.iter().all(BoolNRA::is_wf) {
+            return Err(malformed_rational().into());
+        }
+        return Err(CudaFallbackReason::IndexExceedsU32.into());
+    }
+    if formulas.is_empty() {
+        return Ok(());
+    }
+
+    batch.formula_node_offsets.reserve(formulas.len());
+    batch
+        .node_kinds
+        .reserve(formulas.len().saturating_mul(4));
+    batch
+        .node_op_or_val
+        .reserve(formulas.len().saturating_mul(4));
+    batch
+        .node_lhs_or_poly
+        .reserve(formulas.len().saturating_mul(4));
+    batch.node_rhs.reserve(formulas.len().saturating_mul(4));
+    batch
+        .poly_coeff_offsets
+        .reserve(formulas.len().saturating_mul(2));
+    batch
+        .poly_coeff_lo
+        .reserve(formulas.len().saturating_mul(8));
+    batch
+        .poly_coeff_hi
+        .reserve(formulas.len().saturating_mul(8));
+    batch.cauchy_bounds.reserve(formulas.len());
+    batch.tail_true_flags.reserve(formulas.len());
+
+    let mut work: Vec<LowerStep<'_>> = Vec::new();
+    let mut roots: Vec<RootEntry> = Vec::new();
+
+    for (idx, phi) in formulas.iter().enumerate() {
+        if let Err(err) = lower_single_formula_into(phi, batch, &mut work, &mut roots) {
+            reset_nra_batch_empty(batch, grid_cells);
+            return match err {
+                MarshalError::Input(e) => Err(MarshalError::Input(e)),
+                MarshalError::Fallback(reason) => {
+                    if !formulas[idx..].iter().all(BoolNRA::is_wf) {
+                        Err(MarshalError::Input(malformed_rational()))
+                    } else {
+                        Err(MarshalError::Fallback(reason))
+                    }
+                }
+            };
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate and marshal a batch of 1D [`BoolNRA`] formulas into an existing
+/// [`MarshaledNraFilterBatch`], reusing its buffer allocations across calls.
+pub fn marshal_nra_filter_batch_into(
+    formulas: &[BoolNRA],
+    grid_cells: u32,
+    batch: &mut MarshaledNraFilterBatch,
+) -> Result<(), MarshalError> {
+    validate_grid_cells(grid_cells)?;
+    if formulas.len() < MIN_NRA_PARALLEL {
+        lower_formulas_slice_into(formulas, grid_cells, batch)?;
+        debug_assert!(batch.validate().is_ok());
+        return Ok(());
+    }
+
+    reset_nra_batch_empty(batch, grid_cells);
+    if checked_index(formulas.len()).is_err() {
+        if !formulas.par_iter().all(BoolNRA::is_wf) {
+            return Err(malformed_rational().into());
+        }
+        return Err(CudaFallbackReason::IndexExceedsU32.into());
+    }
+
+    let target_chunks = (rayon::current_num_threads() * 2).max(4);
+    let chunk_size = formulas.len().div_ceil(target_chunks).max(64);
+    let chunk_results: Vec<Result<MarshaledNraFilterBatch, MarshalError>> = formulas
+        .par_chunks(chunk_size)
+        .map(|chunk| {
+            let mut local = MarshaledNraFilterBatch {
+                formula_node_offsets: Vec::new(),
+                node_kinds: Vec::new(),
+                node_op_or_val: Vec::new(),
+                node_lhs_or_poly: Vec::new(),
+                node_rhs: Vec::new(),
+                poly_coeff_offsets: Vec::new(),
+                poly_coeff_lo: Vec::new(),
+                poly_coeff_hi: Vec::new(),
+                cauchy_bounds: Vec::new(),
+                tail_true_flags: Vec::new(),
+                grid_cells,
+            };
+            lower_formulas_slice_into(chunk, grid_cells, &mut local)?;
+            Ok(local)
+        })
+        .collect();
+
+    // `[M-1]`: Input(MalformedRational) ALWAYS wins over any Fallback across chunks.
+    for res in &chunk_results {
+        if let Err(MarshalError::Input(e)) = res {
+            return Err(MarshalError::Input(e.clone()));
+        }
+    }
+    for res in &chunk_results {
+        if let Err(MarshalError::Fallback(reason)) = res {
+            return Err(MarshalError::Fallback(*reason));
+        }
+    }
+
+    let chunks: Vec<MarshaledNraFilterBatch> = chunk_results
+        .into_iter()
+        .map(|r| r.expect("checked above"))
+        .collect();
+    let total_nodes: usize = chunks.iter().map(|c| c.node_kinds.len()).sum();
+    let total_polys: usize = chunks.iter().map(MarshaledNraFilterBatch::poly_count).sum();
+    let total_coeffs: usize = chunks.iter().map(|c| c.poly_coeff_lo.len()).sum();
+    if u32::try_from(total_nodes).is_err()
+        || u32::try_from(total_polys).is_err()
+        || u32::try_from(total_coeffs).is_err()
+    {
+        return Err(CudaFallbackReason::IndexExceedsU32.into());
+    }
+
+    batch.formula_node_offsets.reserve(formulas.len());
+    batch.node_kinds.reserve(total_nodes);
+    batch.node_op_or_val.reserve(total_nodes);
+    batch.node_lhs_or_poly.reserve(total_nodes);
+    batch.node_rhs.reserve(total_nodes);
+    batch.poly_coeff_offsets.reserve(total_polys);
+    batch.poly_coeff_lo.reserve(total_coeffs);
+    batch.poly_coeff_hi.reserve(total_coeffs);
+    batch.cauchy_bounds.reserve(formulas.len());
+    batch.tail_true_flags.reserve(formulas.len());
+
+    for mut chunk in chunks {
+        let node_base = batch.node_kinds.len() as u32;
+        let poly_base = batch.poly_count() as u32;
+        let coeff_base = batch.poly_coeff_lo.len() as u32;
+
+        batch.formula_node_offsets.extend(
+            chunk.formula_node_offsets[1..]
+                .iter()
+                .map(|&off| node_base + off),
+        );
+        if poly_base != 0 {
+            for (&kind, lhs) in chunk
+                .node_kinds
+                .iter()
+                .zip(chunk.node_lhs_or_poly.iter_mut())
+            {
+                if kind == NRA_NODE_ATOM {
+                    *lhs += poly_base;
+                }
+            }
+        }
+        batch.node_kinds.extend_from_slice(&chunk.node_kinds);
+        batch
+            .node_op_or_val
+            .extend_from_slice(&chunk.node_op_or_val);
+        batch
+            .node_lhs_or_poly
+            .extend_from_slice(&chunk.node_lhs_or_poly);
+        batch.node_rhs.extend_from_slice(&chunk.node_rhs);
+        batch.poly_coeff_offsets.extend(
+            chunk.poly_coeff_offsets[1..]
+                .iter()
+                .map(|&off| coeff_base + off),
+        );
+        batch.poly_coeff_lo.extend_from_slice(&chunk.poly_coeff_lo);
+        batch.poly_coeff_hi.extend_from_slice(&chunk.poly_coeff_hi);
+        batch.cauchy_bounds.extend_from_slice(&chunk.cauchy_bounds);
+        batch
+            .tail_true_flags
+            .extend_from_slice(&chunk.tail_true_flags);
+    }
+
+    debug_assert!(batch.validate().is_ok());
+    Ok(())
+}
+
 /// Validate and marshal a batch of 1D [`BoolNRA`] formulas into GPU-ready flat
 /// outward-rounded interval CSR arrays.
 pub fn marshal_nra_filter_batch(
@@ -241,100 +620,20 @@ pub fn marshal_nra_filter_batch(
     grid_cells: u32,
 ) -> Result<MarshaledNraFilterBatch, MarshalError> {
     validate_grid_cells(grid_cells)?;
-    validate_formulas(formulas)?;
-    checked_index(formulas.len())?;
-    let mut batch = MarshaledNraFilterBatch {
-        formula_node_offsets: vec![0],
-        node_kinds: Vec::new(),
-        node_op_or_val: Vec::new(),
-        node_lhs_or_poly: Vec::new(),
-        node_rhs: Vec::new(),
-        poly_coeff_offsets: vec![0],
-        poly_coeff_lo: Vec::new(),
-        poly_coeff_hi: Vec::new(),
-        cauchy_bounds: Vec::with_capacity(formulas.len()),
-        tail_true_flags: Vec::with_capacity(formulas.len()),
+    let mut batch = MarshaledNraFilterBatch::from_validated_parts(
+        vec![0],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![0],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
         grid_cells,
-    };
-
-    for phi in formulas {
-        let start = batch.node_count();
-        let mut bound = ExactRat::one();
-        let mut work = vec![LowerStep::Visit(phi)];
-        let mut roots = Vec::new();
-        while let Some(step) = work.pop() {
-            let (kind, op, lhs, rhs) = match step {
-                LowerStep::Visit(BoolNRA::Guard(value)) => {
-                    let kind = if *value {
-                        NRA_NODE_GUARD_TRUE
-                    } else {
-                        NRA_NODE_GUARD_FALSE
-                    };
-                    (kind, 0, 0, 0)
-                }
-                LowerStep::Visit(BoolNRA::Atom { poly, op }) => {
-                    let poly_index = checked_index(batch.poly_count())?;
-                    checked_index(batch.poly_count() + 1)?;
-                    checked_index(batch.poly_coeff_lo.len().saturating_add(poly.coeffs.len()))?;
-                    for coeff in &poly.coeffs {
-                        let (lo, hi) = rational_outward(coeff)?;
-                        batch.poly_coeff_lo.push(lo);
-                        batch.poly_coeff_hi.push(hi);
-                    }
-                    batch
-                        .poly_coeff_offsets
-                        .push(checked_index(batch.poly_coeff_lo.len())?);
-                    let candidate = poly.cauchy_bound();
-                    if bound.lt_rat(&candidate) {
-                        bound = candidate;
-                    }
-                    (NRA_NODE_ATOM, cmp_opcode(*op), poly_index, 0)
-                }
-                LowerStep::Visit(BoolNRA::Neg(child)) => {
-                    work.push(LowerStep::Neg);
-                    work.push(LowerStep::Visit(child));
-                    continue;
-                }
-                LowerStep::Visit(
-                    node @ (BoolNRA::Conj(left, right) | BoolNRA::Disj(left, right)),
-                ) => {
-                    let kind = if matches!(node, BoolNRA::Conj(..)) {
-                        NRA_NODE_CONJ
-                    } else {
-                        NRA_NODE_DISJ
-                    };
-                    work.push(LowerStep::Binary(kind));
-                    work.push(LowerStep::Visit(right));
-                    work.push(LowerStep::Visit(left));
-                    continue;
-                }
-                LowerStep::Neg => (NRA_NODE_NEG, 0, roots.pop().expect("unary operand"), 0),
-                LowerStep::Binary(kind) => {
-                    let rhs = roots.pop().expect("right operand");
-                    let lhs = roots.pop().expect("left operand");
-                    (kind, 0, lhs, rhs)
-                }
-            };
-            checked_index(batch.node_count() + 1)?;
-            roots.push(checked_index(batch.node_count() - start)?);
-            batch.node_kinds.push(kind);
-            batch.node_op_or_val.push(op);
-            batch.node_lhs_or_poly.push(lhs);
-            batch.node_rhs.push(rhs);
-        }
-        batch
-            .formula_node_offsets
-            .push(checked_index(batch.node_count())?);
-        batch.cauchy_bounds.push(rational_upper(&bound)?);
-        let mut flags = 0;
-        for (positive, flag) in [(true, NRA_TAIL_POS_TRUE), (false, NRA_TAIL_NEG_TRUE)] {
-            if tail_sign_at_inf(phi, positive).map_err(|_| malformed_rational())? {
-                flags |= flag;
-            }
-        }
-        batch.tail_true_flags.push(flags);
-    }
-    batch.validate()?;
+    );
+    marshal_nra_filter_batch_into(formulas, grid_cells, &mut batch)?;
     Ok(batch)
 }
 
@@ -1153,5 +1452,151 @@ mod tests {
         );
         assert_eq!(gpu.phase_timings.unwrap().kernel_ms, 2.0);
         assert_eq!(sim.phase_timings, None);
+    }
+
+    fn build_diverse_nra_formulas(count: usize) -> Vec<BoolNRA> {
+        (0..count)
+            .map(|i| match i % 5 {
+                0 => BoolNRA::Guard(i % 2 == 0),
+                1 => atom(&[(i as i64 % 11) - 5, 1, (i as i64 % 3) + 1], CmpOp::Gt),
+                2 => BoolNRA::Neg(Box::new(atom(&[-(i as i64 % 7) - 1, 0, 1], CmpOp::Lt))),
+                3 => BoolNRA::Conj(
+                    Box::new(atom(&[0, 1], CmpOp::Ge)),
+                    Box::new(BoolNRA::Neg(Box::new(atom(&[1, 0, 1], CmpOp::Lt)))),
+                ),
+                _ => BoolNRA::Disj(
+                    Box::new(BoolNRA::Neg(Box::new(atom(&[-1, 0, 1], CmpOp::Eq)))),
+                    Box::new(BoolNRA::Conj(
+                        Box::new(atom(&[2, -3, 1], CmpOp::Le)),
+                        Box::new(BoolNRA::Guard(true)),
+                    )),
+                ),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rayon_nra_chunk_rebasing_matches_sequential_lowering_and_sim() {
+        let phis = build_diverse_nra_formulas(2_048);
+        let par_batch = marshal_nra_filter_batch(&phis, 8).unwrap();
+        par_batch.validate().unwrap();
+
+        let mut seq_batch = MarshaledNraFilterBatch::from_validated_parts(
+            vec![0],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![0],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            8,
+        );
+        lower_formulas_slice_into(&phis, 8, &mut seq_batch).unwrap();
+        assert_eq!(par_batch, seq_batch);
+
+        // Verify NEG/CONJ/DISJ local RPN offsets remain formula-relative while ATOM poly ids rebase.
+        for fid in [1023usize, 1024, 1500, 2047] {
+            let single = marshal_nra_filter_batch(std::slice::from_ref(&phis[fid]), 8).unwrap();
+            let s = par_batch.formula_node_offsets()[fid] as usize;
+            let e = par_batch.formula_node_offsets()[fid + 1] as usize;
+            assert_eq!(&par_batch.node_kinds()[s..e], single.node_kinds());
+            assert_eq!(&par_batch.node_op_or_val()[s..e], single.node_op_or_val());
+            assert_eq!(&par_batch.node_rhs()[s..e], single.node_rhs());
+            for (local_i, &kind) in single.node_kinds().iter().enumerate() {
+                if kind != NRA_NODE_ATOM {
+                    assert_eq!(
+                        par_batch.node_lhs_or_poly()[s + local_i],
+                        single.node_lhs_or_poly()[local_i]
+                    );
+                }
+            }
+            assert_eq!(par_batch.tail_true_flags()[fid], single.tail_true_flags()[0]);
+            assert_eq!(par_batch.cauchy_bounds()[fid], single.cauchy_bounds()[0]);
+        }
+
+        let sim = CpuSimBackend::default();
+        let (out, stats) = decide_nra_batch_with_filter(&sim, &phis, 8, 1).unwrap();
+        assert_eq!(stats.target, ExecutionTarget::CpuSim);
+        for i in (0..phis.len()).step_by(37) {
+            assert_eq!(out[i], nra_decide_1(&phis[i]).unwrap());
+        }
+    }
+
+    #[test]
+    fn marshal_nra_filter_batch_into_reuses_buffers_and_preserves_valid_batch_on_grid_error() {
+        let big_phis = build_diverse_nra_formulas(1_600);
+        let mut batch = marshal_nra_filter_batch(&big_phis, 8).unwrap();
+        let cap_nodes = batch.node_kinds.capacity();
+        let cap_coeffs = batch.poly_coeff_lo.capacity();
+        let cap_bounds = batch.cauchy_bounds.capacity();
+
+        let small_phis = build_diverse_nra_formulas(15);
+        marshal_nra_filter_batch_into(&small_phis, 4, &mut batch).unwrap();
+        assert_eq!(batch, marshal_nra_filter_batch(&small_phis, 4).unwrap());
+        assert!(batch.node_kinds.capacity() >= cap_nodes);
+        assert!(batch.poly_coeff_lo.capacity() >= cap_coeffs);
+        assert!(batch.cauchy_bounds.capacity() >= cap_bounds);
+
+        let snapshot = batch.clone();
+        assert!(matches!(
+            marshal_nra_filter_batch_into(&small_phis, 0, &mut batch),
+            Err(MarshalError::Input(CudaInputError::InvalidCsrLayout(_)))
+        ));
+        assert_eq!(batch, snapshot);
+    }
+
+    #[test]
+    fn m1_precedence_across_parallel_nra_chunks_prefers_malformed_over_overflow() {
+        let overflow_atom = BoolNRA::Atom {
+            poly: UniPolyRat::constant(from_fraction(BigInt::from(1) << 1100usize, BigInt::from(1))),
+            op: CmpOp::Gt,
+        };
+        let malformed_atom = BoolNRA::Atom {
+            poly: UniPolyRat::constant(ExactRat::Small { num: 1, den: 0 }),
+            op: CmpOp::Eq,
+        };
+
+        // Parallel path (>= 1024): overflow at idx 0, malformed rational at idx 1500.
+        let mut phis = build_diverse_nra_formulas(2_048);
+        phis[0] = overflow_atom.clone();
+        phis[1500] = malformed_atom.clone();
+        assert!(matches!(
+            marshal_nra_filter_batch(&phis, 8),
+            Err(MarshalError::Input(CudaInputError::MalformedRational(_)))
+        ));
+        assert!(matches!(
+            decide_nra_batch_with_filter(&CpuSimBackend::default(), &phis, 8, 1),
+            Err(CudaInputError::MalformedRational(_))
+        ));
+
+        // Same batch with idx 1500 repaired must yield ScaledValueOverflow fallback.
+        phis[1500] = BoolNRA::Guard(true);
+        assert_eq!(
+            marshal_nra_filter_batch(&phis, 8),
+            Err(MarshalError::Fallback(
+                CudaFallbackReason::ScaledValueOverflow
+            ))
+        );
+
+        // Sequential path (< 1024): overflow at idx 0 + malformed at idx 50, and single-formula Conj.
+        let mut small = build_diverse_nra_formulas(64);
+        small[0] = overflow_atom.clone();
+        small[50] = BoolNRA::Atom {
+            poly: UniPolyRat::constant(ExactRat::Small { num: 3, den: -5 }),
+            op: CmpOp::Lt,
+        };
+        assert!(matches!(
+            marshal_nra_filter_batch(&small, 8),
+            Err(MarshalError::Input(CudaInputError::MalformedRational(_)))
+        ));
+
+        let mixed_single = BoolNRA::Conj(Box::new(overflow_atom), Box::new(malformed_atom));
+        assert!(matches!(
+            marshal_nra_filter_batch(&[mixed_single], 8),
+            Err(MarshalError::Input(CudaInputError::MalformedRational(_)))
+        ));
     }
 }
