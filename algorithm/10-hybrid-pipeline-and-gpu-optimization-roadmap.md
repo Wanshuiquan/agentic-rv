@@ -16,13 +16,13 @@
 |---|---|---|---|---|
 | **Channel 1：在线增量状态机** | LRA/LIA 单步/低延迟流式监控（`Q-FX` `HellyDeque`、`Q-CALIB`、`Q-CROSS` `TwoSidedSharedSince`、`Q-SPLIT` `LiaHellyDeque`） | `crv-parallel::online_router::{compile_online_lra, compile_online_lia}`（含 B8 `crt_merge_mods_i128`） | Ryzen `W=500`：`Q-CALIB` `6.82 Meps`、`Q-FX` `4.03 Meps`、`Q-CROSS` `0.96 Meps`、`Q-SPLIT` `433.3k ev/s`（`0.147–2.308 µs/ev`）；16T 多租户 `3.59–29.99 Meps` | 均摊 $O(1)$ 增量维护，在 `W=500` 下比 `Z3-Inc-QF/QE` 快 **339×–6,910×**，在 16T 多租户下比无状态 `window` 快 **206×–1,080×** |
 | **Channel 2：GPU CSR / Helly 批处理** | 离线/微批大吞吐多租户 `Since`/`Until`（`CsrTraceBatch`）与 1D Helly 多窗口归约（`HellyWindowQuery`） | `crv-cuda-ffi::CudaHardwareBackend`（`BinarySearch` / B3 1D `k_bounds_merge_path_csr_fused` / B4 `GLOBAL_WORKSPACE_POOL` / B1 GPU 线段树）与 CPU 侧 B5/B6 Rayon CSR | Ryzen 16T Post-Opt：`cpu-rayon` `20.22 Meps`（50k）/ `19.88 Meps`（100k）、`cuda-sim` `12.74 Meps`（50k）；T4 基线 Kernel `577.09 Meps`（50k CSR `Since`）、`1,222.34 Meps`（`Q-CALIB` 1M） | B1/B3/B4 消除 GPU 端建树、`2K` launch 与 `cudaMalloc` 冷启动；B5/B6 将 Host 端多租户 CSR 与 Helly 封包提速 **1.40×–4.63×** |
-| **Channel 3：符号时序 NRA** | 时序多变量非线性实算术（`Q-ENERGY`、`Q-CIRCLE`、`Q-AMM`、`Q-COLLINEAR`） | `crv-core::nra_compiler::{compile_nra, try_eval_nra_plan_trace}` + B7 `nra_prefilter_f64` + Rayon 并行（`--rqc nra`） | Ryzen Post-Opt：`Q-CIRCLE` 16T `31,386 ev/s`（`W=5`）/ `23,356 ev/s`（`W=10`）/ `5,921 ev/s`（`W=50`）；全量比 `Z3-NRA` 快 **18×–89×** | `try_eval_nra_plan_trace` 避免逐 anchor 重复验证与 `adom` 重扫；`nra_prefilter_f64` 在 `nra_decide_1_sturm` 前零根隔离剪枝 |
+| **Channel 3：符号时序 NRA** | 时序多变量非线性实算术（`Q-ENERGY`、`Q-CIRCLE`、`Q-AMM`、`Q-COLLINEAR`） | `crv-core::nra_compiler::{compile_nra, try_eval_nra_plan_trace}` + B7 `nra_prefilter_f64` + Rayon 并行（`--rqc nra`） | Ryzen Post-Opt：`Q-CIRCLE` 16T `31,386 ev/s`（`W=5`）/ `23,356 ev/s`（`W=10`）/ `5,921 ev/s`（`W=50`）；全量比 `Z3-NRA` 快 **18×–106×** | `try_eval_nra_plan_trace` 避免逐 anchor 重复验证与 `adom` 重扫；`nra_prefilter_f64` 在 `nra_decide_1_sturm` 前零根隔离剪枝 |
 | **Channel 4：Route-3 批量过滤 / 并行 Sturm** | 1D 非凸多区间 `BoolNRA` 批量判定（`Q-BARRIER-BATCH`） | GPU 在线时 `filter-nra`（B2 单遍封包 + 块流水线重叠）；无 GPU / 小批量时经 `AdaptiveDispatcher` + `resolve_nra_exact_parallel`（B7 `nra_prefilter_f64` + Rayon） | Ryzen 16T Post-Opt (`B=50k`)：`sturm_rayon` **`10,364,213 qps`**（`fb=0.00`）/ **`7,226,748 qps`**（`fb=0.05`）/ **`3,939,563 qps`**（`fb=0.20`）；`sturm_serial_1t` **`1,095,254 qps`**；T4 基线 `392,552 qps` (`B=16k`) | `filter-nra --mode auto`（`min_batch=512`）无条件经 `CudaHardwareBackend` 路由并在 `cpu-fallback` 下直达并行 Sturm，避免退化为 `28k qps` 单核软件扫描 |
 
 > **为什么纯 RQC（`--rqc philly` / `--rqc nra-collapse`）保持 Opt-In（显式按需启用）？**  
 > 在 `RQ6`（`256` 租户 × `50` 事件，`W=500`）实测中：
 > - LRA/LIA 上，16T 下 `philly`（`951–4,510 ev/s`）比窗口切片 `window`（`8.99k–27.78k ev/s`）慢 **5×–15×**，比 `online_incremental`（`3.59–29.99 Meps`）慢 **1,688×–15,449×**（单线程 1T 下慢 **2,562×–19,208×**）；
-> - NRA 上，`nra_collapse`（`140–755 ev/s` @ `W=5..50`）比符号窗口 `nra`（`3,443–31,386 ev/s`）慢 **28×–53×**，且在 `Q-AMM`（3 `ExAdom` + 1 `ExR`）与 `Q-COLLINEAR`（2 `ExAdom` + 2 `ExR`）上因符号根枚举组合爆炸触发超时。  
+> - NRA 上，`RQ6`（`W=10`）中 `nra_collapse`（`240–895 ev/s`）比符号窗口 `nra`（`12,688–25,140 ev/s`）慢 **28×–53×**（`RQ5` `W=5..50` 16T 下 `nra-collapse` `140–755 ev/s` 慢 **11×–93×**），且在 `Q-AMM`（3 `ExAdom` + 1 `ExR`）与 `Q-COLLINEAR`（2 `ExAdom` + 2 `ExR`）上因符号根枚举组合爆炸触发超时。  
 > 因此，`--rqc philly` 与 `--rqc nra-collapse` 仅作为需要显式无量词等价公式证书（Explicit QE Certificate）时的科研/审计选项保留，**不得作为 `auto` 默认执行路径**。
 
 ---
@@ -234,7 +234,7 @@ v2.0 已在 [`crv_kernels.cu:737-977`](../crv-rust/crates/crv-cuda/cuda/crv_kern
      - `W=50, N=100`：`serial_1t` `483.2 -> 536.8 ev/s`（**1.11×**）、`rayon 16T` `5,023.2 -> 5,920.9 ev/s`（**1.18×**）。
    - **`Q-ENERGY` / `Q-AMM` / `Q-COLLINEAR`**：`Q-ENERGY (W=5)` `serial_1t` `2,609.4 -> 2,854.4 ev/s`（**+9.4%**）；`Q-COLLINEAR (W=10)` `rayon 16T` `7,557.3 -> 8,333.7 ev/s`（**+10.3%**）；`Q-AMM` 保持 `2,292.7 -> 2,335.4 ev/s`（1T），其核心耗时位于多变量参数化 Cohen–Hörmander 量词消去而非 1D `BoolNRA` 叶子。
 2. **RQ2 在线滑窗（`W=500`，`paper_full/rq2_window_scaling.csv` vs. `.tmp/local_opt_bench/rq2/rq2_window_scaling.csv`，全量 `parity_mismatch == 0`）**：
-   - `Q-FX (5,000 ev)`：`agentic-rv` `0.250 -> 0.248 µs/ev`（`4.00 -> 4.03 Meps`，vs `Z3-Inc-QF` `84.243 µs/ev`，**339×**）；`rq2_tail_trace.csv`（`W=500`, Post-Opt `n=1,000`）：`p50 = 0.240 µs`、`p99 = 0.350 µs`、`max = 13.840 µs`（vs `Z3-Inc-QF` `p50 = 47.25 µs` / `p99 = 67.14 µs`、`Z3-Inc-QE` `p50 = 69,808 µs` / `p99 = 159,088 µs`）。
+   - `Q-FX (5,000 ev)`：`agentic-rv` `0.250 -> 0.248 µs/ev`（`4.00 -> 4.03 Meps`，vs `Z3-Inc-QF` `84.243 µs/ev`，**339×**）；`rq2_tail_trace.csv`（Post-Opt）：`agentic-rv`（`W=100, n=1,000`）`p50 = 0.240 µs`、`p99 = 0.350 µs`、`max = 13.840 µs`（vs `Z3-Inc-QF` `W=100, n=1,000` `p50 = 47.25 µs` / `p99 = 67.14 µs`，`Z3-Inc-QE` `W=6, n=111` `p50 = 69,808 µs` / `p99 = 162,863 µs`）。
    - `Q-CALIB (5,000 ev)`：`agentic-rv` `0.152 -> 0.147 µs/ev`（`6.57 -> 6.82 Meps`，vs `Z3-Inc-QF` `77.949 µs/ev`，**532×**）。
    - `Q-CROSS (300 ev)`：`agentic-rv` `1.032 -> 1.044 µs/ev`（`969.3k -> 957.7k ev/s`，vs `Z3-Inc-QF` `380.593 µs/ev`，**364×**）。
    - `Q-SPLIT (200 ev)`：`agentic-rv` (`LiaHellyDeque` + B8 `crt_merge_mods_i128`) `2.331 -> 2.308 µs/ev`（`429.0k -> 433.3k ev/s`），`p99` 从 `7.235 µs` 降至 **`6.732 µs`**、`max` 从 `26.870 µs` 降至 `26.000 µs`，vs `Z3-Inc-QE` `15,947.724 µs/ev`（`62.705 ev/s`，**6,910×**）。
@@ -259,16 +259,16 @@ v2.0 已在 [`crv_kernels.cu:737-977`](../crv-rust/crates/crv-cuda/cuda/crv_kern
 ```bash
 # 1. 创建 Colab Tesla T4 会话并上传代码包与远端测试脚本
 colab --auth=adc new --gpu T4 -s crv-opt-verify
-colab --auth=adc push -s crv-opt-verify .tmp/crv_opt_verify.tar.gz /content/crv_opt_verify.tar.gz
-colab --auth=adc push -s crv-opt-verify .tmp/colab_opt_verify/remote_setup_and_test.py /content/remote_setup_and_test.py
-colab --auth=adc push -s crv-opt-verify .tmp/colab_opt_verify/remote_build_and_bench.py /content/remote_build_and_bench.py
+colab --auth=adc upload -s crv-opt-verify .tmp/crv_opt_verify.tar.gz /content/crv_opt_verify.tar.gz
+colab --auth=adc upload -s crv-opt-verify .tmp/colab_opt_verify/remote_setup_and_test.py /content/remote_setup_and_test.py
+colab --auth=adc upload -s crv-opt-verify .tmp/colab_opt_verify/remote_build_and_bench.py /content/remote_build_and_bench.py
 
 # 2. 在 T4 上以 CRV_REQUIRE_NVCC=1 CRV_REQUIRE_CUDA_HW=1 编译并运行全部硬件奇偶验证测试
 colab --auth=adc exec -s crv-opt-verify -- python3 /content/remote_setup_and_test.py
 
 # 3. 运行 Suite II GPU、RQ5 NRA、RQ3 与 Claim3 端到端实测并拉取归档结果
 colab --auth=adc exec -s crv-opt-verify -- python3 /content/remote_build_and_bench.py
-colab --auth=adc pull -s crv-opt-verify /content/colab_opt_verify_results.tar.gz .tmp/colab_opt_verify_results.tar.gz
+colab --auth=adc download -s crv-opt-verify /content/colab_opt_verify_results.tar.gz .tmp/colab_opt_verify_results.tar.gz
 
 # 4. 释放 T4 会话
 colab --auth=adc stop -s crv-opt-verify
