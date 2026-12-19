@@ -1,0 +1,10 @@
+
+=== [2026-12-16 11:54:54] CMD: ls -lh /content/crv_v2_gpu_full.tar.gz && tar -xzf /content/crv_v2_gpu_full.tar.gz -C /content/work && ls -la /content/work (cwd=/content) ===
+-rw-r--r-- 1 root root 3.6M Dec 16 11:54 /content/crv_v2_gpu_full.tar.gz
+total 20
+drwxr-xr-x  5 root   root   4096 Dec 16 11:54 .
+drwxr-xr-x  1 root   root   4096 Dec 16 11:54 ..
+drwxr-xr-x  4 root   root   4096 Dec 16 11:54 benchmarks
+drwxr-xr-x  3 ubuntu ubuntu 4096 Dec 15 23:07 crv-rust
+drwxrwxr-x 13 ubuntu ubuntu 4096 Dec  7 12:22 dogwood
+=== EXIT CODE: 0 (2026-12-16 11:54:54) ===

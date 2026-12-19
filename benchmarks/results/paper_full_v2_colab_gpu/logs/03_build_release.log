@@ -1,0 +1,55 @@
+
+=== [2026-12-16 12:00:48] CMD: cargo build --release -p crv-smt-baseline -p crv-bench -p crv-cli (cwd=/content/work/crv-rust) ===
+warning: `package.homepage` is redundant with `package.documentation`
+  --> /content/work/dogwood/dogwood-language/Cargo.toml:9:12
+   |
+ 9 | homepage = "https://dogwood-policy.github.io/dogwood/"
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+10 | documentation = "https://dogwood-policy.github.io/dogwood/"
+   |                 -------------------------------------------
+   |
+   = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `dogwood-language` (manifest) generated 1 warning
+ Downloading crates ...
+  Downloaded pkg-config v0.3.34
+  Downloaded num v0.4.3
+  Downloaded serde_derive v1.0.229
+  Downloaded num-complex v0.4.6
+  Downloaded num-iter v0.1.46
+  Downloaded itoa v1.0.19
+  Downloaded zmij v1.0.23
+  Downloaded log v0.4.35
+  Downloaded serde_core v1.0.229
+  Downloaded serde v1.0.229
+  Downloaded memchr v2.8.3
+  Downloaded serde_json v1.0.154
+  Downloaded z3-sys v0.14.2
+  Downloaded z3 v0.25.0
+  Downloaded syn v3.0.10
+   Compiling num-rational v0.4.2
+   Compiling serde_core v1.0.229
+   Compiling zmij v1.0.23
+   Compiling crv-core v0.1.0 (/content/work/crv-rust/crates/crv-core)
+   Compiling syn v3.0.10
+   Compiling serde v1.0.229
+   Compiling serde_json v1.0.154
+   Compiling serde_derive v1.0.229
+   Compiling crv-parallel v0.1.0 (/content/work/crv-rust/crates/crv-parallel)
+   Compiling crv-cuda v0.1.0 (/content/work/crv-rust/crates/crv-cuda)
+   Compiling memchr v2.8.3
+   Compiling pkg-config v0.3.34
+   Compiling itoa v1.0.19
+   Compiling z3-sys v0.14.2
+   Compiling crv-cuda-ffi v0.1.0 (/content/work/crv-rust/crates/crv-cuda-ffi)
+   Compiling crv-dogwood v0.1.0 (/content/work/crv-rust/crates/crv-dogwood)
+   Compiling crv-cli v0.1.0 (/content/work/crv-rust/crates/crv-cli)
+   Compiling crv-bench v0.1.0 (/content/work/crv-rust/crates/crv-bench)
+   Compiling num-iter v0.1.46
+   Compiling num-complex v0.4.6
+   Compiling z3 v0.25.0
+   Compiling num v0.4.3
+   Compiling log v0.4.35
+   Compiling crv-smt-baseline v0.1.0 (/content/work/crv-rust/crates/crv-smt-baseline)
+    Finished `release` profile [optimized] target(s) in 2m 15s
+=== EXIT CODE: 0 (2026-12-16 12:03:04) ===

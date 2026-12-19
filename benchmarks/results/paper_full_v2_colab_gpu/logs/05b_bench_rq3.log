@@ -1,0 +1,3 @@
+
+=== [2026-12-16 12:04:48] CMD: ./target/release/crv-smt-baseline bench-rq3 --tenants 100,500,1000,5000,10000,50000 --events-per-tenant 20 --z3-max-tenants 500 --long-n 1000000 --cuda-mode hw --out-dir /content/results/paper_full_v2_colab_gpu (cwd=/content/work/crv-rust) ===
+=== EXIT CODE: 0 (2026-12-16 12:05:06) ===

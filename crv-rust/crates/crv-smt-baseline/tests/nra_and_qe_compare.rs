@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::PathBuf;
 
 use crv_core::nra_interval_filter::{
     DEFAULT_NRA_FILTER_GRID_CELLS, filter_bool_nra_software, resolve_nra_filter_with_fallback,
@@ -72,7 +71,7 @@ fn barrier_batch_four_way_parity() {
 
 #[test]
 fn bench_nra_and_qe_compare_smoke() {
-    let tmp = PathBuf::from("/tmp/crv_smt_nra_qe_smoke");
+    let tmp = std::env::temp_dir().join("crv_smt_nra_qe_smoke");
     let _ = fs::remove_dir_all(&tmp);
 
     run_bench_nra(

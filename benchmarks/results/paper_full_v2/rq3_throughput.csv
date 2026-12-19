@@ -1,0 +1,28 @@
+# provenance: {"git_commit":"0d730655777fd890aee085dd2400072d4fcf24a3","git_dirty":true,"source_tree_sha256":"d2b67ef176e9a5e02a14031454c6e8d3e254a3b073ab9ea990524ab9f3fdbc24","source_file_count":126,"cargo_lock_sha256":"ba4934a28cce8d20ee5472758d28ec2d8e17092d0ede5abe1632b6e62e2385e9","build_profile":"release","build_target":"x86_64-unknown-linux-gnu","runtime_checkout_sha256":"d2b67ef176e9a5e02a14031454c6e8d3e254a3b073ab9ea990524ab9f3fdbc24","runtime_checkout_file_count":126,"runtime_matches_build_source":true,"cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","gpu_device":"none (CpuSimBackend)"}
+benchmark,backend,tenants,observed_tenants,total_events,elapsed_ms,kernel_ms,h2d_ms,d2h_ms,throughput_m_ev_s,kernel_throughput_m_ev_s,verdict_parity,gpu_device
+multitenant_since,cpu-1t,100,100,2000,0.171,NA,NA,NA,11.6796,NA,ok,cpu
+multitenant_since,cpu-rayon,100,100,2000,1.433,NA,NA,NA,1.3953,NA,ok,cpu-rayon
+multitenant_since,cuda-sim,100,100,2000,0.241,NA,NA,NA,8.2957,NA,ok,none (CpuSimBackend)
+multitenant_since,z3-rayon-pool,100,100,2000,80.251,NA,NA,NA,0.0249,NA,ok,cpu-rayon
+multitenant_since,cpu-1t,500,500,10000,0.928,NA,NA,NA,10.7729,NA,ok,cpu
+multitenant_since,cpu-rayon,500,500,10000,0.506,NA,NA,NA,19.7800,NA,ok,cpu-rayon
+multitenant_since,cuda-sim,500,500,10000,1.055,NA,NA,NA,9.4744,NA,ok,none (CpuSimBackend)
+multitenant_since,z3-rayon-pool,500,500,10000,124.108,NA,NA,NA,0.0806,NA,ok,cpu-rayon
+multitenant_since,cpu-1t,1000,1000,20000,1.985,NA,NA,NA,10.0776,NA,ok,cpu
+multitenant_since,cpu-rayon,1000,1000,20000,0.893,NA,NA,NA,22.3954,NA,ok,cpu-rayon
+multitenant_since,cuda-sim,1000,1000,20000,1.422,NA,NA,NA,14.0630,NA,ok,none (CpuSimBackend)
+multitenant_since,z3-rayon-pool,1000,1000,20000,250.391,NA,NA,NA,0.0799,NA,ok,cpu-rayon
+multitenant_since,cpu-1t,5000,5000,100000,11.250,NA,NA,NA,8.8893,NA,ok,cpu
+multitenant_since,cpu-rayon,5000,5000,100000,4.111,NA,NA,NA,24.3243,NA,ok,cpu-rayon
+multitenant_since,cuda-sim,5000,5000,100000,7.044,NA,NA,NA,14.1972,NA,ok,none (CpuSimBackend)
+multitenant_since,z3-rayon-pool,5000,5000,100000,1264.588,NA,NA,NA,0.0791,NA,ok,cpu-rayon
+multitenant_since,cpu-1t,10000,10000,200000,23.824,NA,NA,NA,8.3949,NA,ok,cpu
+multitenant_since,cpu-rayon,10000,10000,200000,8.600,NA,NA,NA,23.2550,NA,ok,cpu-rayon
+multitenant_since,cuda-sim,10000,10000,200000,13.915,NA,NA,NA,14.3725,NA,ok,none (CpuSimBackend)
+multitenant_since,cpu-1t,50000,50000,1000000,138.954,NA,NA,NA,7.1966,NA,ok,cpu
+multitenant_since,cpu-rayon,50000,50000,1000000,48.422,NA,NA,NA,20.6517,NA,ok,cpu-rayon
+multitenant_since,cuda-sim,50000,50000,1000000,77.083,NA,NA,NA,12.9731,NA,ok,none (CpuSimBackend)
+multitenant_since,cpu-1t,100000,100000,2000000,317.057,NA,NA,NA,6.3080,NA,ok,cpu
+multitenant_since,cpu-rayon,100000,100000,2000000,101.915,NA,NA,NA,19.6242,NA,ok,cpu-rayon
+multitenant_since,cuda-sim,100000,100000,2000000,168.225,NA,NA,NA,11.8888,NA,ok,none (CpuSimBackend)
+q_calib_long_stream,cpu-1t,1,1,10000000,1731.569,NA,NA,NA,5.7751,NA,ok,cpu

@@ -159,6 +159,8 @@ $$\Phi(z) \equiv \Big(\bigwedge_{g \in G_0} g\Big) \wedge \Big(\bigwedge_{i \in 
 
 ## 4. Quantifier Elimination (QE) & RQC Mode Selection Guide
 
+活动域消量词后的有限关系翻译、抽象 SQL 语义和在线稳定性证明见 [11 从活动域 RQC 到关系代数和 SQL](11-rqc-to-relational-algebra-and-sql.md)。
+
 在完成两阶段 LRA/LIA/NRA/区间过滤扩展后，工作区共提供 **6 条量化消去（QE）与受限量词坍缩（RQC）路径**（对应 Rust `crv-core` / `crv-cuda` / `crv-cli` 统一调度）。下表与分节给出各模式的目标片段、理论依据、关键前提/错误处理及选型策略，避免误选导致编译拒绝或性能退化。
 
 ### 4.1 Window LRA（`--rqc window`：`crv_core::compiler::compile_lra`）

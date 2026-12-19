@@ -9,6 +9,7 @@ members = [
     "crates/crv-cuda-ffi",
     "crates/crv-bench",
     "crates/crv-smt-baseline",
+    "crates/crv-sql",
 ]
 
 [workspace.package]

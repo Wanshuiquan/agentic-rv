@@ -1,0 +1,3 @@
+
+=== [2026-12-16 12:05:06] CMD: ./target/release/crv-smt-baseline bench-qe-compare --threads 2 --tenants 64 --events-per-tenant 20 --windows 10,50,100 --cuda-mode hw --out-dir /content/results/paper_full_v2_colab_gpu (cwd=/content/work/crv-rust) ===
+=== EXIT CODE: 0 (2026-12-16 12:09:53) ===

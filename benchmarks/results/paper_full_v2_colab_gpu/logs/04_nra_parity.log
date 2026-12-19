@@ -1,0 +1,10 @@
+
+=== [2026-12-16 12:03:04] CMD: ./target/release/crv-smt-baseline nra-parity --manifest ../benchmarks/policies/suite3_nra/manifest.json (cwd=/content/work/crv-rust) ===
+{
+  "batch_cases": 1,
+  "batch_formulas": 12,
+  "parity_mismatch": 0,
+  "temporal_cases": 8,
+  "temporal_points": 24
+}
+=== EXIT CODE: 0 (2026-12-16 12:03:06) ===

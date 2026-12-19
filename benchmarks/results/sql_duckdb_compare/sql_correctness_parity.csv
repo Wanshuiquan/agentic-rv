@@ -1,0 +1,58 @@
+# provenance: {"timestamp_utc":"2026-12-19T05:34:42Z","git_commit":"0d730655777fd890aee085dd2400072d4fcf24a3","git_dirty":true,"source_tree_sha256":"4f96c29bddc5b64a63be028d651e2feaa585a79d48b9a79ac59690d63ef023fa","source_file_count":137,"cargo_lock_sha256":"15f1f4d9f3f2ab28e956c2052db4ccc3817d1356c72ac25df740d0cc1e284990","build_profile":"release","build_target":"x86_64-unknown-linux-gnu","runtime_checkout_sha256":"4f96c29bddc5b64a63be028d651e2feaa585a79d48b9a79ac59690d63ef023fa","runtime_checkout_file_count":137,"runtime_matches_build_source":true,"rustc_version":"rustc 1.100.1 (20ddd0171 2026-11-25)","verus_version":"Verus Version: 0.2026.09.20.aef82ed","lean_toolchain":"leanprover/lean4:v4.36.0","z3_version":"Z3 version 4.17.0 - 64 bit","cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","cpu_logical_cores":32,"host_ram_kib":32760224,"gpu_device":"none (CpuSimBackend)","rayon_num_threads_env":"unset (per-run pool)","prng_seed":20261205,"profile":"full","cli_invocations":["target/release/crv-bench sql-compare --repo-root /home/heyang-li/research/Rv --out-dir /home/heyang-li/research/Rv/benchmarks/results/sql_duckdb_compare"]}
+suite,policy_id,trace_name,logic,n_events,crv_core_status,duckdb_ref_tier,duckdb_opt_tier,z3_checked,z3_matched,expected_matched,ref_vs_opt_mismatches,core_vs_opt_mismatches,total_mismatches,note
+manifest_core,P2.1a,traces/micro/p2_1_tie_single.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P2.1a,traces/micro/p2_1_tie_appended.json,LRA,2,accepted,scaled_hugeint,scaled_hugeint,2,2,2/2,0,0,0,manifest core micro trace
+manifest_core,P2.1b,traces/micro/p2_1_tie_single.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P2.1b,traces/micro/p2_1_tie_appended.json,LRA,2,accepted,scaled_hugeint,scaled_hugeint,2,2,2/2,0,0,0,manifest core micro trace
+manifest_core,P2.1c,traces/micro/p2_1_tie_single.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P2.1c,traces/micro/p2_1_tie_appended.json,LRA,2,accepted,scaled_hugeint,scaled_hugeint,2,2,2/2,0,0,0,manifest core micro trace
+manifest_core,P2.2,traces/micro/p2_2_delayed_since.jsonl,LRA,5,accepted,scaled_hugeint,scaled_hugeint,5,5,5/5,0,0,0,manifest core micro trace
+manifest_core,P2.3,traces/micro/p2_3_extreme_i128.json,LRA,3,accepted,exact_big_arith,exact_big_arith,3,3,3/3,0,0,0,manifest core micro trace
+manifest_core,P2.3,traces/micro/p2_3_mixed_primes.jsonl,LRA,5,accepted,scaled_hugeint,scaled_hugeint,5,5,5/5,0,0,0,manifest core micro trace
+manifest_core_error,P2.4a,traces/micro/p3_3_unit_empty.json,NRA,1,lra_rejected:NonAffineProduct;nra_accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,CrvBlock7.compileReal routes non-affine z*z=2 to nraSQL (backend=nra)
+manifest_core_error,P2.4b,(static_reject),LRA,0,rejected:MalformedInterval,rejected,rejected,0,0,1/1,0,0,0,malformed interval rejected: compile_real=Err; lra_sql=Err(malformed formula: interval or rational constant is not well-formed)
+manifest_core_error,P2.4c,traces/micro/p3_3_unit_empty.json,LRA,1,lra_window_rejected:UnboundedHorizon,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,"CrvBlock7.compileReal accepts unbounded [0,inf) on finite full traces (no window locality per §6.1)"
+manifest_core_error,P2.4d,traces/micro/p3_3c_rel_7.json,LRA,1,lra_window_rejected:UnguardedAdom,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,CrvBlock7.compileReal accepts unguarded adom on finite full traces (no rolling window per §6.1)
+manifest_core_error,P2.4d,traces/micro/p3_3_unit_empty.json,LRA,1,lra_window_rejected:UnguardedAdom,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,CrvBlock7.compileReal accepts unguarded adom on finite full traces (no rolling window per §6.1)
+manifest_core,P3.1a,traces/micro/p3_1_pos.jsonl,LRA,3,accepted,scaled_hugeint,scaled_hugeint,3,3,3/3,0,0,0,manifest core micro trace
+manifest_core,P3.1a,traces/micro/p3_1_neg.jsonl,LRA,2,accepted,scaled_hugeint,scaled_hugeint,2,2,2/2,0,0,0,manifest core micro trace
+manifest_core,P3.1b,traces/micro/p3_3_unit_empty.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.2a,traces/micro/p3_2_unseen_singleton.jsonl,LRA,3,accepted,scaled_hugeint,scaled_hugeint,3,3,3/3,0,0,0,manifest core micro trace
+manifest_core,P3.2a,traces/micro/p3_2_unseen_midpoint_ok.jsonl,LRA,2,accepted,scaled_hugeint,scaled_hugeint,2,2,2/2,0,0,0,manifest core micro trace
+manifest_core,P3.2a,traces/micro/p3_2_unsat_spread.json,LRA,2,accepted,scaled_hugeint,scaled_hugeint,2,2,2/2,0,0,0,manifest core micro trace
+manifest_core,P3.2a,traces/micro/p3_2_empty_window.json,LRA,2,accepted,scaled_hugeint,scaled_hugeint,2,2,2/2,0,0,0,manifest core micro trace
+manifest_core,P3.2b-unsat,traces/micro/p3_3_unit_empty.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.2b-sat,traces/micro/p3_3_unit_empty.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.2c,traces/micro/p3_3_unit_empty.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.2d,traces/micro/p3_3_unit_empty.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.2e,traces/micro/p3_2e_guard_triggered.jsonl,LRA,3,accepted,scaled_hugeint,scaled_hugeint,3,3,3/3,0,0,0,manifest core micro trace
+manifest_core,P3.2e,traces/micro/p3_2e_guard_absent.jsonl,LRA,2,accepted,scaled_hugeint,scaled_hugeint,2,2,2/2,0,0,0,manifest core micro trace
+manifest_core,P3.3a-disj,traces/micro/p3_3_unit_empty.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.3a-root7,traces/micro/p3_3_unit_empty.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.3b-sat,traces/micro/p3_3_unit_empty.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.3b-unsat,traces/micro/p3_3_unit_empty.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.3b-neg,traces/micro/p3_1_pos.jsonl,LRA,3,accepted,scaled_hugeint,scaled_hugeint,3,3,3/3,0,0,0,manifest core micro trace
+manifest_core,P3.3b-neg,traces/micro/p3_1_neg.jsonl,LRA,2,accepted,scaled_hugeint,scaled_hugeint,2,2,2/2,0,0,0,manifest core micro trace
+manifest_core,P3.3c-pos,traces/micro/p3_3c_rel_7.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.3c-pos,traces/micro/p3_3_unit_empty.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.3c-neg,traces/micro/p3_3c_rel_0.json,LRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.3d,traces/micro/p3_3d_param_7.json,NRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.3d,traces/micro/p3_3d_param_0.json,NRA,1,accepted,scaled_hugeint,scaled_hugeint,1,1,1/1,0,0,0,manifest core micro trace
+manifest_core,P3.3e,traces/micro/p3_3e_since_split_trap.jsonl,LRA,2,accepted,scaled_hugeint,scaled_hugeint,2,2,2/2,0,0,0,manifest core micro trace
+manifest_core,P3.3e,traces/micro/p3_3e_since_shared_ok.jsonl,LRA,2,accepted,scaled_hugeint,scaled_hugeint,2,2,2/2,0,0,0,manifest core micro trace
+suite2_sanity,Q-FX,q_fx_ok,LRA,3,accepted,scaled_hugeint,scaled_hugeint,0,0,3/3,0,0,0,suite2 LRA sanity
+suite2_sanity,Q-FX,q_fx_stale_violation,LRA,4,accepted,scaled_hugeint,scaled_hugeint,0,0,4/4,0,0,0,suite2 LRA sanity
+suite2_sanity,Q-SPLIT,q_split_ok,LIA,3,accepted,scaled_hugeint,scaled_hugeint,0,0,3/3,0,0,0,suite2 LIA sanity
+suite2_sanity,Q-SPLIT,q_split_lra_sat_lia_unsat,LIA,3,accepted,scaled_hugeint,scaled_hugeint,0,0,3/3,0,0,0,suite2 LIA sanity
+suite2_sanity,Q-CROSS,q_cross_shared_ok,LRA,3,accepted,scaled_hugeint,scaled_hugeint,0,0,3/3,0,0,0,suite2 LRA sanity
+suite2_sanity,Q-CROSS,q_cross_split_trap,LRA,3,accepted,scaled_hugeint,scaled_hugeint,0,0,3/3,0,0,0,suite2 LRA sanity
+suite2_sanity,Q-CALIB,q_calib_ok,LRA,3,accepted,scaled_hugeint,scaled_hugeint,0,0,3/3,0,0,0,suite2 LRA sanity
+suite2_sanity,Q-CALIB,q_calib_violation,LRA,3,accepted,scaled_hugeint,scaled_hugeint,0,0,3/3,0,0,0,suite2 LRA sanity
+suite3_nra_sanity,Q-ENERGY,q_energy_ok,NRA,3,accepted,exact_big_arith,scaled_hugeint,0,0,3/3,0,0,0,suite3 NRA sanity (compile=79.35ms)
+suite3_nra_sanity,Q-ENERGY,q_energy_violation,NRA,3,accepted,exact_big_arith,scaled_hugeint,0,0,3/3,0,0,0,suite3 NRA sanity (compile=79.35ms)
+suite3_nra_sanity,Q-CIRCLE,q_circle_ok,NRA,3,accepted,exact_big_arith,scaled_hugeint,0,0,3/3,0,0,0,suite3 NRA sanity (compile=447.54ms)
+suite3_nra_sanity,Q-CIRCLE,q_circle_violation,NRA,3,accepted,exact_big_arith,scaled_hugeint,0,0,3/3,0,0,0,suite3 NRA sanity (compile=447.54ms)
+suite3_nra_sanity,Q-AMM,(skipped),NRA,0,skipped,skipped,skipped,0,0,N/A,0,0,0,"skipped: compile_real/rqc_collapse_core exceeded 10min on 3-var degree-4 Pool(a,b,c) collapse (compile_nra=0.05ms)"
+suite3_nra_sanity,Q-COLLINEAR,(skipped),NRA,0,skipped,skipped,skipped,0,0,N/A,0,0,0,skipped: 2-quantifier NRA template explosion
+rq4_extreme_arith,P2.3,p2_3_extreme_i128_10k.jsonl,LRA,10000,accepted,N/A,exact_big_arith,0,0,N/A,0,0,0,"auto tier=exact_big_arith; load_ms=37.87, query_ms=5.87"
+rq4_extreme_arith,P2.3,p2_3_mixed_primes_50k.jsonl,LRA,50000,accepted,N/A,exact_big_arith,0,0,N/A,0,0,0,"auto tier=exact_big_arith; load_ms=63.06, query_ms=12.70"

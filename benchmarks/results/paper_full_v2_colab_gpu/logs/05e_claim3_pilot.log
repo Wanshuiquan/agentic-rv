@@ -1,0 +1,4 @@
+
+=== [2026-12-16 12:11:17] CMD: ./target/release/crv-bench claim3 --repo-root .. --profile pilot --out-dir /content/results/paper_full_v2_colab_gpu/claim3_pilot (cwd=/content/work/crv-rust) ===
+[Claim 3] single_rows=88, bitwidth_rows=36, part_rows=48, helly_rows=12, all_parity_ok=true
+=== EXIT CODE: 0 (2026-12-16 12:15:00) ===

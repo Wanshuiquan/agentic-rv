@@ -1,0 +1,6 @@
+# provenance: {"git_commit":"0d730655777fd890aee085dd2400072d4fcf24a3","git_dirty":true,"source_tree_sha256":"d2b67ef176e9a5e02a14031454c6e8d3e254a3b073ab9ea990524ab9f3fdbc24","source_file_count":126,"cargo_lock_sha256":"ba4934a28cce8d20ee5472758d28ec2d8e17092d0ede5abe1632b6e62e2385e9","build_profile":"release","build_target":"x86_64-unknown-linux-gnu","runtime_checkout_sha256":"d2b67ef176e9a5e02a14031454c6e8d3e254a3b073ab9ea990524ab9f3fdbc24","runtime_checkout_file_count":126,"runtime_matches_build_source":true,"cpu_model":"AMD Ryzen 9 5950X 16-Core Processor","gpu_device":"cpu"}
+variant,window_size,events,p50_us,p99_us,p999_us,max_us,throughput_ev_s
+helly_deque,200,50000,0.130,0.280,0.340,12.570,7513766.723
+naive_window_rescan,200,50000,2.890,3.420,7.020,26.030,344618.415
+since_queue_in_place,200,50000,0.020,0.050,0.070,4.680,34182915.516
+since_queue_clone_pure,200,50000,0.060,0.090,0.120,4.460,14892857.802

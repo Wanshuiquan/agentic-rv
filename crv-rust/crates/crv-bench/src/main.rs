@@ -8,6 +8,7 @@ use crv_bench::claim3::run_claim3;
 use crv_bench::claim4::{run_claim4, run_online_clone_worker, run_window_rss_worker};
 use crv_bench::dogwood_compare::{run_dogwood_compare, run_dogwood_rss_worker};
 use crv_bench::provenance::{collect_provenance, resolve_crv_bin, validate_profile};
+use crv_bench::sql_compare::run_sql_compare;
 
 fn next_arg(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
     *i += 1;
@@ -87,6 +88,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
              USAGE:\n\
                crv-bench <run-all|claim1-2|claim3|claim4> [--repo-root <path>] [--benchmarks-dir <path>] [--out-dir <path>] [--profile <pilot|full>] [--seed <u64>] [--crv-bin <path>]\n\
                crv-bench dogwood-compare [--repo-root <path>] [--benchmarks-dir <path>] [--out-dir <path>] [--seed <u64>]\n\
+               crv-bench sql-compare [--repo-root <path>] [--benchmarks-dir <path>] [--out-dir <path>] [--profile <pilot|full>] [--seed <u64>]\n\
                crv-bench dogwood-rss-worker --engine <in-memory|local|crv-dogwood|crv-window-evict> --n <usize> --window <i64>\n\
                crv-bench online-clone-worker --monitor <name> --n <usize>\n\
                crv-bench window-rss-worker --n <usize> --window <i64> --stride <usize> [--evict]"
@@ -196,6 +198,46 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
                 Ok(ExitCode::SUCCESS)
             } else {
                 Err("one or more Dogwood comparison checks failed".to_string())
+            }
+        }
+        "sql-compare" => {
+            let mut common = CommonBenchArgs::default();
+            let mut profile = "full".to_string();
+            let mut i = 0;
+            while i < rest.len() {
+                let flag = rest[i].as_str();
+                if !common.try_consume(rest, &mut i, flag)? {
+                    match flag {
+                        "--profile" => profile = next_arg(rest, &mut i, "--profile")?,
+                        other => return Err(format!("unknown flag `{other}`")),
+                    }
+                }
+                i += 1;
+            }
+            validate_profile(&profile)?;
+            let (bdir, odir) = common.resolve_dirs("sql_duckdb_compare");
+            let provenance = collect_provenance(
+                &common.repo_root,
+                &profile,
+                common.seed,
+                vec![args.join(" ")],
+            );
+            let report = run_sql_compare(&common.repo_root, &bdir, &odir, &provenance)?;
+            println!(
+                "[SqlCompare] duckdb={}, parity_rows={}, plan_rows={}, scale_rows={}, stream_rows={}, dogwood_rows={}, total_mismatches={}, all_passed={}",
+                report.duckdb_version,
+                report.correctness_rows.len(),
+                report.plan_ablation_rows.len(),
+                report.scale_rows.len(),
+                report.streaming_rows.len(),
+                report.dogwood_ablation_rows.len(),
+                report.total_mismatches,
+                report.all_passed
+            );
+            if report.all_passed {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Err("one or more SQL/DuckDB comparison parity checks failed".to_string())
             }
         }
         "run-all" | "claim1-2" | "claim3" | "claim4" => {

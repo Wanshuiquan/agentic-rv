@@ -1,0 +1,14 @@
+# provenance: {"timestamp_utc":"2026-12-16T12:11:17Z","git_commit":"unknown","git_dirty":true,"source_tree_sha256":"da3b45b28809d8eec04ac4c6dcc9effe4b227c331f91a76132b764989b3b7443","source_file_count":117,"cargo_lock_sha256":"ba4934a28cce8d20ee5472758d28ec2d8e17092d0ede5abe1632b6e62e2385e9","build_profile":"release","build_target":"x86_64-unknown-linux-gnu","runtime_checkout_sha256":"da3b45b28809d8eec04ac4c6dcc9effe4b227c331f91a76132b764989b3b7443","runtime_checkout_file_count":117,"runtime_matches_build_source":true,"rustc_version":"rustc 1.100.1 (20ddd0171 2026-11-25)","verus_version":"not-found","lean_toolchain":"unknown","z3_version":"Z3 version 4.8.12 - 64 bit","cpu_model":"Intel(R) Xeon(R) CPU @ 2.00GHz","cpu_logical_cores":2,"host_ram_kib":13286932,"gpu_device":"Tesla T4, 580.82.07","rayon_num_threads_env":"unset (per-run pool)","prng_seed":20261205,"profile":"pilot","cli_invocations":["crv check-policy --policy <path> --json","crv eval-core --policy <path> --trace <path> [--trace <path>...] --json","crv eval-temporal --trace <path> --op <since|until> --interval <json> --mode <merge|bsearch|since-queue|single-anchor|cuda-sim-bsearch|cuda-sim-merge> --json","crv eval-dogwood --policy <path> --trace <path> [--eval-mode <adapter|bool|rows>] [--partition] --json","./target/release/crv-bench claim3 --repo-root .. --profile pilot --out-dir /content/results/paper_full_v2_colab_gpu/claim3_pilot"]}
+n,k_partitions,window_events,closed_singleton_count,closed_singleton_rate,exact_median_ms,cuda_sim_median_ms,marshal_median_ms,dispatch_median_ms,kernel_median_ms,execution_target,fallback_triggered,parity_ok
+1000,1,16,5,0.0050,0.643609,0.500810,0.238646,0.262108,null,CpuSim,false,true
+1000,1,16,5,0.0050,0.643609,0.374844,0.215494,0.159295,0.124224,CudaHardware(Tesla T4),false,true
+1000,16,16,23,0.0230,0.578698,0.453362,0.219895,0.233392,null,CpuSim,false,true
+1000,16,16,23,0.0230,0.578698,0.246777,0.161200,0.085526,0.051360,CudaHardware(Tesla T4),false,true
+1000,256,16,189,0.1890,0.180030,0.382482,0.225522,0.156907,null,CpuSim,false,true
+1000,256,16,189,0.1890,0.180030,0.278997,0.190017,0.088934,0.051152,CudaHardware(Tesla T4),false,true
+10000,1,16,12,0.0012,6.246074,5.252449,2.733429,2.518943,null,CpuSim,false,true
+10000,1,16,12,0.0012,6.246074,3.055007,2.697735,0.357212,0.187424,CudaHardware(Tesla T4),false,true
+10000,16,16,45,0.0045,6.412166,5.214418,2.712448,2.501908,null,CpuSim,false,true
+10000,16,16,45,0.0045,6.412166,3.122960,2.775890,0.346967,0.175376,CudaHardware(Tesla T4),false,true
+10000,256,16,360,0.0360,5.584532,5.040660,2.526161,2.514432,null,CpuSim,false,true
+10000,256,16,360,0.0360,5.584532,2.934832,2.682822,0.251916,0.085264,CudaHardware(Tesla T4),false,true

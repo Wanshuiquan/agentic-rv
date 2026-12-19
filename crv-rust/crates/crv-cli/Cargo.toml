@@ -17,6 +17,7 @@ crv-parallel = { path = "../crv-parallel" }
 crv-cuda = { path = "../crv-cuda" }
 crv-cuda-ffi = { path = "../crv-cuda-ffi" }
 crv-dogwood = { path = "../crv-dogwood" }
+crv-sql = { path = "../crv-sql" }
 num-bigint.workspace = true
 num-rational.workspace = true
 serde.workspace = true

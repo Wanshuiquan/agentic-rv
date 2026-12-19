@@ -1050,3 +1050,224 @@ pub fn filter_nra_batch_file(
         .map_err(|e| format!("failed to read `{}`: {e}", batch_path.display()))?;
     filter_nra_batch_str(&raw, mode, grid_cells_override, min_batch)
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealSqlRqcMode {
+    Auto,
+    Lra,
+    Nra,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SqlTraceVerdicts {
+    pub path: String,
+    pub base_idx: usize,
+    pub arith_tier: String,
+    pub plan_mode: String,
+    pub threads: usize,
+    pub load_ns: u128,
+    pub query_ns: u128,
+    pub total_ns: u128,
+    pub verdicts: Vec<bool>,
+    pub true_count: usize,
+    pub false_count: usize,
+    pub sql_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EvalSqlReport {
+    pub backend_kind: String,
+    pub sep_tp: bool,
+    pub plan_mode: String,
+    pub threads: usize,
+    pub past_only: bool,
+    pub event_guarded_adom: bool,
+    pub past_horizon: Option<String>,
+    pub future_horizon: Option<String>,
+    pub duckdb_version: String,
+    pub preview_sql: Option<String>,
+    pub traces: Vec<SqlTraceVerdicts>,
+}
+
+fn sql_plan_mode_str(mode: crv_sql::SqlPlanMode) -> &'static str {
+    match mode {
+        crv_sql::SqlPlanMode::Reference => "reference",
+        crv_sql::SqlPlanMode::Optimized => "optimized",
+    }
+}
+
+fn sql_arith_tier_str(tier: crv_sql::SqlArithTier) -> &'static str {
+    match tier {
+        crv_sql::SqlArithTier::ScaledHugeInt => "scaled_hugeint",
+        crv_sql::SqlArithTier::ExactBigArith => "exact_big_arith",
+    }
+}
+
+pub fn eval_sql_files(
+    policy_path: &Path,
+    trace_paths: &[&Path],
+    env_specs: &[RationalSpec],
+    rqc_mode: RealSqlRqcMode,
+    plan_mode: crv_sql::SqlPlanMode,
+    sep_tp: bool,
+    threads: usize,
+    print_sql: bool,
+) -> Result<EvalSqlReport, String> {
+    if trace_paths.is_empty() {
+        return Err("at least one --trace file is required".to_string());
+    }
+    if threads == 0 {
+        return Err("`--threads` must be at least 1".to_string());
+    }
+    if sep_tp && rqc_mode == RealSqlRqcMode::Auto {
+        return Err("`--sep-tp` is only supported with `--rqc lra` or `--rqc nra`".to_string());
+    }
+
+    let formula = load_core_formula(policy_path)?;
+    let mut env = Vec::with_capacity(env_specs.len());
+    for item in env_specs {
+        env.push(item.to_exact_rat()?);
+    }
+
+    let prog = match rqc_mode {
+        RealSqlRqcMode::Auto => crv_sql::compile_real(&formula, &env)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                "formula outside CrvBlock7.compileReal default fragment; use `--rqc lra` or `--rqc nra` if preconditions hold".to_string()
+            })?,
+        RealSqlRqcMode::Lra => crv_sql::lra_sql(sep_tp, &formula, &env).map_err(|e| e.to_string())?,
+        RealSqlRqcMode::Nra => crv_sql::nra_sql(sep_tp, &formula, &env).map_err(|e| e.to_string())?,
+    };
+
+    let mut engine = crv_sql::DuckDbEngine::new_in_memory(threads).map_err(|e| e.to_string())?;
+    let duckdb_version = engine.duckdb_version().map_err(|e| e.to_string())?;
+    let preview_sql = if print_sql {
+        Some(prog.preview_sql(plan_mode))
+    } else {
+        None
+    };
+
+    let mut trace_reports = Vec::with_capacity(trace_paths.len());
+    for trace_path in trace_paths {
+        let raw_trace = fs::read_to_string(trace_path)
+            .map_err(|e| format!("failed to read `{}`: {e}", trace_path.display()))?;
+        let trace = parse_core_trace_str(&raw_trace)?;
+        let (verdicts, stats) = engine
+            .eval_real_trace(&prog, &trace, plan_mode)
+            .map_err(|e| e.to_string())?;
+        let true_count = verdicts.iter().filter(|&&v| v).count();
+        let false_count = verdicts.len() - true_count;
+        trace_reports.push(SqlTraceVerdicts {
+            path: trace_path.display().to_string(),
+            base_idx: trace.base_idx(),
+            arith_tier: sql_arith_tier_str(stats.arith_tier).to_string(),
+            plan_mode: sql_plan_mode_str(stats.plan_mode).to_string(),
+            threads: stats.threads,
+            load_ns: stats.load_ns,
+            query_ns: stats.query_ns,
+            total_ns: stats.total_ns,
+            verdicts,
+            true_count,
+            false_count,
+            sql_text: if print_sql {
+                Some(stats.sql_text)
+            } else {
+                None
+            },
+        });
+    }
+
+    Ok(EvalSqlReport {
+        backend_kind: prog.backend_kind().to_string(),
+        sep_tp: prog.sep_tp(),
+        plan_mode: sql_plan_mode_str(plan_mode).to_string(),
+        threads,
+        past_only: prog.is_past_only(),
+        event_guarded_adom: prog.event_guarded_adom(),
+        past_horizon: prog.past_horizon().map(|h| h.to_string()),
+        future_horizon: prog.future_horizon().map(|h| h.to_string()),
+        duckdb_version,
+        preview_sql,
+        traces: trace_reports,
+    })
+}
+
+pub fn eval_lia_sql_files(
+    policy_path: &Path,
+    trace_paths: &[&Path],
+    env: &[crv_core::ExactInt],
+    plan_mode: crv_sql::SqlPlanMode,
+    sep_tp: bool,
+    threads: usize,
+    print_sql: bool,
+) -> Result<EvalSqlReport, String> {
+    if trace_paths.is_empty() {
+        return Err("at least one --trace file is required".to_string());
+    }
+    if threads == 0 {
+        return Err("`--threads` must be at least 1".to_string());
+    }
+
+    let formula = load_lia_formula(policy_path)?;
+    let prog = if sep_tp {
+        crv_sql::lia_sql(true, &formula, env).map_err(|e| e.to_string())?
+    } else {
+        crv_sql::compile_int(&formula, env)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                "formula outside CrvBlock7.compileInt default fragment".to_string()
+            })?
+    };
+
+    let mut engine = crv_sql::DuckDbEngine::new_in_memory(threads).map_err(|e| e.to_string())?;
+    let duckdb_version = engine.duckdb_version().map_err(|e| e.to_string())?;
+    let preview_sql = if print_sql {
+        Some(prog.preview_sql(plan_mode))
+    } else {
+        None
+    };
+
+    let mut trace_reports = Vec::with_capacity(trace_paths.len());
+    for trace_path in trace_paths {
+        let raw_trace = fs::read_to_string(trace_path)
+            .map_err(|e| format!("failed to read `{}`: {e}", trace_path.display()))?;
+        let trace = parse_int_trace_str(&raw_trace)?;
+        let (verdicts, stats) = engine
+            .eval_int_trace(&prog, &trace, plan_mode)
+            .map_err(|e| e.to_string())?;
+        let true_count = verdicts.iter().filter(|&&v| v).count();
+        let false_count = verdicts.len() - true_count;
+        trace_reports.push(SqlTraceVerdicts {
+            path: trace_path.display().to_string(),
+            base_idx: trace.base_idx(),
+            arith_tier: sql_arith_tier_str(stats.arith_tier).to_string(),
+            plan_mode: sql_plan_mode_str(stats.plan_mode).to_string(),
+            threads: stats.threads,
+            load_ns: stats.load_ns,
+            query_ns: stats.query_ns,
+            total_ns: stats.total_ns,
+            verdicts,
+            true_count,
+            false_count,
+            sql_text: if print_sql {
+                Some(stats.sql_text)
+            } else {
+                None
+            },
+        });
+    }
+
+    Ok(EvalSqlReport {
+        backend_kind: "lia".to_string(),
+        sep_tp: prog.sep_tp(),
+        plan_mode: sql_plan_mode_str(plan_mode).to_string(),
+        threads,
+        past_only: prog.is_past_only(),
+        event_guarded_adom: prog.event_guarded_adom(),
+        past_horizon: prog.past_horizon().map(|h| h.to_string()),
+        future_horizon: prog.future_horizon().map(|h| h.to_string()),
+        duckdb_version,
+        preview_sql,
+        traces: trace_reports,
+    })
+}

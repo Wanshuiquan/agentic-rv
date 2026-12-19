@@ -1,0 +1,83 @@
+
+=== [2026-12-16 11:58:03] CMD: cargo test --release -p crv-cuda (cwd=/content/work/crv-rust) ===
+warning: `package.homepage` is redundant with `package.documentation`
+  --> /content/work/dogwood/dogwood-language/Cargo.toml:9:12
+   |
+ 9 | homepage = "https://dogwood-policy.github.io/dogwood/"
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+10 | documentation = "https://dogwood-policy.github.io/dogwood/"
+   |                 -------------------------------------------
+   |
+   = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `dogwood-language` (manifest) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running unittests src/lib.rs (target/release/build/crv-cuda/d2a21ed88bace80d/out/crv_cuda-d2a21ed88bace80d)
+
+running 28 tests
+test backend::nra_filter_dispatcher_tests::calibrated_defaults_apply_operator_specific_thresholds ... ok
+test backend::nra_filter_dispatcher_tests::dispatcher_nra_filter_batch_profiled_matches_exact_and_routes_fallbacks ... ok
+test backend::profiled_helly_tests::eval_helly_windows_profiled_is_exact_sum_and_matches_eval_helly_windows ... ok
+test backend::profiled_single_and_partitioned_tests::single_and_partitioned_profiled_match_unprofiled_and_sum_exactly ... ok
+test backend::tests::abi_layout_offsets_match_c_header ... ok
+test backend::tests::canonical_monoid_algebra_and_extreme_diff ... ok
+test backend::tests::dispatcher_input_validation_and_separate_overflow_telemetry ... ok
+test backend::tests::empty_helly_windows_unavailable_cuda_falls_back_and_validates_inputs ... ok
+test backend::tests::empty_partitioned_unavailable_cuda_falls_back_and_validates_inputs ... ok
+test backend::tests::empty_single_temporal_unavailable_cuda_falls_back_and_validates_inputs ... ok
+test helly::tests::helly_parallel_m1_malformed_beats_nonsmall_and_invalid_query ... ok
+test helly::tests::helly_parallel_marshal_parity_multi_segment_and_single_segment ... ok
+test marshal::tests::flat_partitioned_csr_matches_btreemap_order_small_and_parallel ... ok
+test marshal::tests::flat_partitioned_nonmonotone_error_parity_with_btreemap ... ok
+test marshal::tests::parallel_common_den_m1_malformed_beats_nonsmall_and_overflow ... ok
+test nra_filter::tests::arithmetic_overflow_yields_an_unknown_atom ... ok
+test nra_filter::tests::dispatcher_checks_inputs_and_fallback_order ... ok
+test nra_filter::tests::iterative_marshaling_and_simulation_handle_deep_negation ... ok
+test nra_filter::tests::large_unknown_subset_is_resolved_and_only_hardware_keeps_timings ... ok
+test nra_filter::tests::layout_validation_checks_rpn_links_lengths_offsets_and_numeric_data ... ok
+test nra_filter::tests::m1_precedence_across_parallel_nra_chunks_prefers_malformed_over_overflow ... ok
+test nra_filter::tests::marshal_nra_filter_batch_into_reuses_buffers_and_preserves_valid_batch_on_grid_error ... ok
+test nra_filter::tests::rational_rounding_encloses_exact_normal_subnormal_and_large_operands ... ok
+test nra_filter::tests::rayon_nra_chunk_rebasing_matches_sequential_lowering_and_sim ... ok
+test nra_filter::tests::rpn_errors_are_fatal_even_under_negation_and_kleene_shortcuts ... ok
+test nra_filter::tests::simulator_uses_bisection_and_exact_fallback_in_formula_order ... ok
+test types::tests::helly_gpu_private_field_abi_layout_matches_c_header ... ok
+test backend::nra_filter_dispatcher_tests::chunked_nra_overlap_pipeline_matches_exact_accumulates_timings_and_preserves_fallbacks ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.04s
+
+     Running tests/cuda_differential.rs (target/release/build/crv-cuda/cff2f49f19c31b03/out/cuda_differential-cff2f49f19c31b03)
+
+running 6 tests
+test csr_internal_empty_segments_stage_and_verdict_parity ... ok
+test extreme_i128_min_max_timestamps_zero_overflow ... ok
+test multi_window_helly_differential_and_z3_oracle ... ok
+test validation_rejects_malformed_csr_and_inputs_before_fallback ... ok
+test wave11_helly_batch_encapsulation_and_malformed_rational_input_errors ... ok
+test single_and_partitioned_differential_and_stage_parity ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests/nra_filter_differential.rs (target/release/build/crv-cuda/6e75f5e9dbe7a6ae/out/nra_filter_differential-6e75f5e9dbe7a6ae)
+
+running 9 tests
+test big_rational_and_exponent_overflow_safely_fallback_without_corruption ... ok
+test deep_32768_negation_chain_runs_safely_on_2mib_stack ... ok
+test degenerate_polynomials_overflow_and_dispatch_threshold_edges ... ok
+test even_tangency_and_clustered_double_roots_conservatively_fallback_to_exact ... ok
+test near_tangent_outward_rounding_across_grid_resolutions ... ok
+test nonconvex_multi_interval_and_positive_definite_windows_match_decide_and_z3 ... ok
+test profiled_deep_boolean_batch_preserves_counts_timings_and_exact_verdicts ... ok
+test unbounded_real_tail_witnesses_and_universal_duals ... ok
+test batch_1200_randomized_nonconvex_1d_nra_parity_and_z3_spotcheck has been running for over 60 seconds
+test batch_1200_randomized_nonconvex_1d_nra_parity_and_z3_spotcheck ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 164.34s
+
+   Doc-tests crv_cuda
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+=== EXIT CODE: 0 (2026-12-16 12:00:48) ===

@@ -1,0 +1,16 @@
+[package]
+name = "crv-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.verus]
+verify = false
+
+[dependencies]
+crv-core = { path = "../crv-core" }
+duckdb = { version = "1.20001.0", features = ["bundled", "vscalar", "vscalar-arrow"] }
+num-bigint.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+serde.workspace = true

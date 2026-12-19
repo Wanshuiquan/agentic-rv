@@ -5,13 +5,13 @@ import CrvBlock3
 import CrvBlock4
 import CrvBlock5
 import CrvBlock6
+import CrvBlock7
 import Lean.Util.CollectAxioms
 
 /-!
 # CRV Audit Module
 
-Verifies that all Phase 2 formalization modules (`EventSequence`, `Logic`, `CrvBase`,
-`CrvBlock1`, `CrvBlock2`, `CrvBlock3`, `CrvBlock4`) build cleanly, expose the headline
+Verifies that the base modules and Blocks 1 through 7 build cleanly, expose the headline
 specification, compiler, and complexity theorems, and depend only on the standard Lean axioms
 `[propext, Classical.choice, Quot.sound]` with zero `sorry`, custom `axiom`, or `native_decide`.
 -/
@@ -163,13 +163,29 @@ section HeadlineChecks
 #check @CRV.filterBatchThenFallback_sound
 #check @CRV.filterBatchWithGridThenFallback_sound
 
+-- Block 7, active-domain RQC to finite relations and abstract SQL
+#check @CRV.Relational.RA.sql_correct
+#check @CRV.Relational.RA.query_nodup
+#check @CRV.Relational.lowerReal_correct
+#check @CRV.Relational.lowerInt_correct
+#check @CRV.Relational.lraSQL_correct
+#check @CRV.Relational.nraSQL_correct
+#check @CRV.Relational.liaSQL_correct
+#check @CRV.Relational.lraSQL_window
+#check @CRV.Relational.nraSQL_window
+#check @CRV.Relational.liaSQL_window
+#check @CRV.Relational.compileReal_correct
+#check @CRV.Relational.compileInt_correct
+#check @CRV.Relational.past_stable
+#check @CRV.Relational.watermark_stable
+
 end HeadlineChecks
 
 open Lean Elab Command in
 run_cmd do
   let env ← getEnv
   let allowed : Array Name := #[`propext, `Classical.choice, `Quot.sound]
-  let roots : Array Name := #[`EventSequence, `Logic, `CrvBase, `CrvBlock1, `CrvBlock2, `CrvBlock3, `CrvBlock4, `CrvBlock5, `CrvBlock6]
+  let roots : Array Name := #[`EventSequence, `Logic, `CrvBase, `CrvBlock1, `CrvBlock2, `CrvBlock3, `CrvBlock4, `CrvBlock5, `CrvBlock6, `CrvBlock7]
   let mut count : Nat := 0
   for (name, info) in env.constants.toList do
     if let some mod := env.getModuleIdxFor? name |>.bind (env.header.modules[·]?) then
